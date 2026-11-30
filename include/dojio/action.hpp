@@ -310,13 +310,13 @@ private:
     if constexpr (InlineOperation<Operation>) {
       return true;
     } else if constexpr (std::is_same_v<Operation, ListenOp> || std::is_same_v<Operation, BindOp>) {
-      return simulated_old_kernel() || !capabilities.bind_listen;
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::bind_listen);
     } else if constexpr (std::is_same_v<Operation, FtruncateOp>) {
-      return simulated_old_kernel() || !capabilities.ftruncate;
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::ftruncate);
     } else if constexpr (std::is_same_v<Operation, PipeOp>) {
-      return simulated_old_kernel() || !capabilities.pipe;
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::pipe);
     } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
-      return simulated_old_kernel() || !capabilities.mkdir;
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::mkdir);
     } else {
       return false;
     }

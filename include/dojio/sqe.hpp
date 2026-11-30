@@ -1,5 +1,7 @@
 #pragma once
 
+#include <bitset>
+#include <cstddef>
 #include <cstdint>
 
 namespace dojio {
@@ -56,10 +58,23 @@ struct Sqe {
 /// from the kernel version. A capability left false makes the matching operation
 /// fall back to its synchronous syscall.
 struct OpCapabilities {
-  bool bind_listen = false; ///< IORING_OP_BIND / IORING_OP_LISTEN
-  bool ftruncate = false;   ///< IORING_OP_FTRUNCATE
-  bool pipe = false;        ///< IORING_OP_PIPE
-  bool mkdir = false;       ///< IORING_OP_MKDIRAT
+  /// Bit offsets into supported: one per operation whose io_uring opcode may be
+  /// missing on older kernels. These are hardcoded positions, not a runtime lookup.
+  static constexpr std::uint8_t bind_listen = 0; ///< IORING_OP_BIND / IORING_OP_LISTEN
+  static constexpr std::uint8_t ftruncate = 1;   ///< IORING_OP_FTRUNCATE
+  static constexpr std::uint8_t pipe = 2;        ///< IORING_OP_PIPE
+  static constexpr std::uint8_t mkdir = 3;       ///< IORING_OP_MKDIRAT
+
+  /// Number of tracked capabilities (bitset width). std::bitset requires std::size_t.
+  static constexpr std::size_t count = 4;
+
+  /// One bit per capability, indexed by the offsets above.
+  std::bitset<count> supported{};
+
+  /// True when the running kernel exposes the opcode backing the given offset.
+  [[nodiscard]] bool has(std::uint8_t offset) const noexcept { return supported[offset]; }
+  /// Marks the opcode backing the given offset as exposed.
+  void set(std::uint8_t offset) noexcept { supported[offset] = true; }
 };
 
 /// AT_FDCWD (stable kernel uapi value).

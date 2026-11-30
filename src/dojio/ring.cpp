@@ -144,10 +144,18 @@ bool IoUring::supports_op(IoOp op) const noexcept { return supported_ops_[static
 
 OpCapabilities IoUring::capabilities() const noexcept {
   OpCapabilities capabilities{};
-  capabilities.bind_listen = supports_op(IoOp::Bind) && supports_op(IoOp::Listen);
-  capabilities.ftruncate = supports_op(IoOp::Ftruncate);
-  capabilities.pipe = supports_op(IoOp::Pipe);
-  capabilities.mkdir = supports_op(IoOp::MkdirAt);
+  if (supports_op(IoOp::Bind) && supports_op(IoOp::Listen)) {
+    capabilities.set(OpCapabilities::bind_listen);
+  }
+  if (supports_op(IoOp::Ftruncate)) {
+    capabilities.set(OpCapabilities::ftruncate);
+  }
+  if (supports_op(IoOp::Pipe)) {
+    capabilities.set(OpCapabilities::pipe);
+  }
+  if (supports_op(IoOp::MkdirAt)) {
+    capabilities.set(OpCapabilities::mkdir);
+  }
   return capabilities;
 }
 

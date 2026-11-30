@@ -135,11 +135,11 @@ TEST_CASE("supports_op reports the opcodes the running kernel exposes") {
   // every kernel that can create a ring exposes them (IORING_REGISTER_PROBE)
   CHECK(engine->supports_op(dojio::IoOp::Read));
   CHECK(engine->supports_op(dojio::IoOp::Timeout));
-  CHECK(engine->capabilities().bind_listen ==
+  CHECK(engine->capabilities().has(dojio::OpCapabilities::bind_listen) ==
         (engine->supports_op(dojio::IoOp::Bind) && engine->supports_op(dojio::IoOp::Listen)));
-  CHECK(engine->capabilities().ftruncate == engine->supports_op(dojio::IoOp::Ftruncate));
-  CHECK(engine->capabilities().pipe == engine->supports_op(dojio::IoOp::Pipe));
-  CHECK(engine->capabilities().mkdir == engine->supports_op(dojio::IoOp::MkdirAt));
+  CHECK(engine->capabilities().has(dojio::OpCapabilities::ftruncate) == engine->supports_op(dojio::IoOp::Ftruncate));
+  CHECK(engine->capabilities().has(dojio::OpCapabilities::pipe) == engine->supports_op(dojio::IoOp::Pipe));
+  CHECK(engine->capabilities().has(dojio::OpCapabilities::mkdir) == engine->supports_op(dojio::IoOp::MkdirAt));
 }
 #endif
 
