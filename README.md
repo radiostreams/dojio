@@ -41,7 +41,7 @@ If Boost.Asio is still a widely used solution today, it comes with its fair shar
 
 ## Feature support
 
-- Asynchronous File I/O (open/read/write/fsync/close)
+- Asynchronous File I/O (open/read/write/fsync/close, mkdir)
 - Asynchronous Socket operations (socket,bind,listen,connect,send,recv)
 - Interprocess (Unix domain socket, pipe)
 - Channels (Inter-queue, Inter-thread communications)

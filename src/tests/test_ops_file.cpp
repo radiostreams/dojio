@@ -299,3 +299,81 @@ TEST_CASE("ftruncate shrinks and grows a file") {
     ::unlink(path.c_str());
   }
 }
+
+TEST_CASE("mkdir_at creates a directory and reports EEXIST when it already exists") {
+  for (const bool sqpoll : {true, false}) {
+    CAPTURE(sqpoll);
+    auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
+    REQUIRE(ring_engine_result.has_value());
+    auto engine = std::move(ring_engine_result).value();
+    using Mode = dojio::RingEngine::ProcessMode;
+    using State = dojio::RingEngine::OperationState;
+    const std::string dir = make_tmp_path("mkdir_at");
+
+    bool created = false;
+    engine->submit(dojio::mkdir_at(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
+      CHECK(r.has_value());
+      created = true;
+    });
+    engine->process(Mode::Batch);
+    CHECK(created);
+
+    // the directory really exists on the filesystem
+    struct stat st{};
+    REQUIRE(::stat(dir.c_str(), &st) == 0);
+    CHECK(S_ISDIR(st.st_mode));
+
+    // creating it a second time fails with the mapped I/O code
+    bool failed = false;
+    engine->submit(dojio::mkdir_at(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
+      failed = true;
+      CHECK_FALSE(r.has_value());
+      REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
+      CHECK(std::get<dojio::IoError>(r.error()).value == -EEXIST);
+    });
+    engine->process(Mode::Batch);
+    CHECK(failed);
+    CHECK(engine->count_operations(State::Completed) == 1);
+    CHECK(engine->count_operations(State::Failed) == 1);
+    CHECK(engine->count_operations(State::Pending) == 0);
+
+    ::rmdir(dir.c_str());
+  }
+}
+
+TEST_CASE("mkdir_at creates a directory relative to a dirfd") {
+  for (const bool sqpoll : {true, false}) {
+    CAPTURE(sqpoll);
+    auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
+    REQUIRE(ring_engine_result.has_value());
+    auto engine = std::move(ring_engine_result).value();
+    using Mode = dojio::RingEngine::ProcessMode;
+    const std::string base = make_tmp_path("mkdir_at_dirfd");
+    REQUIRE(::mkdir(base.c_str(), 0755) == 0);
+
+    dojio::FileDescriptor dirfd{-1};
+    engine->submit(dojio::open_at(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+      REQUIRE(r.has_value());
+      dirfd = r->fd;
+    });
+    engine->process(Mode::Batch);
+    REQUIRE(dirfd.value() >= 0);
+
+    bool created = false;
+    engine->submit(dojio::mkdir_at(dirfd, "child", 0700), [&](dojio::RingEngine&, dojio::Result<void> r) {
+      CHECK(r.has_value());
+      created = true;
+    });
+    engine->process(Mode::Batch);
+    CHECK(created);
+
+    struct stat st{};
+    REQUIRE(::stat((base + "/child").c_str(), &st) == 0);
+    CHECK(S_ISDIR(st.st_mode));
+
+    engine->submit(dojio::close(dirfd), [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
+    engine->process(Mode::Batch);
+    ::rmdir((base + "/child").c_str());
+    ::rmdir(base.c_str());
+  }
+}

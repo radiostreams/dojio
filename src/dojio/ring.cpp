@@ -147,6 +147,7 @@ OpCapabilities IoUring::capabilities() const noexcept {
   capabilities.bind_listen = supports_op(IoOp::Bind) && supports_op(IoOp::Listen);
   capabilities.ftruncate = supports_op(IoOp::Ftruncate);
   capabilities.pipe = supports_op(IoOp::Pipe);
+  capabilities.mkdir = supports_op(IoOp::MkdirAt);
   return capabilities;
 }
 

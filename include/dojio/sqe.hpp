@@ -23,6 +23,7 @@ enum class IoOp : std::uint8_t {
   Write = 23,       // IORING_OP_WRITE
   Send = 26,        // IORING_OP_SEND
   Recv = 27,        // IORING_OP_RECV
+  MkdirAt = 37,     // IORING_OP_MKDIRAT
   Ftruncate = 55,   // IORING_OP_FTRUNCATE
   Bind = 56,        // IORING_OP_BIND
   Listen = 57,      // IORING_OP_LISTEN
@@ -58,6 +59,7 @@ struct OpCapabilities {
   bool bind_listen = false; ///< IORING_OP_BIND / IORING_OP_LISTEN
   bool ftruncate = false;   ///< IORING_OP_FTRUNCATE
   bool pipe = false;        ///< IORING_OP_PIPE
+  bool mkdir = false;       ///< IORING_OP_MKDIRAT
 };
 
 /// AT_FDCWD (stable kernel uapi value).

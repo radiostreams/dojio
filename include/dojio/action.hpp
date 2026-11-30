@@ -40,6 +40,8 @@ std::int32_t bind_fd(std::int32_t fd, const void* addr, std::uint32_t addr_len);
 std::int32_t ftruncate_fd(std::int32_t fd, std::uint64_t length);
 /// pipe2(2) wrapper writing the two descriptors into fds; raw result code (negated errno on failure).
 std::int32_t pipe_fd(std::int32_t* fds, std::int32_t flags);
+/// mkdirat(2) wrapper returning the raw result code (negated errno on failure).
+std::int32_t mkdirat_fd(std::int32_t dirfd, const char* path, std::uint32_t mode);
 /// Reads the kernel-filled statx buffer and returns the equivalent struct stat.
 [[nodiscard]] struct stat statx_to_stat(const void* data, std::uint64_t size);
 
@@ -115,9 +117,11 @@ public:
       return detail::ftruncate_fd(op_.fd.value(), op_.length);
     } else if constexpr (std::is_same_v<Operation, PipeOp>) {
       return detail::pipe_fd(detail::uring_cast<std::int32_t*>(op_.fds.data()), op_.flags);
+    } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
+      return detail::mkdirat_fd(op_.dirfd.value(), op_.path.c_str(), op_.mode);
     } else {
-      // only listen, bind, ftruncate and pipe can be dispatched inline; anything
-      // else reaching here is a bug
+      // only listen, bind, ftruncate, pipe and mkdirat can be dispatched inline;
+      // anything else reaching here is a bug
       unreachable();
     }
   }
@@ -133,7 +137,9 @@ public:
       callback_(engine, ResultType(tl::unexpected(IoError{res})));
       return;
     }
-    if constexpr (std::is_same_v<Operation, FstatOp>) {
+    if constexpr (std::is_void_v<Value>) {
+      callback_(engine, ResultType());
+    } else if constexpr (std::is_same_v<Operation, FstatOp>) {
       callback_(engine, ResultType(detail::statx_to_stat(op_.statx.data(), k_statx_size)));
     } else {
       callback_(engine, ResultType(make_value(res)));
@@ -277,9 +283,15 @@ private:
       sqe.addr = detail::uring_cast<std::uintptr_t>(op_.fds.data());
       sqe.len = 0;
       sqe.op_flags = static_cast<std::uint32_t>(op_.flags);
+    } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
+      // IORING_OP_MKDIRAT: fd is the directory, addr the path, len the mode
+      sqe.opcode = static_cast<std::uint8_t>(IoOp::MkdirAt);
+      sqe.fd = op_.dirfd.value();
+      sqe.addr = detail::uring_cast<std::uintptr_t>(op_.path.c_str());
+      sqe.len = op_.mode;
     }
-    // listen, bind, ftruncate and pipe have no io_uring opcode on older kernels:
-    // is_inline() decides per operation whether they are executed synchronously.
+    // listen, bind, ftruncate, pipe and mkdirat have no io_uring opcode on older
+    // kernels: is_inline() decides per operation whether they run synchronously.
   }
 
   /// Dispatcher run at submission time: a syscall-backed operation goes to the
@@ -303,6 +315,8 @@ private:
       return simulated_old_kernel() || !capabilities.ftruncate;
     } else if constexpr (std::is_same_v<Operation, PipeOp>) {
       return simulated_old_kernel() || !capabilities.pipe;
+    } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
+      return simulated_old_kernel() || !capabilities.mkdir;
     } else {
       return false;
     }

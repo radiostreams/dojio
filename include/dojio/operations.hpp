@@ -155,6 +155,35 @@ inline OpenAtOp open_at(FileDescriptor dirfd, std::string path, std::int32_t fla
   return OpenAtOp{dirfd, std::move(path), flags, mode, {}};
 }
 
+/// Creates a directory (mkdirat(2) semantics; mkdir(2) when dirfd is AT_FDCWD).
+///
+/// The RingEngine uses IORING_OP_MKDIRAT when the running kernel exposes it
+/// (Linux 6.5+) and falls back to a synchronous mkdirat(2) otherwise. The
+/// operation carries no caller buffer and completes with an empty result: the
+/// directory is created on success, otherwise the completion carries the mapped
+/// I/O code.
+struct MkdirAtOp {
+  FileDescriptor dirfd{k_at_fdcwd};
+  std::string path;
+  std::uint32_t mode = 0;
+  std::monostate buffer{};
+  using buffer_type = std::monostate;
+  using result_value = void;
+  using result = Result<void>;
+};
+
+/// Constructs a MkdirAtOp operation with mkdir(2) semantics (path relative to the
+/// current working directory).
+inline MkdirAtOp mkdir_at(std::string path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
+  return MkdirAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), mode, {}};
+}
+
+/// Constructs a MkdirAtOp operation with mkdirat(2) semantics (path relative to dirfd).
+inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string path,
+                          std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
+  return MkdirAtOp{dirfd, std::move(path), mode, {}};
+}
+
 /// Reads from fd at the current file position (read(2) semantics). The result returns the
 /// buffer, holding the data read.
 template <class Buffer> struct ReadOp {

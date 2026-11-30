@@ -49,6 +49,17 @@ TEST_CASE("every operation embeds its buffer and exposes its result aliases") {
   CHECK(openat.flags == O_RDONLY);
   CHECK(openat.mode == 0644);
 
+  const auto mkdir_cwd = dojio::mkdir_at("/tmp/some_dir", 0755);
+  CHECK(mkdir_cwd.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
+  CHECK(mkdir_cwd.path == "/tmp/some_dir");
+  CHECK(mkdir_cwd.mode == 0755);
+  const auto mkdir_default_mode = dojio::mkdir_at("/tmp/some_dir");
+  CHECK(mkdir_default_mode.mode == 0755);
+  const auto mkdirat = dojio::mkdir_at(fd, "/tmp/some_dir", 0700);
+  CHECK(mkdirat.dirfd == fd);
+  CHECK(mkdirat.path == "/tmp/some_dir");
+  CHECK(mkdirat.mode == 0700);
+
   // the buffer is a member of the operation struct
   CHECK(dojio::read(fd, buffer).fd == fd);
   CHECK(dojio::read(fd, buffer).buffer.size() == 4);
@@ -91,6 +102,8 @@ TEST_CASE("every operation embeds its buffer and exposes its result aliases") {
 
 // every operation exposes a result_value struct and a tl::expected result alias
 static_assert(dojio::OperationType<dojio::OpenAtOp>);
+static_assert(dojio::OperationType<dojio::MkdirAtOp>);
+static_assert(std::is_same_v<dojio::MkdirAtOp::result_value, void>);
 static_assert(dojio::OperationType<dojio::ReadOp<std::vector<std::byte>>>);
 static_assert(dojio::OperationType<dojio::PreadOp<std::vector<std::byte>>>);
 static_assert(dojio::OperationType<dojio::WriteOp<std::vector<std::byte>>>);
@@ -109,6 +122,7 @@ static_assert(dojio::OperationType<dojio::ConnectOp>);
 static_assert(dojio::OperationType<dojio::TimeoutOp>);
 // the operations with no caller buffer silently embed a monostate
 static_assert(std::is_same_v<dojio::FstatOp::buffer_type, std::monostate>);
+static_assert(std::is_same_v<dojio::MkdirAtOp::buffer_type, std::monostate>);
 static_assert(std::is_same_v<dojio::PipeOp::buffer_type, std::monostate>);
 static_assert(std::is_same_v<dojio::AcceptOp::buffer_type, std::monostate>);
 
@@ -125,6 +139,7 @@ TEST_CASE("supports_op reports the opcodes the running kernel exposes") {
         (engine->supports_op(dojio::IoOp::Bind) && engine->supports_op(dojio::IoOp::Listen)));
   CHECK(engine->capabilities().ftruncate == engine->supports_op(dojio::IoOp::Ftruncate));
   CHECK(engine->capabilities().pipe == engine->supports_op(dojio::IoOp::Pipe));
+  CHECK(engine->capabilities().mkdir == engine->supports_op(dojio::IoOp::MkdirAt));
 }
 #endif
 
