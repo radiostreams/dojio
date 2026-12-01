@@ -144,9 +144,21 @@ bool IoUring::supports_op(IoOp op) const noexcept { return supported_ops_[static
 
 OpCapabilities IoUring::capabilities() const noexcept {
   OpCapabilities capabilities{};
-  capabilities.bind_listen = supports_op(IoOp::Bind) && supports_op(IoOp::Listen);
-  capabilities.ftruncate = supports_op(IoOp::Ftruncate);
-  capabilities.pipe = supports_op(IoOp::Pipe);
+  if (supports_op(IoOp::Bind) && supports_op(IoOp::Listen)) {
+    capabilities.set(OpCapabilities::bind_listen);
+  }
+  if (supports_op(IoOp::Ftruncate)) {
+    capabilities.set(OpCapabilities::ftruncate);
+  }
+  if (supports_op(IoOp::Pipe)) {
+    capabilities.set(OpCapabilities::pipe);
+  }
+  if (supports_op(IoOp::MkdirAt)) {
+    capabilities.set(OpCapabilities::mkdir);
+  }
+  if (supports_op(IoOp::UnlinkAt)) {
+    capabilities.set(OpCapabilities::unlink);
+  }
   return capabilities;
 }
 
@@ -257,9 +269,11 @@ void copy_sqe(io_uring_sqe& dst, const Sqe& src) {
     dst.addr2 = src.addr2;
     break;
   case IoOp::Pipe:
-    // pipe_flags shares its union slot with rw_flags; using rw_flags keeps the
-    // library compiling against older <linux/io_uring.h> that predate pipe_flags.
-    // rw_flags is __kernel_rwf_t (signed) on recent headers, hence the explicit cast.
+  case IoOp::UnlinkAt:
+    // pipe_flags / unlink_flags share their union slot with rw_flags; using
+    // rw_flags keeps the library compiling against older <linux/io_uring.h> that
+    // predate pipe_flags / unlink_flags. rw_flags is __kernel_rwf_t (signed) on
+    // recent headers, hence the explicit cast.
     dst.rw_flags = static_cast<decltype(dst.rw_flags)>(src.op_flags);
     break;
   case IoOp::Send:

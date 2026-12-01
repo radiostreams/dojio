@@ -10,6 +10,6 @@ includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
 
 Name: dojio
 Description: A io_uring interface for modern C++20
-Version: 0.2.0
+Version: 0.3.0
 Cflags: -I${includedir}
 Libs: -L${libdir} -ldojio

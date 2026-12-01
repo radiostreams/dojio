@@ -40,6 +40,22 @@ std::int32_t ftruncate_fd(std::int32_t fd, std::uint64_t length) {
   return 0;
 }
 
+std::int32_t mkdirat_fd(std::int32_t dirfd, const char* path, std::uint32_t mode) {
+  // mkdirat(2) uses mode_t (C ABI boundary)
+  if (::mkdirat(dirfd, path, static_cast<mode_t>(mode)) != 0) {
+    return -errno;
+  }
+  return 0;
+}
+
+std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t flags) {
+  // unlinkat(2) uses int flags (C ABI boundary)
+  if (::unlinkat(dirfd, path, static_cast<int>(flags)) != 0) {
+    return -errno;
+  }
+  return 0;
+}
+
 std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] std::int32_t flags) {
 #if defined(__linux__)
   if (::pipe2(fds, flags) != 0) {

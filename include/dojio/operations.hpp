@@ -137,8 +137,6 @@ struct OpenAtOp {
   std::string path;
   std::int32_t flags = 0;
   std::uint32_t mode = 0;
-  std::monostate buffer{};
-  using buffer_type = std::monostate;
   using result_value = OpenAtResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -146,13 +144,81 @@ struct OpenAtOp {
 /// Constructs an OpenAtOp operation with open(2) semantics (path relative to the
 /// current working directory).
 inline OpenAtOp open_at(std::string path, std::int32_t flags, std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
-  return OpenAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), flags, mode, {}};
+  return OpenAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), flags, mode};
 }
 
 /// Constructs an OpenAtOp operation with openat(2) semantics (path relative to dirfd).
 inline OpenAtOp open_at(FileDescriptor dirfd, std::string path, std::int32_t flags,
                         std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
-  return OpenAtOp{dirfd, std::move(path), flags, mode, {}};
+  return OpenAtOp{dirfd, std::move(path), flags, mode};
+}
+
+/// Creates a directory (mkdirat(2) semantics; mkdir(2) when dirfd is AT_FDCWD).
+///
+/// The RingEngine uses IORING_OP_MKDIRAT when the running kernel exposes it
+/// (Linux 6.5+) and falls back to a synchronous mkdirat(2) otherwise. The
+/// operation carries no caller buffer and completes with an empty result: the
+/// directory is created on success, otherwise the completion carries the mapped
+/// I/O code.
+struct MkdirAtOp {
+  FileDescriptor dirfd{k_at_fdcwd};
+  std::string path;
+  std::uint32_t mode = 0;
+  using result_value = void;
+  using result = Result<void>;
+};
+
+/// Constructs a MkdirAtOp operation with mkdir(2) semantics (path relative to the
+/// current working directory).
+inline MkdirAtOp mkdir_at(std::string path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
+  return MkdirAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), mode};
+}
+
+/// Constructs a MkdirAtOp operation with mkdirat(2) semantics (path relative to dirfd).
+inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string path,
+                          std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
+  return MkdirAtOp{dirfd, std::move(path), mode};
+}
+
+/// Removes a file or an empty directory (unlinkat(2) semantics; unlink(2) /
+/// rmdir(2) when dirfd is AT_FDCWD).
+///
+/// The RingEngine uses IORING_OP_UNLINKAT when the running kernel exposes it
+/// (Linux 6.5+) and falls back to a synchronous unlinkat(2) otherwise. flags
+/// selects the mode: 0 unlinks a file, k_at_removedir removes an empty directory
+/// (see rmdir_at for that case). The operation carries no caller buffer and
+/// completes with an empty result: the entry is removed on success, otherwise the
+/// completion carries the mapped I/O code.
+struct UnlinkAtOp {
+  FileDescriptor dirfd{k_at_fdcwd};
+  std::string path;
+  std::uint32_t flags = 0;
+  using result_value = void;
+  using result = Result<void>;
+};
+
+/// Constructs an UnlinkAtOp removing a file relative to the current working
+/// directory (unlink(2) semantics).
+inline UnlinkAtOp unlink_at(std::string path, std::uint32_t flags = 0) {
+  return UnlinkAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), flags};
+}
+
+/// Constructs an UnlinkAtOp removing a file relative to dirfd (unlinkat(2)
+/// semantics).
+inline UnlinkAtOp unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0) {
+  return UnlinkAtOp{dirfd, std::move(path), flags};
+}
+
+/// Constructs an UnlinkAtOp removing an empty directory relative to the current
+/// working directory (rmdir(2) semantics).
+inline UnlinkAtOp rmdir_at(std::string path) {
+  return UnlinkAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), k_at_removedir};
+}
+
+/// Constructs an UnlinkAtOp removing an empty directory relative to dirfd
+/// (unlinkat(2) with AT_REMOVEDIR semantics).
+inline UnlinkAtOp rmdir_at(FileDescriptor dirfd, std::string path) {
+  return UnlinkAtOp{dirfd, std::move(path), k_at_removedir};
 }
 
 /// Reads from fd at the current file position (read(2) semantics). The result returns the
@@ -160,7 +226,6 @@ inline OpenAtOp open_at(FileDescriptor dirfd, std::string path, std::int32_t fla
 template <class Buffer> struct ReadOp {
   FileDescriptor fd;
   Buffer buffer;
-  using buffer_type = Buffer;
   using result_value = ReadResult<Buffer>;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -176,7 +241,6 @@ template <class Buffer> struct PreadOp {
   FileDescriptor fd;
   std::uint64_t offset = 0;
   Buffer buffer;
-  using buffer_type = Buffer;
   using result_value = PreadResult<Buffer>;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -191,7 +255,6 @@ template <BufferLike Buffer> PreadOp<Buffer> pread(FileDescriptor fd, std::uint6
 template <class Buffer> struct WriteOp {
   FileDescriptor fd;
   Buffer buffer;
-  using buffer_type = Buffer;
   using result_value = WriteResult<Buffer>;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -207,7 +270,6 @@ template <class Buffer> struct PwriteOp {
   FileDescriptor fd;
   std::uint64_t offset = 0;
   Buffer buffer;
-  using buffer_type = Buffer;
   using result_value = PwriteResult<Buffer>;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -224,14 +286,12 @@ template <BufferLike Buffer> PwriteOp<Buffer> pwrite(FileDescriptor fd, std::uin
 struct FtruncateOp {
   FileDescriptor fd;
   std::uint64_t length = 0;
-  std::monostate buffer{};
-  using buffer_type = std::monostate;
   using result_value = FtruncateResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs a FtruncateOp operation (ftruncate(2) semantics).
-inline FtruncateOp ftruncate(FileDescriptor fd, std::uint64_t length) { return FtruncateOp{fd, length, {}}; }
+inline FtruncateOp ftruncate(FileDescriptor fd, std::uint64_t length) { return FtruncateOp{fd, length}; }
 
 /// Creates a pipe (pipe2(2) semantics). The two descriptors are written into the
 /// operation and the result returns them; index 0 is the read end, index 1 the write end.
@@ -240,15 +300,13 @@ inline FtruncateOp ftruncate(FileDescriptor fd, std::uint64_t length) { return F
 /// and falls back to a synchronous pipe2(2) otherwise.
 struct PipeOp {
   std::int32_t flags = 0;
-  std::monostate buffer{};
   PipeBuffer fds{};
-  using buffer_type = std::monostate;
   using result_value = PipeResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs a PipeOp operation (pipe2(2) semantics); flags are the pipe2(2) flags.
-inline PipeOp pipe(std::int32_t flags = 0) { return PipeOp{flags, {}, {}}; }
+inline PipeOp pipe(std::int32_t flags = 0) { return PipeOp{flags}; }
 
 /// Stats fd (fstat(2) semantics) through IORING_OP_STATX with AT_EMPTY_PATH.
 ///
@@ -256,27 +314,23 @@ inline PipeOp pipe(std::int32_t flags = 0) { return PipeOp{flags, {}, {}}; }
 /// equivalent struct stat.
 struct FstatOp {
   FileDescriptor fd;
-  std::monostate buffer{};
   StaticBuffer<k_statx_size> statx{};
-  using buffer_type = std::monostate;
   using result_value = FstatResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs an FstatOp operation (fstat(2) semantics).
-inline FstatOp fstat(FileDescriptor fd) { return FstatOp{fd, {}, {}}; }
+inline FstatOp fstat(FileDescriptor fd) { return FstatOp{fd}; }
 
 /// Closes fd (close(2) semantics).
 struct CloseOp {
   FileDescriptor fd;
-  std::monostate buffer{};
-  using buffer_type = std::monostate;
   using result_value = CloseResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs a CloseOp operation.
-inline CloseOp close(FileDescriptor fd) { return CloseOp{fd, {}}; }
+inline CloseOp close(FileDescriptor fd) { return CloseOp{fd}; }
 
 /// Marks a socket as passive (listen(2) semantics).
 ///
@@ -285,14 +339,12 @@ inline CloseOp close(FileDescriptor fd) { return CloseOp{fd, {}}; }
 struct ListenOp {
   FileDescriptor fd;
   std::int32_t backlog = 0;
-  std::monostate buffer{};
-  using buffer_type = std::monostate;
   using result_value = ListenResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs a ListenOp operation (listen(2) semantics).
-inline ListenOp listen(FileDescriptor fd, std::int32_t backlog) { return ListenOp{fd, backlog, {}}; }
+inline ListenOp listen(FileDescriptor fd, std::int32_t backlog) { return ListenOp{fd, backlog}; }
 
 /// Accepts a connection on a listening socket (accept(2) semantics). Completes with the
 /// accepted FileDescriptor. The peer address buffer is embedded in the operation, so no
@@ -301,15 +353,13 @@ struct AcceptOp {
   FileDescriptor fd;
   std::int32_t flags = 0;
   std::uint32_t addr_len = 0; // filled by the RingEngine from the embedded buffer size
-  std::monostate buffer{};
   AcceptBuffer peer{};
-  using buffer_type = std::monostate;
   using result_value = AcceptResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs an AcceptOp operation.
-inline AcceptOp accept(FileDescriptor fd, std::int32_t flags = 0) { return AcceptOp{fd, flags, 0, {}, {}}; }
+inline AcceptOp accept(FileDescriptor fd, std::int32_t flags = 0) { return AcceptOp{fd, flags, 0}; }
 
 /// Sends the buffer on a connected socket (send(2) semantics). The result returns the
 /// buffer for reuse.
@@ -317,7 +367,6 @@ template <class Buffer> struct SendOp {
   FileDescriptor fd;
   std::int32_t flags = 0;
   Buffer buffer;
-  using buffer_type = Buffer;
   using result_value = SendResult<Buffer>;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -333,7 +382,6 @@ template <class Buffer> struct RecvOp {
   FileDescriptor fd;
   std::int32_t flags = 0;
   Buffer buffer;
-  using buffer_type = Buffer;
   using result_value = RecvResult<Buffer>;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -353,14 +401,12 @@ struct Timespec {
 struct FsyncOp {
   FileDescriptor fd;
   bool use_datasync = false;
-  std::monostate buffer{};
-  using buffer_type = std::monostate;
   using result_value = FsyncResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs an FsyncOp operation; pass use_datasync = true for fdatasync(2) semantics.
-inline FsyncOp fsync(FileDescriptor fd, bool use_datasync = false) { return FsyncOp{fd, use_datasync, {}}; }
+inline FsyncOp fsync(FileDescriptor fd, bool use_datasync = false) { return FsyncOp{fd, use_datasync}; }
 
 /// bind(2) on fd to an IPv4 or IPv6 endpoint.
 ///
@@ -374,8 +420,6 @@ struct BindOp {
   std::variant<Ipv4Endpoint, Ipv6Endpoint> endpoint;
   StaticBuffer<k_sockaddr_storage_size> addr{}; // sockaddr_in / sockaddr_in6 storage, filled by the factory
   std::uint32_t addr_len = 0;                   // filled by the factory
-  std::monostate buffer{};
-  using buffer_type = std::monostate;
   using result_value = BindResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -396,8 +440,6 @@ struct ConnectOp {
   FileDescriptor fd;
   Ipv4Endpoint endpoint;
   StaticBuffer<k_sockaddr_in_size> addr{}; // sockaddr_in storage, filled by the factory
-  std::monostate buffer{};
-  using buffer_type = std::monostate;
   using result_value = ConnectResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -408,9 +450,7 @@ ConnectOp connect(FileDescriptor fd, Ipv4Endpoint endpoint);
 
 /// Backing operation of Timer: completes when the timeout expires.
 struct TimeoutOp {
-  std::monostate buffer{};
   Timespec ts{};
-  using buffer_type = std::monostate;
   using result_value = TimeoutResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
@@ -423,6 +463,31 @@ inline TimeoutOp timeout(std::chrono::nanoseconds duration) {
   op.ts.nsec = ns % 1000000000LL;
   return op;
 }
+
+namespace detail {
+
+/// Buffer type of an operation: the type of its `buffer` data member when it declares
+/// one, std::monostate otherwise. An operation opts in to carrying a caller buffer by
+/// declaring a `buffer` member; the operations that take no buffer simply do not
+/// declare one.
+template <typename Op, typename = void> struct OperationBuffer {
+  using type = std::monostate;
+};
+
+template <typename Op> struct OperationBuffer<Op, std::void_t<decltype(std::declval<Op&>().buffer)>> {
+  using type = std::remove_cvref_t<decltype(std::declval<Op&>().buffer)>;
+};
+
+} // namespace detail
+
+/// Type of the caller buffer carried by an operation, std::monostate when the operation
+/// takes no buffer.
+template <typename Op> using operation_buffer_t = typename detail::OperationBuffer<std::remove_cvref_t<Op>>::type;
+
+/// True for the operations that carry a caller buffer, detected from the presence of a
+/// `buffer` data member.
+template <typename Op>
+concept BufferedOperation = !std::is_same_v<operation_buffer_t<Op>, std::monostate>;
 
 /// Concept of a dojio operation: every operation exposes a result_value alias and its
 /// tl::expected result alias.

@@ -112,8 +112,8 @@ dojio_add_test(dojio_unit_tests
     LIBS dojio fmt::fmt
 )
 
-# the syscall-backed ops (bind/listen, ftruncate, pipe) are dispatched to io_uring when
-# the running kernel exposes their opcode and executed inline otherwise. On a recent
+# the syscall-backed ops (bind/listen, ftruncate, pipe, mkdirat, unlinkat) are
+# dispatched to io_uring when the running kernel exposes their opcode and executed inline otherwise. On a recent
 # kernel the inline path would never run, so this target builds its test translation
 # unit with DOJIO_FORCE_LINUX_OLD_KERNEL, which fakes an old kernel and forces the
 # inline path. io_uring is Linux-only, so the target is only meaningful there.

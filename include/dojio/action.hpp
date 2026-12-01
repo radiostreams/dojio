@@ -40,6 +40,11 @@ std::int32_t bind_fd(std::int32_t fd, const void* addr, std::uint32_t addr_len);
 std::int32_t ftruncate_fd(std::int32_t fd, std::uint64_t length);
 /// pipe2(2) wrapper writing the two descriptors into fds; raw result code (negated errno on failure).
 std::int32_t pipe_fd(std::int32_t* fds, std::int32_t flags);
+/// mkdirat(2) wrapper returning the raw result code (negated errno on failure).
+std::int32_t mkdirat_fd(std::int32_t dirfd, const char* path, std::uint32_t mode);
+/// unlinkat(2) wrapper (flags carries AT_REMOVEDIR to remove a directory); raw
+/// result code (negated errno on failure).
+std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t flags);
 /// Reads the kernel-filled statx buffer and returns the equivalent struct stat.
 [[nodiscard]] struct stat statx_to_stat(const void* data, std::uint64_t size);
 
@@ -96,7 +101,9 @@ private:
 template <typename Op, typename Callback> class Action final : public ActionBase {
 public:
   using Operation = std::remove_cvref_t<Op>;
-  using Buffer = typename Operation::buffer_type;
+  // the buffer type is detected from the operation: std::monostate when the operation
+  // declares no `buffer` member
+  using Buffer = operation_buffer_t<Operation>;
   using Value = typename Operation::result_value;
   using ResultType = typename Operation::result;
 
@@ -115,9 +122,13 @@ public:
       return detail::ftruncate_fd(op_.fd.value(), op_.length);
     } else if constexpr (std::is_same_v<Operation, PipeOp>) {
       return detail::pipe_fd(detail::uring_cast<std::int32_t*>(op_.fds.data()), op_.flags);
+    } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
+      return detail::mkdirat_fd(op_.dirfd.value(), op_.path.c_str(), op_.mode);
+    } else if constexpr (std::is_same_v<Operation, UnlinkAtOp>) {
+      return detail::unlinkat_fd(op_.dirfd.value(), op_.path.c_str(), op_.flags);
     } else {
-      // only listen, bind, ftruncate and pipe can be dispatched inline; anything
-      // else reaching here is a bug
+      // only listen, bind, ftruncate, pipe, mkdirat and unlinkat can be dispatched
+      // inline; anything else reaching here is a bug
       unreachable();
     }
   }
@@ -133,7 +144,9 @@ public:
       callback_(engine, ResultType(tl::unexpected(IoError{res})));
       return;
     }
-    if constexpr (std::is_same_v<Operation, FstatOp>) {
+    if constexpr (std::is_void_v<Value>) {
+      callback_(engine, ResultType());
+    } else if constexpr (std::is_same_v<Operation, FstatOp>) {
       callback_(engine, ResultType(detail::statx_to_stat(op_.statx.data(), k_statx_size)));
     } else {
       callback_(engine, ResultType(make_value(res)));
@@ -141,22 +154,19 @@ public:
   }
 
 private:
-  /// Number of bytes held by the buffer: what a write-like operation sends.
+  /// Number of bytes held by the buffer: what a write-like operation sends. Only the
+  /// operations that declare a `buffer` member may reach this.
   std::uint64_t buffer_bytes() const {
-    if constexpr (std::is_same_v<Buffer, std::monostate>) {
-      return 0;
-    } else {
-      return static_cast<std::uint64_t>(op_.buffer.size()) * sizeof(typename Buffer::value_type);
-    }
+    static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
+    return static_cast<std::uint64_t>(op_.buffer.size()) * sizeof(typename Buffer::value_type);
   }
 
   /// Number of bytes an operation may have the kernel write into the buffer: the whole
   /// capacity of a registered chunk (its length is set to the transferred byte count at
   /// completion), the current size of a regular container.
   std::uint64_t buffer_capacity_bytes() const {
-    if constexpr (std::is_same_v<Buffer, std::monostate>) {
-      return 0;
-    } else if constexpr (std::is_same_v<Buffer, RegisteredBuffer>) {
+    static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
+    if constexpr (std::is_same_v<Buffer, RegisteredBuffer>) {
       return op_.buffer.capacity() * sizeof(typename Buffer::value_type);
     } else {
       return buffer_bytes();
@@ -172,6 +182,7 @@ private:
   }
 
   void set_buffer(Sqe& sqe, bool fixed, bool kernel_writes) {
+    static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
     sqe.addr = detail::uring_cast<std::uintptr_t>(op_.buffer.data());
     sqe.len = static_cast<std::uint32_t>(kernel_writes ? buffer_capacity_bytes() : buffer_bytes());
     if constexpr (std::is_same_v<Buffer, RegisteredBuffer>) {
@@ -277,9 +288,23 @@ private:
       sqe.addr = detail::uring_cast<std::uintptr_t>(op_.fds.data());
       sqe.len = 0;
       sqe.op_flags = static_cast<std::uint32_t>(op_.flags);
+    } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
+      // IORING_OP_MKDIRAT: fd is the directory, addr the path, len the mode
+      sqe.opcode = static_cast<std::uint8_t>(IoOp::MkdirAt);
+      sqe.fd = op_.dirfd.value();
+      sqe.addr = detail::uring_cast<std::uintptr_t>(op_.path.c_str());
+      sqe.len = op_.mode;
+    } else if constexpr (std::is_same_v<Operation, UnlinkAtOp>) {
+      // IORING_OP_UNLINKAT: fd is the directory, addr the path, the unlink flags
+      // (0 or AT_REMOVEDIR) live in the op_flags union slot
+      sqe.opcode = static_cast<std::uint8_t>(IoOp::UnlinkAt);
+      sqe.fd = op_.dirfd.value();
+      sqe.addr = detail::uring_cast<std::uintptr_t>(op_.path.c_str());
+      sqe.op_flags = op_.flags;
     }
-    // listen, bind, ftruncate and pipe have no io_uring opcode on older kernels:
-    // is_inline() decides per operation whether they are executed synchronously.
+    // listen, bind, ftruncate, pipe, mkdirat and unlinkat have no io_uring opcode
+    // on older kernels: is_inline() decides per operation whether they run
+    // synchronously.
   }
 
   /// Dispatcher run at submission time: a syscall-backed operation goes to the
@@ -298,11 +323,15 @@ private:
     if constexpr (InlineOperation<Operation>) {
       return true;
     } else if constexpr (std::is_same_v<Operation, ListenOp> || std::is_same_v<Operation, BindOp>) {
-      return simulated_old_kernel() || !capabilities.bind_listen;
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::bind_listen);
     } else if constexpr (std::is_same_v<Operation, FtruncateOp>) {
-      return simulated_old_kernel() || !capabilities.ftruncate;
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::ftruncate);
     } else if constexpr (std::is_same_v<Operation, PipeOp>) {
-      return simulated_old_kernel() || !capabilities.pipe;
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::pipe);
+    } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::mkdir);
+    } else if constexpr (std::is_same_v<Operation, UnlinkAtOp>) {
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::unlink);
     } else {
       return false;
     }
