@@ -156,6 +156,9 @@ OpCapabilities IoUring::capabilities() const noexcept {
   if (supports_op(IoOp::MkdirAt)) {
     capabilities.set(OpCapabilities::mkdir);
   }
+  if (supports_op(IoOp::UnlinkAt)) {
+    capabilities.set(OpCapabilities::unlink);
+  }
   return capabilities;
 }
 
@@ -266,9 +269,11 @@ void copy_sqe(io_uring_sqe& dst, const Sqe& src) {
     dst.addr2 = src.addr2;
     break;
   case IoOp::Pipe:
-    // pipe_flags shares its union slot with rw_flags; using rw_flags keeps the
-    // library compiling against older <linux/io_uring.h> that predate pipe_flags.
-    // rw_flags is __kernel_rwf_t (signed) on recent headers, hence the explicit cast.
+  case IoOp::UnlinkAt:
+    // pipe_flags / unlink_flags share their union slot with rw_flags; using
+    // rw_flags keeps the library compiling against older <linux/io_uring.h> that
+    // predate pipe_flags / unlink_flags. rw_flags is __kernel_rwf_t (signed) on
+    // recent headers, hence the explicit cast.
     dst.rw_flags = static_cast<decltype(dst.rw_flags)>(src.op_flags);
     break;
   case IoOp::Send:

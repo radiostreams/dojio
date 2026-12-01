@@ -25,6 +25,7 @@ enum class IoOp : std::uint8_t {
   Write = 23,       // IORING_OP_WRITE
   Send = 26,        // IORING_OP_SEND
   Recv = 27,        // IORING_OP_RECV
+  UnlinkAt = 36,    // IORING_OP_UNLINKAT
   MkdirAt = 37,     // IORING_OP_MKDIRAT
   Ftruncate = 55,   // IORING_OP_FTRUNCATE
   Bind = 56,        // IORING_OP_BIND
@@ -64,9 +65,10 @@ struct OpCapabilities {
   static constexpr std::uint8_t ftruncate = 1;   ///< IORING_OP_FTRUNCATE
   static constexpr std::uint8_t pipe = 2;        ///< IORING_OP_PIPE
   static constexpr std::uint8_t mkdir = 3;       ///< IORING_OP_MKDIRAT
+  static constexpr std::uint8_t unlink = 4;      ///< IORING_OP_UNLINKAT
 
   /// Number of tracked capabilities (bitset width). std::bitset requires std::size_t.
-  static constexpr std::size_t count = 4;
+  static constexpr std::size_t count = 5;
 
   /// One bit per capability, indexed by the offsets above.
   std::bitset<count> supported{};
@@ -81,6 +83,9 @@ struct OpCapabilities {
 inline constexpr std::int32_t k_at_fdcwd = -100;
 /// AT_EMPTY_PATH (stable kernel uapi value), used for the Fstat operation.
 inline constexpr std::uint32_t k_at_empty_path = 0x1000;
+/// AT_REMOVEDIR (stable kernel uapi value): unlinkat removes an empty directory
+/// instead of a file.
+inline constexpr std::uint32_t k_at_removedir = 0x200;
 /// STATX_BASIC_STATS (stable kernel uapi value), used for the Fstat operation.
 inline constexpr std::uint32_t k_statx_basic_stats = 0x7ff;
 /// IORING_FSYNC_DATASYNC (stable kernel uapi value), used for the Fsync operation.

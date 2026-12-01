@@ -184,6 +184,49 @@ inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string path,
   return MkdirAtOp{dirfd, std::move(path), mode, {}};
 }
 
+/// Removes a file or an empty directory (unlinkat(2) semantics; unlink(2) /
+/// rmdir(2) when dirfd is AT_FDCWD).
+///
+/// The RingEngine uses IORING_OP_UNLINKAT when the running kernel exposes it
+/// (Linux 6.5+) and falls back to a synchronous unlinkat(2) otherwise. flags
+/// selects the mode: 0 unlinks a file, k_at_removedir removes an empty directory
+/// (see rmdir_at for that case). The operation carries no caller buffer and
+/// completes with an empty result: the entry is removed on success, otherwise the
+/// completion carries the mapped I/O code.
+struct UnlinkAtOp {
+  FileDescriptor dirfd{k_at_fdcwd};
+  std::string path;
+  std::uint32_t flags = 0;
+  std::monostate buffer{};
+  using buffer_type = std::monostate;
+  using result_value = void;
+  using result = Result<void>;
+};
+
+/// Constructs an UnlinkAtOp removing a file relative to the current working
+/// directory (unlink(2) semantics).
+inline UnlinkAtOp unlink_at(std::string path, std::uint32_t flags = 0) {
+  return UnlinkAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), flags, {}};
+}
+
+/// Constructs an UnlinkAtOp removing a file relative to dirfd (unlinkat(2)
+/// semantics).
+inline UnlinkAtOp unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0) {
+  return UnlinkAtOp{dirfd, std::move(path), flags, {}};
+}
+
+/// Constructs an UnlinkAtOp removing an empty directory relative to the current
+/// working directory (rmdir(2) semantics).
+inline UnlinkAtOp rmdir_at(std::string path) {
+  return UnlinkAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), k_at_removedir, {}};
+}
+
+/// Constructs an UnlinkAtOp removing an empty directory relative to dirfd
+/// (unlinkat(2) with AT_REMOVEDIR semantics).
+inline UnlinkAtOp rmdir_at(FileDescriptor dirfd, std::string path) {
+  return UnlinkAtOp{dirfd, std::move(path), k_at_removedir, {}};
+}
+
 /// Reads from fd at the current file position (read(2) semantics). The result returns the
 /// buffer, holding the data read.
 template <class Buffer> struct ReadOp {

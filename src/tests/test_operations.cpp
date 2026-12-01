@@ -60,6 +60,22 @@ TEST_CASE("every operation embeds its buffer and exposes its result aliases") {
   CHECK(mkdirat.path == "/tmp/some_dir");
   CHECK(mkdirat.mode == 0700);
 
+  const auto unlink_cwd = dojio::unlink_at("/tmp/some_file");
+  CHECK(unlink_cwd.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
+  CHECK(unlink_cwd.path == "/tmp/some_file");
+  CHECK(unlink_cwd.flags == 0);
+  const auto unlinkat = dojio::unlink_at(fd, "/tmp/some_file", dojio::k_at_removedir);
+  CHECK(unlinkat.dirfd == fd);
+  CHECK(unlinkat.path == "/tmp/some_file");
+  CHECK(unlinkat.flags == dojio::k_at_removedir);
+  const auto rmdir_cwd = dojio::rmdir_at("/tmp/some_dir");
+  CHECK(rmdir_cwd.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
+  CHECK(rmdir_cwd.path == "/tmp/some_dir");
+  CHECK(rmdir_cwd.flags == dojio::k_at_removedir);
+  const auto rmdirat = dojio::rmdir_at(fd, "/tmp/some_dir");
+  CHECK(rmdirat.dirfd == fd);
+  CHECK(rmdirat.flags == dojio::k_at_removedir);
+
   // the buffer is a member of the operation struct
   CHECK(dojio::read(fd, buffer).fd == fd);
   CHECK(dojio::read(fd, buffer).buffer.size() == 4);
@@ -104,6 +120,8 @@ TEST_CASE("every operation embeds its buffer and exposes its result aliases") {
 static_assert(dojio::OperationType<dojio::OpenAtOp>);
 static_assert(dojio::OperationType<dojio::MkdirAtOp>);
 static_assert(std::is_same_v<dojio::MkdirAtOp::result_value, void>);
+static_assert(dojio::OperationType<dojio::UnlinkAtOp>);
+static_assert(std::is_same_v<dojio::UnlinkAtOp::result_value, void>);
 static_assert(dojio::OperationType<dojio::ReadOp<std::vector<std::byte>>>);
 static_assert(dojio::OperationType<dojio::PreadOp<std::vector<std::byte>>>);
 static_assert(dojio::OperationType<dojio::WriteOp<std::vector<std::byte>>>);
@@ -123,6 +141,7 @@ static_assert(dojio::OperationType<dojio::TimeoutOp>);
 // the operations with no caller buffer silently embed a monostate
 static_assert(std::is_same_v<dojio::FstatOp::buffer_type, std::monostate>);
 static_assert(std::is_same_v<dojio::MkdirAtOp::buffer_type, std::monostate>);
+static_assert(std::is_same_v<dojio::UnlinkAtOp::buffer_type, std::monostate>);
 static_assert(std::is_same_v<dojio::PipeOp::buffer_type, std::monostate>);
 static_assert(std::is_same_v<dojio::AcceptOp::buffer_type, std::monostate>);
 
@@ -140,6 +159,7 @@ TEST_CASE("supports_op reports the opcodes the running kernel exposes") {
   CHECK(engine->capabilities().has(dojio::OpCapabilities::ftruncate) == engine->supports_op(dojio::IoOp::Ftruncate));
   CHECK(engine->capabilities().has(dojio::OpCapabilities::pipe) == engine->supports_op(dojio::IoOp::Pipe));
   CHECK(engine->capabilities().has(dojio::OpCapabilities::mkdir) == engine->supports_op(dojio::IoOp::MkdirAt));
+  CHECK(engine->capabilities().has(dojio::OpCapabilities::unlink) == engine->supports_op(dojio::IoOp::UnlinkAt));
 }
 #endif
 

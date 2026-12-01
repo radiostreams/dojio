@@ -1,7 +1,7 @@
 // Built as its own target with -DDOJIO_FORCE_LINUX_OLD_KERNEL, which makes the
 // dispatcher send the syscall-backed operations (bind/listen, ftruncate, pipe,
-// mkdirat) down the inline path even when the running kernel exposes
-// IORING_OP_BIND/LISTEN/FTRUNCATE/PIPE/MKDIRAT.
+// mkdirat, unlinkat) down the inline path even when the running kernel exposes
+// IORING_OP_BIND/LISTEN/FTRUNCATE/PIPE/MKDIRAT/UNLINKAT.
 //
 // The opposite path (io_uring opcodes) is covered by the regular test targets, which
 // are built without the flag.
@@ -245,5 +245,42 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs mkdirat through the synchronous pat
     CHECK(engine->count_operations(State::Failed) == 0);
 
     ::rmdir(dir.c_str());
+  }
+}
+
+TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs unlinkat through the synchronous path") {
+  for (const bool sqpoll : {true, false}) {
+    CAPTURE(sqpoll);
+    auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
+    REQUIRE(ring_engine_result.has_value());
+    auto engine = std::move(ring_engine_result).value();
+    using Mode = dojio::RingEngine::ProcessMode;
+    using State = dojio::RingEngine::OperationState;
+    const std::string file = make_tmp_file("old_linux_unlinkat", "data");
+
+    // the old-kernel build forces the inline unlinkat(2) path
+    bool unlinked = false;
+    engine->submit(dojio::unlink_at(file), [&](dojio::RingEngine&, dojio::Result<void> r) {
+      CHECK(r.has_value());
+      unlinked = true;
+    });
+    engine->process(Mode::Batch);
+    CHECK(unlinked);
+    struct stat st{};
+    CHECK(::stat(file.c_str(), &st) != 0);
+    CHECK(engine->count_operations(State::Failed) == 0);
+
+    // and the inline AT_REMOVEDIR path for directories
+    const std::string dir = make_tmp_path("old_linux_rmdirat");
+    REQUIRE(::mkdir(dir.c_str(), 0755) == 0);
+    bool dir_removed = false;
+    engine->submit(dojio::rmdir_at(dir), [&](dojio::RingEngine&, dojio::Result<void> r) {
+      CHECK(r.has_value());
+      dir_removed = true;
+    });
+    engine->process(Mode::Batch);
+    CHECK(dir_removed);
+    CHECK(::stat(dir.c_str(), &st) != 0);
+    CHECK(engine->count_operations(State::Failed) == 0);
   }
 }

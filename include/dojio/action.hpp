@@ -42,6 +42,9 @@ std::int32_t ftruncate_fd(std::int32_t fd, std::uint64_t length);
 std::int32_t pipe_fd(std::int32_t* fds, std::int32_t flags);
 /// mkdirat(2) wrapper returning the raw result code (negated errno on failure).
 std::int32_t mkdirat_fd(std::int32_t dirfd, const char* path, std::uint32_t mode);
+/// unlinkat(2) wrapper (flags carries AT_REMOVEDIR to remove a directory); raw
+/// result code (negated errno on failure).
+std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t flags);
 /// Reads the kernel-filled statx buffer and returns the equivalent struct stat.
 [[nodiscard]] struct stat statx_to_stat(const void* data, std::uint64_t size);
 
@@ -119,9 +122,11 @@ public:
       return detail::pipe_fd(detail::uring_cast<std::int32_t*>(op_.fds.data()), op_.flags);
     } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
       return detail::mkdirat_fd(op_.dirfd.value(), op_.path.c_str(), op_.mode);
+    } else if constexpr (std::is_same_v<Operation, UnlinkAtOp>) {
+      return detail::unlinkat_fd(op_.dirfd.value(), op_.path.c_str(), op_.flags);
     } else {
-      // only listen, bind, ftruncate, pipe and mkdirat can be dispatched inline;
-      // anything else reaching here is a bug
+      // only listen, bind, ftruncate, pipe, mkdirat and unlinkat can be dispatched
+      // inline; anything else reaching here is a bug
       unreachable();
     }
   }
@@ -289,9 +294,17 @@ private:
       sqe.fd = op_.dirfd.value();
       sqe.addr = detail::uring_cast<std::uintptr_t>(op_.path.c_str());
       sqe.len = op_.mode;
+    } else if constexpr (std::is_same_v<Operation, UnlinkAtOp>) {
+      // IORING_OP_UNLINKAT: fd is the directory, addr the path, the unlink flags
+      // (0 or AT_REMOVEDIR) live in the op_flags union slot
+      sqe.opcode = static_cast<std::uint8_t>(IoOp::UnlinkAt);
+      sqe.fd = op_.dirfd.value();
+      sqe.addr = detail::uring_cast<std::uintptr_t>(op_.path.c_str());
+      sqe.op_flags = op_.flags;
     }
-    // listen, bind, ftruncate, pipe and mkdirat have no io_uring opcode on older
-    // kernels: is_inline() decides per operation whether they run synchronously.
+    // listen, bind, ftruncate, pipe, mkdirat and unlinkat have no io_uring opcode
+    // on older kernels: is_inline() decides per operation whether they run
+    // synchronously.
   }
 
   /// Dispatcher run at submission time: a syscall-backed operation goes to the
@@ -317,6 +330,8 @@ private:
       return simulated_old_kernel() || !capabilities.has(OpCapabilities::pipe);
     } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
       return simulated_old_kernel() || !capabilities.has(OpCapabilities::mkdir);
+    } else if constexpr (std::is_same_v<Operation, UnlinkAtOp>) {
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::unlink);
     } else {
       return false;
     }
