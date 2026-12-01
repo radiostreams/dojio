@@ -101,7 +101,9 @@ private:
 template <typename Op, typename Callback> class Action final : public ActionBase {
 public:
   using Operation = std::remove_cvref_t<Op>;
-  using Buffer = typename Operation::buffer_type;
+  // the buffer type is detected from the operation: std::monostate when the operation
+  // declares no `buffer` member
+  using Buffer = operation_buffer_t<Operation>;
   using Value = typename Operation::result_value;
   using ResultType = typename Operation::result;
 
@@ -152,22 +154,19 @@ public:
   }
 
 private:
-  /// Number of bytes held by the buffer: what a write-like operation sends.
+  /// Number of bytes held by the buffer: what a write-like operation sends. Only the
+  /// operations that declare a `buffer` member may reach this.
   std::uint64_t buffer_bytes() const {
-    if constexpr (std::is_same_v<Buffer, std::monostate>) {
-      return 0;
-    } else {
-      return static_cast<std::uint64_t>(op_.buffer.size()) * sizeof(typename Buffer::value_type);
-    }
+    static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
+    return static_cast<std::uint64_t>(op_.buffer.size()) * sizeof(typename Buffer::value_type);
   }
 
   /// Number of bytes an operation may have the kernel write into the buffer: the whole
   /// capacity of a registered chunk (its length is set to the transferred byte count at
   /// completion), the current size of a regular container.
   std::uint64_t buffer_capacity_bytes() const {
-    if constexpr (std::is_same_v<Buffer, std::monostate>) {
-      return 0;
-    } else if constexpr (std::is_same_v<Buffer, RegisteredBuffer>) {
+    static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
+    if constexpr (std::is_same_v<Buffer, RegisteredBuffer>) {
       return op_.buffer.capacity() * sizeof(typename Buffer::value_type);
     } else {
       return buffer_bytes();
@@ -183,6 +182,7 @@ private:
   }
 
   void set_buffer(Sqe& sqe, bool fixed, bool kernel_writes) {
+    static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
     sqe.addr = detail::uring_cast<std::uintptr_t>(op_.buffer.data());
     sqe.len = static_cast<std::uint32_t>(kernel_writes ? buffer_capacity_bytes() : buffer_bytes());
     if constexpr (std::is_same_v<Buffer, RegisteredBuffer>) {
