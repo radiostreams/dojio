@@ -158,6 +158,11 @@ install(TARGETS dojio
 )
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
+# ship the license text alongside the installed headers and library
+install(FILES ${PROJECT_SOURCE_DIR}/LICENSE
+    DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/licenses/${PROJECT_NAME}
+)
+
 # pkg-config is the only supported package metadata (no CMake package config)
 configure_file(dojio.pc.in ${CMAKE_CURRENT_BINARY_DIR}/dojio.pc @ONLY)
 install(FILES ${CMAKE_CURRENT_BINARY_DIR}/dojio.pc
