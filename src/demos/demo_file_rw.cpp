@@ -8,7 +8,7 @@
 // buffers being pre-filled with a deterministic Mersenne twister. The demo reports
 // the wall-clock time of both runs and removes the test directory afterwards.
 //
-// usage: demo_file_rw [base_directory=/tmp]
+// usage: demo_file_rw [options]  (see --help; positional base_directory is accepted)
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -20,6 +20,7 @@
 #include <cstdio> // for stderr
 #include <cstdlib>
 #include <cstring>
+#include <cxxopts.hpp>
 #include <filesystem>
 #include <fmt/format.h>
 #include <memory_resource>
@@ -177,7 +178,31 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
-  const std::filesystem::path base = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("/tmp");
+  cxxopts::Options options("demo_file_rw",
+                           "Blocking POSIX file writes versus concurrent RingEngine writes of 40 files.");
+  // clang-format off
+  options.add_options()
+      ("b,base", "Base directory the test files are written to", cxxopts::value<std::string>()->default_value("/tmp"), "DIR")
+      ("h,help", "Print this help and exit");
+  // clang-format on
+  // the historical positional form (base_directory) keeps working, and the option
+  // stays visible in --help
+  options.parse_positional({"base"});
+  options.show_positional_help();
+
+  cxxopts::ParseResult args;
+  try {
+    args = options.parse(argc, argv);
+  } catch (const cxxopts::exceptions::exception& error) {
+    fmt::print(stderr, "{}: {}\n\n{}", options.program(), error.what(), options.help());
+    return 1;
+  }
+  if (args.count("help") != 0) {
+    fmt::print("{}", options.help());
+    return 0;
+  }
+
+  const std::filesystem::path base = args["base"].as<std::string>();
   const std::filesystem::path root = base / "test_demo_file_rw";
   const std::filesystem::path serial_dir = root / "serial";
   const std::filesystem::path async_dir = root / "async";

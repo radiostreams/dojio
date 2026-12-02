@@ -68,7 +68,7 @@ function(dojio_add_demo target_name)
 
     add_executable(${target_name})
     target_sources(${target_name} PRIVATE ${DEMO_SOURCES})
-    target_link_libraries(${target_name} PRIVATE ${DEMO_LIBS} Threads::Threads ${DOJIO_COMMON_LINK_FLAGS})
+    target_link_libraries(${target_name} PRIVATE cxxopts::cxxopts ${DEMO_LIBS} Threads::Threads ${DOJIO_COMMON_LINK_FLAGS})
     target_compile_options(${target_name} PRIVATE ${DOJIO_COMMON_FLAGS})
 endfunction()
 

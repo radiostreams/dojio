@@ -432,21 +432,26 @@ BindOp bind(FileDescriptor fd, Ipv4Endpoint endpoint);
 /// where the sockaddr_in6 is built from the endpoint).
 BindOp bind(FileDescriptor fd, Ipv6Endpoint endpoint);
 
-/// connect(2) on fd to an IPv4 endpoint.
+/// connect(2) on fd to an IPv4 or IPv6 endpoint.
 ///
-/// The sockaddr_in is stored inside the operation (static buffer), so no C socket
-/// type appears in the public API.
+/// The sockaddr_in / sockaddr_in6 is stored inside the operation (static buffer),
+/// so no C socket type appears in the public API.
 struct ConnectOp {
   FileDescriptor fd;
-  Ipv4Endpoint endpoint;
-  StaticBuffer<k_sockaddr_in_size> addr{}; // sockaddr_in storage, filled by the factory
+  std::variant<Ipv4Endpoint, Ipv6Endpoint> endpoint;
+  StaticBuffer<k_sockaddr_storage_size> addr{}; // sockaddr_in / sockaddr_in6 storage, filled by the factory
+  std::uint32_t addr_len = 0;                    // filled by the factory
   using result_value = ConnectResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
-/// Constructs a ConnectOp operation (implemented in the library, where the sockaddr_in
-/// is built from the endpoint).
+/// Constructs a ConnectOp operation for an IPv4 endpoint (implemented in the library,
+/// where the sockaddr_in is built from the endpoint).
 ConnectOp connect(FileDescriptor fd, Ipv4Endpoint endpoint);
+
+/// Constructs a ConnectOp operation for an IPv6 endpoint (implemented in the library,
+/// where the sockaddr_in6 is built from the endpoint).
+ConnectOp connect(FileDescriptor fd, Ipv6Endpoint endpoint);
 
 /// Backing operation of Timer: completes when the timeout expires.
 struct TimeoutOp {

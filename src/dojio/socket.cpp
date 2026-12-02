@@ -149,10 +149,27 @@ ConnectOp connect(FileDescriptor fd, Ipv4Endpoint endpoint) {
   sa.sin_family = AF_INET;
   sa.sin_addr.s_addr = htonl(endpoint.address);
   sa.sin_port = htons(endpoint.port);
-  static_assert(sizeof(sa) <= k_sockaddr_in_size);
+  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
   // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
   // aligned buffer
   std::memcpy(op.addr.data(), &sa, sizeof(sa));
+  op.addr_len = static_cast<std::uint32_t>(sizeof(sa));
+  return op;
+}
+
+ConnectOp connect(FileDescriptor fd, Ipv6Endpoint endpoint) {
+  ConnectOp op{};
+  op.fd = fd;
+  op.endpoint = endpoint;
+  sockaddr_in6 sa{};
+  sa.sin6_family = AF_INET6;
+  sa.sin6_addr = std::bit_cast<decltype(sa.sin6_addr)>(endpoint.address);
+  sa.sin6_port = htons(endpoint.port);
+  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
+  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
+  // aligned buffer
+  std::memcpy(op.addr.data(), &sa, sizeof(sa));
+  op.addr_len = static_cast<std::uint32_t>(sizeof(sa));
   return op;
 }
 

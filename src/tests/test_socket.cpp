@@ -182,6 +182,94 @@ TEST_CASE("Connect operation connects to a listening localhost server") {
   }
 }
 
+TEST_CASE("Connect operation connects to a listening IPv6 server") {
+  if (!ipv6_loopback_available()) {
+    MESSAGE("IPv6 loopback is not available on this system: skipping the IPv6 connect test");
+    return;
+  }
+  for (const bool sqpoll : {true, false}) {
+    CAPTURE(sqpoll);
+    auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
+    REQUIRE(ring_engine_result.has_value());
+    auto engine = std::move(ring_engine_result).value();
+    CHECK(engine->sqpoll_enabled() == sqpoll);
+    using Mode = dojio::RingEngine::ProcessMode;
+
+    auto server =
+        dojio::create_socket(dojio::AddressFamily::Inet6, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp);
+    REQUIRE(server.has_value());
+    const std::int32_t lfd = server->value();
+    const std::int32_t one = 1;
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    // bind through the RingEngine (inline Bind operation) to an ephemeral [::1] port
+    bool bound = false;
+    engine->submit(dojio::bind(dojio::FileDescriptor{lfd}, dojio::Ipv6Endpoint::loopback(0)),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::BindResult> r) {
+                     REQUIRE(r.has_value());
+                     CHECK(r->fd.value() == lfd);
+                     bound = true;
+                   });
+    engine->process(Mode::Batch);
+    CHECK(bound);
+
+    sockaddr_in6 addr{};
+    socklen_t alen = sizeof(addr);
+    REQUIRE(::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
+    const auto port = static_cast<std::uint16_t>(ntohs(addr.sin6_port));
+
+    engine->submit(dojio::listen(dojio::FileDescriptor{lfd}, 16),
+                   [](dojio::RingEngine&, dojio::Result<dojio::ListenResult>) {});
+    engine->process(Mode::Batch);
+
+    auto client =
+        dojio::create_socket(dojio::AddressFamily::Inet6, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp);
+    REQUIRE(client.has_value());
+    const std::int32_t cfd = client->value();
+
+    bool connected = false;
+    engine->submit(dojio::connect(dojio::FileDescriptor{cfd}, dojio::Ipv6Endpoint::loopback(port)),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) {
+                     REQUIRE(r.has_value());
+                     CHECK(r->fd.value() == cfd);
+                     connected = true;
+                   });
+    engine->process(Mode::Batch);
+    CHECK(connected);
+
+    // the server side accepts the connection
+    dojio::FileDescriptor accepted{-1};
+    engine->submit(dojio::accept(dojio::FileDescriptor{lfd}),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::AcceptResult> r) {
+                     REQUIRE(r.has_value());
+                     accepted = r->fd;
+                   });
+    engine->process(Mode::Batch);
+    REQUIRE(accepted.value() >= 0);
+
+    // data flows over the ring-connected IPv6 socket
+    std::string received;
+    engine->submit(dojio::recv(accepted, std::vector<std::byte>(16)),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::RecvResult<std::vector<std::byte>>> r) {
+                     REQUIRE(r.has_value());
+                     received = to_string(r->buffer);
+                   });
+    engine->submit(dojio::send(dojio::FileDescriptor{cfd}, to_bytes("ipv6-connect")),
+                   [](dojio::RingEngine&, dojio::Result<dojio::SendResult<std::vector<std::byte>>> r) {
+                     REQUIRE(r.has_value());
+                     CHECK(r->size == 12);
+                   });
+    engine->process(Mode::Batch);
+    CHECK(received == "ipv6-connect");
+
+    engine->submit(dojio::close(accepted), [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
+    engine->submit(dojio::close(dojio::FileDescriptor{cfd}),
+                   [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
+    engine->process(Mode::Batch);
+    ::close(lfd);
+  }
+}
+
 TEST_CASE("Connect to a closed port fails with ECONNREFUSED") {
   for (const bool sqpoll : {true, false}) {
     CAPTURE(sqpoll);

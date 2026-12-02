@@ -43,9 +43,22 @@ FetchContent_Declare(
   GIT_TAG 12.1.0
 )
 
+##
+##  cxxopts — command line option parsing, used by the demos only
+##
+set(CXXOPTS_BUILD_TESTS OFF CACHE BOOL "disable cxxopts tests" FORCE)
+set(CXXOPTS_BUILD_EXAMPLES OFF CACHE BOOL "disable cxxopts examples" FORCE)
+set(CXXOPTS_ENABLE_INSTALL OFF CACHE BOOL "do not install cxxopts with dojio" FORCE)
+FetchContent_Declare(
+  cxxopts
+  GIT_REPOSITORY https://github.com/jarro2783/cxxopts.git
+  GIT_TAG v3.3.1
+  GIT_SHALLOW TRUE
+)
+
 # doctest must not install itself into the dojio package; tl_expected installs its
 # single header (tl/expected.hpp) into include/, which the public dojio headers need
-FetchContent_MakeAvailable(doctest nanobench tl_expected fmt)
+FetchContent_MakeAvailable(doctest nanobench tl_expected fmt cxxopts)
 
 # dojio uses fmt in header-only mode: the installed static library is then
 # self-contained and consumers do not need libfmt
