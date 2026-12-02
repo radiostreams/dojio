@@ -172,3 +172,9 @@ tuple of `std::uint8_t`.
 ```sh
 task format
 ```
+
+## License
+
+Distributed under the [Boost Software License, Version 1.0](LICENSE).
+
+Copyright (c) 2026, Adrien Devresse and Dojio contributors

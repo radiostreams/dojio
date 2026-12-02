@@ -2,7 +2,6 @@
 # Todo items
 
 ## Easy
-- Add license file
 - Add Defer action
 - Add joinable
 
