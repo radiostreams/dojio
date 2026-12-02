@@ -164,8 +164,7 @@ void client_recv(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::int32_t
 } // namespace
 
 int main(int argc, char** argv) {
-  cxxopts::Options options("demo_tcp_hello",
-                           "Single-threaded TCP hello-world server with N multi-threaded clients.");
+  cxxopts::Options options("demo_tcp_hello", "Single-threaded TCP hello-world server with N multi-threaded clients.");
   // clang-format off
   options.add_options()
       ("c,clients", "Number of client threads", cxxopts::value<std::int32_t>()->default_value("4"), "N")

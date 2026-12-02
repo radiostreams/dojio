@@ -440,7 +440,7 @@ struct ConnectOp {
   FileDescriptor fd;
   std::variant<Ipv4Endpoint, Ipv6Endpoint> endpoint;
   StaticBuffer<k_sockaddr_storage_size> addr{}; // sockaddr_in / sockaddr_in6 storage, filled by the factory
-  std::uint32_t addr_len = 0;                    // filled by the factory
+  std::uint32_t addr_len = 0;                   // filled by the factory
   using result_value = ConnectResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
