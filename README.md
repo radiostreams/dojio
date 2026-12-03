@@ -152,7 +152,27 @@ cd build-agent
 ctest -V
 ```
 
-### Benchmarks and demos
+### Demos
+
+```sh
+cd <build_dir>
+
+# UDP ping-pong: reports latency. Run with --help for the options.
+# usage: demo_udp_pingpong [--iterations N] [--payload N] [--ipv6] [--sqpoll]
+./demo_udp_pingpong
+
+# TCP hello world: reports throughput. Run with --help for the options.
+# usage: demo_tcp_hello [--clients N] [--messages N] [--port N] [--ipv6] [--sqpoll]
+./demo_tcp_hello
+
+# File write: blocking POSIX vs concurrent RingEngine, reports wall-clock time.
+# usage: demo_file_rw [--base DIR]
+./demo_file_rw
+```
+
+The demos accept the positional forms shown in their historical usage
+(`demo_udp_pingpong 200 64`, `demo_tcp_hello 2 500 42123`,
+`demo_file_rw /tmp`) as well as the named options above.
 
 ### Install
 
