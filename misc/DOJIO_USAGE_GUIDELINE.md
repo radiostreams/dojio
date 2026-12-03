@@ -36,18 +36,11 @@
 
 *Consequences if not respected*: Crash, memory corruptions, deadlock
 
+### Rule #4: Avoid std::function for callback type erasing
 
+*Reason*: std::function has a performance cost. Try to avoid it when you can
 
-## Behavior documentation
+*Solution*: Pass your lambda directly to submit. If you have mutual dependencies betweem the lambda, use free functions with forward declarations.
 
+*Consequences if not respected*: Reduced performance, excessive memory allocation and poor readability.
 
-`RingEngine::process()` selects how the queued operations are driven:
-i
-| Mode | Behavior |
-| ---- | -------- |
-| `Batch` | Process every queued operation (ring and inline, including the ones chained from callbacks) until none is left. |
-| `Forever` | Like `Batch`, but returns early when `request_stop()` is called. |
-| `NonBlocking` | Submit the queued operations and dispatch only the completions that are already ready; never blocks. |
-| `WaitOnce` | Submit, then wait for at least one completion when operations are still pending, dispatch the ready ones and return. |
- 
-- 
