@@ -2,7 +2,7 @@
 // single dojio::RingEngine. Each datagram goes client -> server -> client; the demo
 // reports the round-trip latency distribution.
 //
-// usage: demo_udp_pingpong [iterations=10000] [payload_size=64]
+// usage: demo_udp_pingpong [options]  (see --help; positional iterations/payload_size are accepted)
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -15,6 +15,7 @@
 #include <cstdio> // for stderr
 #include <cstdlib>
 #include <cstring>
+#include <cxxopts.hpp>
 #include <fmt/format.h>
 #include <memory_resource>
 #include <numeric>
@@ -38,27 +39,32 @@ struct Counters {
   std::chrono::steady_clock::time_point send_a_time{};
 };
 
+/// A bound address, stored as a sockaddr_storage so it covers both IPv4 and IPv6.
+struct BoundAddress {
+  sockaddr_storage storage{};
+  socklen_t length = 0;
+};
+
 /// Creates and binds a UDP socket on an ephemeral loopback port through the engine.
-/// Fills bound_addr with the port the kernel assigned.
-std::int32_t make_udp_socket(dojio::RingEngine& engine, sockaddr_in& bound_addr) {
+/// Fills bound with the endpoint the kernel assigned.
+std::int32_t make_udp_socket(dojio::RingEngine& engine, dojio::AddressFamily family, bool ipv6, BoundAddress& bound) {
   const std::int32_t fd =
-      dojio::result_or_fail(
-          dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp),
-          "socket")
+      dojio::result_or_fail(dojio::create_socket(family, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp),
+                            "socket")
           .value();
   // bind through the RingEngine (IORING_OP_BIND on a recent kernel, inline bind(2) otherwise) to an
   // ephemeral loopback port
-  engine.submit(
-      dojio::bind(dojio::FileDescriptor{fd}, dojio::Ipv4Endpoint::loopback(0)),
-      [](dojio::RingEngine&, dojio::Result<dojio::BindResult> r) { dojio::result_or_fail(std::move(r), "bind"); });
+  dojio::BindOp bind_op = ipv6 ? dojio::bind(dojio::FileDescriptor{fd}, dojio::Ipv6Endpoint::loopback(0))
+                               : dojio::bind(dojio::FileDescriptor{fd}, dojio::Ipv4Endpoint::loopback(0));
+  engine.submit(std::move(bind_op), [](dojio::RingEngine&, dojio::Result<dojio::BindResult> r) {
+    dojio::result_or_fail(std::move(r), "bind");
+  });
   engine.process(dojio::RingEngine::ProcessMode::Batch);
-  sockaddr_in addr{};
-  socklen_t len = sizeof(addr);
-  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+  bound.length = sizeof(bound.storage);
+  if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound.storage), &bound.length) != 0) {
     fmt::print(stderr, "getsockname: {}\n", std::error_code(errno, std::system_category()).message());
     std::exit(1);
   }
-  bound_addr = addr;
   return fd;
 }
 
@@ -144,20 +150,53 @@ void ping_a_send(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::uint64_
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
-  const std::int32_t iterations = argc > 1 ? static_cast<std::int32_t>(std::atoi(argv[1])) : 10000;
-  const std::uint64_t payload_size = argc > 2 ? static_cast<std::uint64_t>(std::atoi(argv[2])) : 64;
-  const bool sqpoll = false;
+  cxxopts::Options options("demo_udp_pingpong",
+                           "Two UDP sockets on the loopback interface exchange datagrams through one RingEngine.");
+  // clang-format off
+  options.add_options()
+      ("i,iterations", "Number of round trips", cxxopts::value<std::int32_t>()->default_value("10000"), "N")
+      ("p,payload", "Payload size in bytes", cxxopts::value<std::int32_t>()->default_value("64"), "N")
+      ("6,ipv6", "Use the IPv6 loopback address (::1) instead of 127.0.0.1")
+      ("s,sqpoll", "Enable io_uring SQ polling (requires privileges)")
+      ("h,help", "Print this help and exit");
+  // clang-format on
+  // the historical positional form (iterations payload_size) keeps working, and the
+  // options stay visible in --help
+  options.parse_positional({"iterations", "payload"});
+  options.show_positional_help();
+
+  cxxopts::ParseResult args;
+  try {
+    args = options.parse(argc, argv);
+  } catch (const cxxopts::exceptions::exception& error) {
+    fmt::print(stderr, "{}: {}\n\n{}", options.program(), error.what(), options.help());
+    return 1;
+  }
+  if (args.count("help") != 0) {
+    fmt::print("{}", options.help());
+    return 0;
+  }
+
+  const std::int32_t iterations = args["iterations"].as<std::int32_t>();
+  const std::uint64_t payload_size = static_cast<std::uint64_t>(args["payload"].as<std::int32_t>());
+  const bool ipv6 = args.count("ipv6") != 0;
+  const bool sqpoll = args.count("sqpoll") != 0;
+  if (iterations <= 0 || payload_size == 0) {
+    fmt::print(stderr, "iterations and payload must be positive\n");
+    return 1;
+  }
+  const dojio::AddressFamily family = ipv6 ? dojio::AddressFamily::Inet6 : dojio::AddressFamily::Inet;
 
   auto engine = dojio::result_or_fail(
       dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256, .sqpoll = sqpoll}), "ring engine");
 
-  sockaddr_in addr_a{};
-  sockaddr_in addr_b{};
-  const std::int32_t a = make_udp_socket(*engine, addr_a);
-  const std::int32_t b = make_udp_socket(*engine, addr_b);
+  BoundAddress addr_a{};
+  BoundAddress addr_b{};
+  const std::int32_t a = make_udp_socket(*engine, family, ipv6, addr_a);
+  const std::int32_t b = make_udp_socket(*engine, family, ipv6, addr_b);
   // connect both sockets so the Send/Recv operations can be used
-  if (::connect(a, reinterpret_cast<const sockaddr*>(&addr_b), sizeof(addr_b)) != 0 ||
-      ::connect(b, reinterpret_cast<const sockaddr*>(&addr_a), sizeof(addr_a)) != 0) {
+  if (::connect(a, reinterpret_cast<const sockaddr*>(&addr_b.storage), addr_b.length) != 0 ||
+      ::connect(b, reinterpret_cast<const sockaddr*>(&addr_a.storage), addr_a.length) != 0) {
     fmt::print(stderr, "connect: {}\n", std::error_code(errno, std::system_category()).message());
     return 1;
   }

@@ -55,7 +55,7 @@ The library ships as a static library, with tests built on
 [doctest](https://github.com/doctest/doctest) and benchmarks built on
 [nanobench](https://github.com/martinus/nanobench).
 
-### Operation model
+### Usage
 
 
 #### Async mode
@@ -76,20 +76,18 @@ const dojio::OperationId id =
                   });
 ```
 
+### Usage guideline
 
-### Processing options
 
-`RingEngine::process()` selects how the queued operations are driven:
-i
-| Mode | Behavior |
-| ---- | -------- |
-| `Batch` | Process every queued operation (ring and inline, including the ones chained from callbacks) until none is left. |
-| `Forever` | Like `Batch`, but returns early when `request_stop()` is called. |
-| `NonBlocking` | Submit the queued operations and dispatch only the completions that are already ready; never blocks. |
-| `WaitOnce` | Submit, then wait for at least one completion when operations are still pending, dispatch the ready ones and return. |
+Read [Usage guideline](./misc/DOJIO_USAGE_GUIDELINE.md) for more information
 
+### Performance
+
+TODO
 
 ## Compilation instructions
+
+
 
 ### Requirements
 
@@ -98,12 +96,13 @@ i
 - A C++20 compiler (the project also builds cleanly with clang and GCC).
 - CMake >= 3.22, a generator such as Ninja, and a network connection for the
   first configure (dependencies are fetched via `FetchContent`).
-- Dependencies are fetched automatically: `doctest`, `nanobench`, `tl::expected`
-  and `fmt` (used in header-only mode).
+- Dependencies are fetched automatically: `doctest`, `nanobench`, `tl::expected`,
+  `fmt` (used in header-only mode) and `cxxopts` (used by the demos to parse their
+  command line).
 
 ### Portability
 
-Incoming
+Tested on Linux x86-64 and armv8
 
 ### Build
 
@@ -153,24 +152,27 @@ cd build-agent
 ctest -V
 ```
 
-### Benchmarks and demos
+### Demos
 
 ```sh
-cd build-agent
-./nanobench_ring_engine
-./nanobench_memory_pool
+cd <build_dir>
 
-# UDP ping-pong: reports latency. usage: demo_udp_pingpong [iterations=10000] [payload_size=64] [sqpoll=1]
+# UDP ping-pong: reports latency. Run with --help for the options.
+# usage: demo_udp_pingpong [--iterations N] [--payload N] [--ipv6] [--sqpoll]
 ./demo_udp_pingpong
 
-# TCP hello world: reports throughput.
-# usage: demo_tcp_hello [threads=4] [messages_per_connection=20000] [base_port=24100] [sqpoll=1]
+# TCP hello world: reports throughput. Run with --help for the options.
+# usage: demo_tcp_hello [--clients N] [--messages N] [--port N] [--ipv6] [--sqpoll]
 ./demo_tcp_hello
 
 # File write: blocking POSIX vs concurrent RingEngine, reports wall-clock time.
-# usage: demo_file_rw [base_directory=/tmp]
+# usage: demo_file_rw [--base DIR]
 ./demo_file_rw
 ```
+
+The demos accept the positional forms shown in their historical usage
+(`demo_udp_pingpong 200 64`, `demo_tcp_hello 2 500 42123`,
+`demo_file_rw /tmp`) as well as the named options above.
 
 ### Install
 

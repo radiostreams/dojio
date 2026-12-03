@@ -269,7 +269,7 @@ private:
       sqe.opcode = static_cast<std::uint8_t>(IoOp::Connect);
       sqe.fd = op_.fd.value();
       sqe.addr = detail::uring_cast<std::uintptr_t>(op_.addr.data());
-      sqe.addr2 = k_sockaddr_in_size;
+      sqe.addr2 = op_.addr_len;
     } else if constexpr (std::is_same_v<Operation, CloseOp>) {
       sqe.opcode = static_cast<std::uint8_t>(IoOp::Close);
       sqe.fd = op_.fd.value();

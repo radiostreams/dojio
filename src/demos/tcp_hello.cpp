@@ -13,7 +13,7 @@
 // buffer memory is allocated on the I/O path and the layout is stable for the whole
 // run. Only the counters are shared, kept in a dojio::SharedValue.
 //
-// usage: demo_tcp_hello [clients=4] [messages_per_connection=20000] [base_port=24100]
+// usage: demo_tcp_hello [options]  (see --help; positional clients/messages/port are accepted)
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -22,9 +22,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio> // for stderr
-#include <cstdlib>
+#include <cxxopts.hpp>
 #include <fmt/format.h>
 #include <memory_resource>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -163,10 +164,43 @@ void client_recv(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::int32_t
 } // namespace
 
 int main(int argc, char** argv) {
-  const std::int32_t num_clients = argc > 1 ? static_cast<std::int32_t>(std::atoi(argv[1])) : 4;
-  const std::int32_t messages = argc > 2 ? static_cast<std::int32_t>(std::atoi(argv[2])) : 20000;
-  const std::uint16_t base_port = argc > 3 ? static_cast<std::uint16_t>(std::atoi(argv[3])) : 24100;
-  const bool sqpoll = false;
+  cxxopts::Options options("demo_tcp_hello", "Single-threaded TCP hello-world server with N multi-threaded clients.");
+  // clang-format off
+  options.add_options()
+      ("c,clients", "Number of client threads", cxxopts::value<std::int32_t>()->default_value("4"), "N")
+      ("m,messages", "Messages exchanged per connection", cxxopts::value<std::int32_t>()->default_value("20000"), "N")
+      ("p,port", "Base TCP port the server listens on", cxxopts::value<std::int32_t>()->default_value("24100"), "N")
+      ("6,ipv6", "Use the IPv6 loopback address (::1) instead of 127.0.0.1")
+      ("s,sqpoll", "Enable io_uring SQ polling (requires privileges)")
+      ("h,help", "Print this help and exit");
+  // clang-format on
+  // the historical positional form (clients messages port) keeps working, and the
+  // options stay visible in --help
+  options.parse_positional({"clients", "messages", "port"});
+  options.show_positional_help();
+
+  cxxopts::ParseResult args;
+  try {
+    args = options.parse(argc, argv);
+  } catch (const cxxopts::exceptions::exception& error) {
+    fmt::print(stderr, "{}: {}\n\n{}", options.program(), error.what(), options.help());
+    return 1;
+  }
+  if (args.count("help") != 0) {
+    fmt::print("{}", options.help());
+    return 0;
+  }
+
+  const std::int32_t num_clients = args["clients"].as<std::int32_t>();
+  const std::int32_t messages = args["messages"].as<std::int32_t>();
+  const std::uint16_t base_port = static_cast<std::uint16_t>(args["port"].as<std::int32_t>());
+  const bool ipv6 = args.count("ipv6") != 0;
+  const bool sqpoll = args.count("sqpoll") != 0;
+  if (num_clients <= 0 || messages <= 0) {
+    fmt::print(stderr, "clients and messages must be positive\n");
+    return 1;
+  }
+  const dojio::AddressFamily family = ipv6 ? dojio::AddressFamily::Inet6 : dojio::AddressFamily::Inet;
   const dojio::RingEngineOptions engine_opts{.entries = 1024, .sqpoll = sqpoll};
 
   std::atomic<std::int32_t> ready{0};
@@ -184,17 +218,18 @@ int main(int argc, char** argv) {
                                             static_cast<std::uint64_t>(2) * static_cast<std::uint64_t>(num_clients)),
         "server: memory pool");
     const std::int32_t lfd =
-        dojio::result_or_fail(dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream,
-                                                   dojio::SocketProtocol::Tcp, dojio::SocketFlag::CloExec),
+        dojio::result_or_fail(dojio::create_socket(family, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
+                                                   dojio::SocketFlag::CloExec),
                               "server: socket")
             .value();
     const std::int32_t one = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     // bind through the RingEngine (IORING_OP_BIND on a recent kernel, inline bind(2) otherwise)
-    engine->submit(dojio::bind(dojio::FileDescriptor{lfd}, dojio::Ipv4Endpoint::loopback(base_port)),
-                   [](dojio::RingEngine&, dojio::Result<dojio::BindResult> r) {
-                     dojio::result_or_fail(std::move(r), "server: bind");
-                   });
+    dojio::BindOp bind_op = ipv6 ? dojio::bind(dojio::FileDescriptor{lfd}, dojio::Ipv6Endpoint::loopback(base_port))
+                                 : dojio::bind(dojio::FileDescriptor{lfd}, dojio::Ipv4Endpoint::loopback(base_port));
+    engine->submit(std::move(bind_op), [](dojio::RingEngine&, dojio::Result<dojio::BindResult> r) {
+      dojio::result_or_fail(std::move(r), "server: bind");
+    });
     engine->process(dojio::RingEngine::ProcessMode::Batch);
     // listen through the RingEngine (IORING_OP_LISTEN on a recent kernel, inline listen(2) otherwise)
     engine->submit(dojio::listen(dojio::FileDescriptor{lfd}, 128),
@@ -224,16 +259,17 @@ int main(int argc, char** argv) {
       dojio::RegisteredMemoryPool pool = dojio::result_or_fail(
           dojio::RegisteredMemoryPool::create(engine->ring(), k_message_size, 2), fmt::format("client {}", i));
       const std::int32_t fd =
-          dojio::result_or_fail(
-              dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp),
-              fmt::format("client {}: socket", i))
+          dojio::result_or_fail(dojio::create_socket(family, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp),
+                                fmt::format("client {}: socket", i))
               .value();
       // connect through the engine with the Connect operation (the server is listening:
       // the ready counter was incremented after its listen completed)
-      engine->submit(dojio::connect(dojio::FileDescriptor{fd}, dojio::Ipv4Endpoint::loopback(base_port)),
-                     [](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) {
-                       dojio::result_or_fail(std::move(r), "client: connect");
-                     });
+      dojio::ConnectOp connect_op =
+          ipv6 ? dojio::connect(dojio::FileDescriptor{fd}, dojio::Ipv6Endpoint::loopback(base_port))
+               : dojio::connect(dojio::FileDescriptor{fd}, dojio::Ipv4Endpoint::loopback(base_port));
+      engine->submit(std::move(connect_op), [](dojio::RingEngine&, dojio::Result<dojio::ConnectResult> r) {
+        dojio::result_or_fail(std::move(r), "client: connect");
+      });
       engine->process(dojio::RingEngine::ProcessMode::Batch);
 
       dojio::SharedValue<ClientCounters> counters =
