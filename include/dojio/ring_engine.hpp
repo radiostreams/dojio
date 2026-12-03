@@ -96,7 +96,7 @@ public:
   /// Selects how process() behaves.
   enum class ProcessMode : std::uint8_t {
     Batch,       ///< process every queued operation (ring and inline) until none is left
-    Forever,     ///< like Batch, but returns early when request_stop() is called
+    Forever,     ///< Process forever. Do not return until request_stop() is called
     NonBlocking, ///< submit queued ops and dispatch only already-ready completions without blocking
     WaitOnce,    ///< submit queued ops, wait for at least one completion if any are pending, dispatch and return
   };
