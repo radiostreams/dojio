@@ -26,4 +26,6 @@
 ## Formatting instructions
 - Run `task format`
 
+## Usage instructions
 
+- If you are using Dojio API in an other project, respect the rules defined in @misc/CODE_GUIDELINES.md 
