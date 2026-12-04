@@ -1,22 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
 
-# The version is declared once, in the pkg-config package file, and reused as the
-# CMake project version and to generate the version header returned by
-# dojio::dojio_version().
-file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/dojio.pc.in" DOJIO_PC_VERSION_LINE
-    REGEX "^Version:[ \t]*[0-9]+\\.[0-9]+\\.[0-9]+")
-if(NOT DOJIO_PC_VERSION_LINE)
-message(FATAL_ERROR "dojio.pc.in must declare a x.y.z Version field")
-endif()
-string(REGEX REPLACE "^Version:[ \t]*([0-9]+\\.[0-9]+\\.[0-9]+)" "\\1"
-    DOJIO_VERSION "${DOJIO_PC_VERSION_LINE}")
+# The version is declared once in CMake and propagated to the pkg-config file
+# and to the version header returned by dojio::dojio_version().
+project(dojio VERSION 0.4.0 LANGUAGES CXX)
 
-project(dojio VERSION ${DOJIO_VERSION} LANGUAGES CXX)
-
-string(REPLACE "." ";" DOJIO_VERSION_COMPONENTS "${DOJIO_VERSION}")
-list(GET DOJIO_VERSION_COMPONENTS 0 DOJIO_VERSION_MAJOR)
-list(GET DOJIO_VERSION_COMPONENTS 1 DOJIO_VERSION_MINOR)
-list(GET DOJIO_VERSION_COMPONENTS 2 DOJIO_VERSION_PATCH)
+set(DOJIO_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
+set(DOJIO_VERSION_MINOR ${PROJECT_VERSION_MINOR})
+set(DOJIO_VERSION_PATCH ${PROJECT_VERSION_PATCH})
 
 include(CTest)
 include(GNUInstallDirs)

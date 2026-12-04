@@ -88,7 +88,7 @@ else()
     list(APPEND DOJIO_PLATFORM_HEADERS "dojio/io_uring_stub.hpp")
 endif()
 
-# the version declared in dojio.pc.in is baked into the private version header so
+# the CMake project version is baked into the private version header so
 # that dojio_version() reports the packaged version without any runtime lookup
 configure_file(
     "${CMAKE_CURRENT_SOURCE_DIR}/dojio/version_config.hpp.in"
