@@ -2,3 +2,5 @@ instructions/*
 build/*
 build-agent/*
 
+result
+result-*

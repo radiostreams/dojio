@@ -14,25 +14,24 @@ permissions:
 
 env:
   NIX_CONFIG: 'experimental-features = nix-command flakes'
-  # pinned nixpkgs, same rev as the Taskfile (provides clang-tools/clang-format 18)
-  NIXPKGS_REV: '5646423bfac84ec68dfc60f2a322e627ef0d6a95'
 
+# Every job builds a target of the flake (flake.nix): the toolchain, the
+# dependency sources and the nixpkgs revision all come from flake.lock, and the
+# derivations themselves run the test suite (and the benchmarks when the target
+# is a *-bench one) in their check phase.
 jobs:
-  # (1) run nix-format (clang-format 18 from the pinned nixpkgs) and fail if
-  # the working tree is not already formatted
+  # (1) check the C++ formatting with the clang-format shipped by the dev shell
   nix-format:
     name: nix-format check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: cachix/install-nix-action@v31
-      - name: Run nix-format and fail if anything is reformatted
-        run: |
-          nix shell "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#go-task" --command task nix-format
-          git diff --exit-code
+      - name: Check formatting and fail if anything is reformatted
+        run: nix develop --command task check-format > /dev/null
 
-  # (2) + (3) build with gcc and with clang through nix, then run the tests
-  # and the benchmarks
+  # (2) + (3) build with gcc and with clang, then run the tests (check phase of
+  # the package) and the benchmarks (check phase of the *-bench package)
   build-test-bench:
     name: ${{ matrix.compiler.name }} build + tests + benches
     runs-on: ubuntu-latest
@@ -41,37 +40,17 @@ jobs:
       matrix:
         compiler:
           - name: gcc
-            nix_pkg: gcc
-            cc: gcc
-            cxx: g++
+            package: dojio
           - name: clang
-            nix_pkg: llvmPackages_18.clang
-            cc: clang
-            cxx: clang++
+            package: dojio-clang
     steps:
       - uses: actions/checkout@v6
       - uses: cachix/install-nix-action@v31
-      - name: Configure, build, test and bench with ${{ matrix.compiler.name }} via nix
-        run: |
-          nix shell \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#${{ matrix.compiler.nix_pkg }}" \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#cmake" \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#ninja" \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#git" \
-            "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#cacert" \
-            --command sh -c '
-              set -e
-              build_dir="build-ci-${{ matrix.compiler.name }}"
-              cmake -G Ninja -S . -B "$build_dir" \
-                -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-                -DDOJIO_LTO_OPT=OFF \
-                -DCMAKE_C_COMPILER="${{ matrix.compiler.cc }}" \
-                -DCMAKE_CXX_COMPILER="${{ matrix.compiler.cxx }}"
-              cmake --build "$build_dir"
-              ctest --test-dir "$build_dir" --output-on-failure
-              "$build_dir/src/nanobench_ring_engine"
-              "$build_dir/src/nanobench_memory_pool"
-            '
+      - name: Build, test and bench with ${{ matrix.compiler.name }} via nix
+        run: >-
+          nix build -L
+          .#${{ matrix.compiler.package }}
+          .#${{ matrix.compiler.package }}-bench
 
   # (4) build and run the tests under AddressSanitizer (address and memory
   # errors, including leaks), with the most aggressive runtime checks
@@ -81,10 +60,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: cachix/install-nix-action@v31
-      - name: Configure, build and test with AddressSanitizer
-        run: |
-          nix shell "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#go-task" \
-            --command task nix-sanitizer-address
+      - name: Build and test with AddressSanitizer via nix
+        run: nix build -L .#dojio-address-sanitizer
 
   # (5) build and run the tests under UndefinedBehaviorSanitizer
   sanitizer-undefined:
@@ -93,7 +70,5 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: cachix/install-nix-action@v31
-      - name: Configure, build and test with UndefinedBehaviorSanitizer
-        run: |
-          nix shell "github:NixOS/nixpkgs/${{ env.NIXPKGS_REV }}#go-task" \
-            --command task nix-sanitizer-undefined
+      - name: Build and test with UndefinedBehaviorSanitizer via nix
+        run: nix build -L .#dojio-undefined-sanitizer

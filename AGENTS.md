@@ -1,4 +1,3 @@
-
 ## Code style instructions
 - Follow `misc/CODE_GUIDELINES.md`
 - Use '//' comment style and '///' for documentations
@@ -16,9 +15,23 @@
 - For the rest, in C++ use a style similar to the CPP core guidelines
 
 ## Compilation instructions
+ - dojio (the asynchronous io_uring runtime) is pulled with CMake FetchContent. When a
+   sibling `../dojio` checkout exists it is reused as the FetchContent source directory,
+   so the build also works offline; otherwise the pinned upstream repository is cloned.
+   Pass `-DKIWAII_EXTERNAL_DOJII=ON` to skip FetchContent for dojio and resolve it
+   through pkg-config instead (`pkg_check_modules(DOJIO IMPORTED_TARGET dojio)`);
+   fmt, doctest and nanobench are still fetched with FetchContent.
+ - `cmake --install` ships the public headers, the library and `kiwaii.pc`, which
+   declares `dojio` as a public requirement and `zlib`/`libssl`/`libcrypto` as
+   private ones (resolved by `pkg-config --static`).
+ - HTTPS support needs OpenSSL (`find_package(OpenSSL)`); on a Nix system without a dev
+   shell the headers/libraries are picked up from the store automatically.
  - Create build directory `mkdir -p build-agent`
  - Run `cd build-agent && cmake -G Ninja ../ && ninja -v`
 
+## Dependency resolution
+
+- Read @misc/PACKAGING_GUIDELINES.md for dependency resolution
 
 ## Test instructions
  - Run `ctest -V`
@@ -27,5 +40,6 @@
 - Run `task format`
 
 ## Usage instructions
+ - If you are using Dojio API in an other project, respect the rules defined in @misc/DOJIO_USAGE_GUIDELINE.md
 
-- If you are using Dojio API in an other project, respect the rules defined in @misc/CODE_GUIDELINES.md 
+
