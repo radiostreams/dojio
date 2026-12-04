@@ -25,16 +25,15 @@
   dojio_benchmarks ? false,
 }:
 let
-  # The version is declared once in dojio.pc.in, the same field CMake parses to
-  # set the project version and to generate dojio/version.hpp.
+  # The version is declared once in the VERSION file and propagated to CMake
+  # and to the pkg-config file.
   version =
     let
-      lines = lib.splitString "\n" (builtins.readFile ./dojio.pc.in);
-      version_line = lib.findFirst (line: lib.hasPrefix "Version:" line) null lines;
-      parsed = builtins.match "Version:[[:space:]]*([0-9]+\\.[0-9]+\\.[0-9]+)[[:space:]]*" version_line;
+      version_text = lib.trim (builtins.readFile ./VERSION);
+      parsed = builtins.match "([0-9]+\\.[0-9]+\\.[0-9]+)[[:space:]]*" version_text;
     in
     if parsed == null then
-      throw "dojio.pc.in must declare a x.y.z Version field"
+      throw "VERSION must contain a single x.y.z string"
     else
       builtins.head parsed;
 
@@ -74,7 +73,7 @@ stdenv.mkDerivation {
 
   cmakeFlags = [
     # nixpkgs' cmake hook passes absolute install directories, which the
-    # relocatable dojio.pc.in cannot express; keep the GNUInstallDirs defaults
+    # relocatable generated dojio.pc cannot express; keep the GNUInstallDirs defaults
     "-DCMAKE_INSTALL_LIBDIR=lib"
     "-DCMAKE_INSTALL_INCLUDEDIR=include"
     (lib.cmakeBool "DOJIO_LTO_OPT" dojio_lto)
