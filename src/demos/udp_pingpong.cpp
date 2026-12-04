@@ -2,6 +2,15 @@
 // single dojio::RingEngine. Each datagram goes client -> server -> client; the demo
 // reports the round-trip latency distribution.
 //
+// `window` datagrams are kept in flight per side so the round-trip latency is
+// overlapped and the single engine stays busy. Each datagram carries its own sequence
+// number; the matching send timestamp is kept in memory and looked up on the reply, so
+// one datagram's latency is not confused with the pipeline frontier. Note that the
+// timestamp is taken when the send is submitted, so with window > 1 the reported
+// latency also includes the time the datagram waits behind the other in-flight sends
+// (roughly window / throughput). A UDP datagram keeps its boundaries, so - unlike a TCP
+// stream - several receives can safely be armed at once.
+//
 // usage: demo_udp_pingpong [options]  (see --help; positional iterations/payload_size are accepted)
 
 #include <arpa/inet.h>
@@ -31,12 +40,18 @@ using Bytes = std::vector<std::byte>;
 using RecvResult = dojio::RecvResult<Bytes>;
 using SendResult = dojio::SendResult<Bytes>;
 
+/// Time stamp stored in a datagram to measure its own round-trip latency.
+using Stamp = std::chrono::steady_clock::time_point;
+
 /// Data shared by every completion callback: the counters (and the vectors they fill).
 struct Counters {
-  std::int32_t round_trips = 0;
+  /// Datagrams handed to the engine so far (the pipeline frontier).
+  std::int32_t started = 0;
+  /// Replies received so far.
+  std::int32_t completed = 0;
   std::int32_t failed = 0;
   std::vector<std::int64_t> latencies_ns;
-  std::chrono::steady_clock::time_point send_a_time{};
+  std::vector<Stamp> send_times;
 };
 
 /// A bound address, stored as a sockaddr_storage so it covers both IPv4 and IPv6.
@@ -99,7 +114,8 @@ void echo_b_recv(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::uint64_
       r.request_stop();
       return;
     }
-    echo_b_send(r, fd, payload_size, std::move(counters), std::move(send_buf), std::move(res->buffer));
+    // echo the datagram that was just received; keep the spare buffer for the next recv
+    echo_b_send(r, fd, payload_size, std::move(counters), std::move(res->buffer), std::move(send_buf));
   });
 }
 
@@ -117,13 +133,17 @@ void ping_a_recv(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::uint64_
       r.request_stop();
       return;
     }
+    // the datagram carries its own sequence number: look up when that send was stamped
+    std::int32_t seq = 0;
+    std::memcpy(&seq, res->buffer.data(), sizeof(seq));
     const auto now = std::chrono::steady_clock::now();
-    counters->latencies_ns.push_back(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(now - counters->send_a_time).count());
-    counters->round_trips += 1;
-    if (counters->round_trips < iterations) {
+    counters->latencies_ns[static_cast<std::size_t>(counters->completed)] =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now - counters->send_times[static_cast<std::size_t>(seq)])
+            .count();
+    counters->completed += 1;
+    if (counters->started < iterations) {
       ping_a_send(r, fd, payload_size, iterations, std::move(counters), std::move(send_buf), std::move(res->buffer));
-    } else {
+    } else if (counters->completed >= iterations) {
       r.request_stop();
     }
   });
@@ -132,8 +152,9 @@ void ping_a_recv(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::uint64_
 /// a -> b: stamps the send time, sends the sequence number, then arms the matching receive.
 void ping_a_send(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::uint64_t payload_size, std::int32_t iterations,
                  dojio::SharedValue<Counters> counters, Bytes send_buf, Bytes recv_buf) {
-  counters->send_a_time = std::chrono::steady_clock::now();
-  const std::uint64_t seq = static_cast<std::uint64_t>(counters->round_trips);
+  const std::int32_t seq = counters->started;
+  counters->started += 1;
+  counters->send_times[static_cast<std::size_t>(seq)] = std::chrono::steady_clock::now();
   std::memcpy(send_buf.data(), &seq, sizeof(seq));
   ring.submit(
       dojio::send(fd, std::move(send_buf)), [fd, payload_size, iterations, counters, recv_buf = std::move(recv_buf)](
@@ -156,6 +177,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   options.add_options()
       ("i,iterations", "Number of round trips", cxxopts::value<std::int32_t>()->default_value("10000"), "N")
       ("p,payload", "Payload size in bytes", cxxopts::value<std::int32_t>()->default_value("64"), "N")
+      ("w,window", "Datagrams kept in flight per side", cxxopts::value<std::int32_t>()->default_value("64"), "N")
       ("6,ipv6", "Use the IPv6 loopback address (::1) instead of 127.0.0.1")
       ("s,sqpoll", "Enable io_uring SQ polling (requires privileges)")
       ("h,help", "Print this help and exit");
@@ -179,16 +201,17 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
 
   const std::int32_t iterations = args["iterations"].as<std::int32_t>();
   const std::uint64_t payload_size = static_cast<std::uint64_t>(args["payload"].as<std::int32_t>());
+  const std::int32_t window = args["window"].as<std::int32_t>();
   const bool ipv6 = args.count("ipv6") != 0;
   const bool sqpoll = args.count("sqpoll") != 0;
-  if (iterations <= 0 || payload_size == 0) {
-    fmt::print(stderr, "iterations and payload must be positive\n");
+  if (iterations <= 0 || payload_size == 0 || window <= 0) {
+    fmt::print(stderr, "iterations, payload and window must be positive\n");
     return 1;
   }
   const dojio::AddressFamily family = ipv6 ? dojio::AddressFamily::Inet6 : dojio::AddressFamily::Inet;
 
   auto engine = dojio::result_or_fail(
-      dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256, .sqpoll = sqpoll}), "ring engine");
+      dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 1024, .sqpoll = sqpoll}), "ring engine");
 
   BoundAddress addr_a{};
   BoundAddress addr_b{};
@@ -202,12 +225,19 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   }
 
   dojio::SharedValue<Counters> counters = dojio::SharedValue<Counters>::make(std::pmr::new_delete_resource());
-  counters->latencies_ns.reserve(static_cast<std::size_t>(iterations));
+  counters->latencies_ns.resize(static_cast<std::size_t>(iterations));
+  counters->send_times.resize(static_cast<std::size_t>(iterations));
 
-  ping_a_send(*engine, dojio::FileDescriptor{a}, payload_size, iterations, counters,
-              Bytes(static_cast<std::size_t>(payload_size)), Bytes(static_cast<std::size_t>(payload_size)));
-  echo_b_recv(*engine, dojio::FileDescriptor{b}, payload_size, counters, Bytes(static_cast<std::size_t>(payload_size)),
-              Bytes(static_cast<std::size_t>(payload_size)));
+  // arm the echo side first, then prime the sender pipeline with `window` datagrams
+  const std::int32_t start_chains = std::min(window, iterations);
+  for (std::int32_t i = 0; i < window; ++i) {
+    echo_b_recv(*engine, dojio::FileDescriptor{b}, payload_size, counters,
+                Bytes(static_cast<std::size_t>(payload_size)), Bytes(static_cast<std::size_t>(payload_size)));
+  }
+  for (std::int32_t i = 0; i < start_chains; ++i) {
+    ping_a_send(*engine, dojio::FileDescriptor{a}, payload_size, iterations, counters,
+                Bytes(static_cast<std::size_t>(payload_size)), Bytes(static_cast<std::size_t>(payload_size)));
+  }
 
   const auto t_start = std::chrono::steady_clock::now();
   engine->process(dojio::RingEngine::ProcessMode::Forever);
@@ -217,11 +247,12 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   ::close(a);
   ::close(b);
 
-  std::vector<std::int64_t>& latencies_ns = counters->latencies_ns;
-  if (latencies_ns.empty()) {
-    fmt::print(stderr, "no round trip completed\n");
+  if (counters->failed != 0 || counters->completed != iterations) {
+    fmt::print(stderr, "{} round trips completed, {} failed\n", counters->completed, counters->failed);
     return 1;
   }
+
+  std::vector<std::int64_t>& latencies_ns = counters->latencies_ns;
   std::sort(latencies_ns.begin(), latencies_ns.end());
   const std::int64_t min = latencies_ns.front();
   const std::int64_t max = latencies_ns.back();
@@ -231,15 +262,15 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const double avg = static_cast<double>(std::accumulate(latencies_ns.begin(), latencies_ns.end(), std::int64_t{0})) /
                      static_cast<double>(lat_count);
 
-  fmt::print("dojio UDP ping-pong: {} round trips, payload {} bytes (sqpoll {})\n", counters->round_trips, payload_size,
-             sqpoll ? "on" : "off");
+  fmt::print("dojio UDP ping-pong: {} round trips, payload {} bytes, window {} (sqpoll {})\n", counters->completed,
+             payload_size, window, sqpoll ? "on" : "off");
   fmt::print("  round-trip latency (us): min {:.3f}  avg {:.3f}  p50 {:.3f}  p99 {:.3f}  max {:.3f}\n",
              static_cast<double>(min) / 1e3, avg / 1e3, static_cast<double>(p50) / 1e3, static_cast<double>(p99) / 1e3,
              static_cast<double>(max) / 1e3);
   const double wall_s = static_cast<double>(elapsed) / 1e9;
   fmt::print("  wall time: {:.3f} s, throughput: {:.0f} round trips/s ({:.2f} MiB/s payload)\n", wall_s,
-             static_cast<double>(counters->round_trips) / wall_s,
-             static_cast<double>(counters->round_trips) / wall_s * (2.0 * static_cast<double>(payload_size)) /
+             static_cast<double>(counters->completed) / wall_s,
+             static_cast<double>(counters->completed) / wall_s * (2.0 * static_cast<double>(payload_size)) /
                  (1024.0 * 1024.0));
   return 0;
 }
