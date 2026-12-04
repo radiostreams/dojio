@@ -16,9 +16,11 @@ tasks:
       - find src/ include/ -name '*.[ch]pp' -exec clang-format -i {} \;
     silent: true
 
+  # --dry-run is what makes --Werror report the violations, and xargs (unlike
+  # find -exec) propagates the clang-format exit status to the task
   check-format:
     cmds:
-      - find src/ include/ -name '*.[ch]pp' -exec clang-format -fallback-style=none --Werror {} \;
+      - find src/ include/ -name '*.[ch]pp' -print0 | xargs -0 -r clang-format -fallback-style=none --dry-run --Werror
 
   # Runs clang-format 18 from a pinned nixpkgs
   nix-format:
