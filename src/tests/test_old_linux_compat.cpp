@@ -240,7 +240,7 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs mkdirat through the synchronous pat
     engine->process(Mode::Batch);
     CHECK(created);
 
-    struct stat st{};
+    struct stat st {};
     REQUIRE(::stat(dir.c_str(), &st) == 0);
     CHECK(S_ISDIR(st.st_mode));
     CHECK(engine->count_operations(State::Failed) == 0);
@@ -296,7 +296,7 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs unlinkat through the synchronous pa
     });
     engine->process(Mode::Batch);
     CHECK(unlinked);
-    struct stat st{};
+    struct stat st {};
     CHECK(::stat(file.c_str(), &st) != 0);
     CHECK(engine->count_operations(State::Failed) == 0);
 
