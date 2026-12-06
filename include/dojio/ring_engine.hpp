@@ -61,6 +61,13 @@ class IoUring;
 
 namespace dojio {
 
+/// Directory operations (defined in <dojio/dir.hpp>): declared here so the
+/// RingEngine can expose submit() overloads without depending on the directory
+/// implementation. OpenDirOp is single-shot; ReadDirOp is multi-produce (its callback
+/// returns OperationAction and may be invoked several times).
+struct OpenDirOp;
+struct ReadDirOp;
+
 /// Options controlling how a RingEngine's underlying io_uring instance is set up.
 struct RingEngineOptions {
   /// Number of entries of the submission / completion rings.
@@ -147,6 +154,16 @@ public:
   /// code (counted as a failure). Returns false when the id is unknown.
   bool cancel(OperationId id);
 
+  /// Submits an opendir operation (defined in <dojio/dir.hpp>). Completes with a
+  /// DirHandle owning the directory descriptor, or an ErrorCode.
+  template <typename Callback> OperationId submit(OpenDirOp op, Callback callback);
+
+  /// Submits a readdir operation (defined in <dojio/dir.hpp>). Multi-produce: the
+  /// callback is invoked once per directory entry and returns an OperationAction. One
+  /// bulk is enumerated per completion; the next bulk is rescheduled by resubmitting
+  /// the operation, until the directory is exhausted.
+  template <typename Callback> OperationId submit(ReadDirOp op, Callback callback);
+
   /// Processes operations according to mode, dispatching at most max_tasks
   /// completion callbacks, and returns the number of callbacks dispatched.
   std::uint64_t process(ProcessMode mode, std::uint64_t max_tasks = std::numeric_limits<std::uint64_t>::max());
@@ -216,6 +233,27 @@ private:
   /// possible (publishing immediately on SQPOLL), or defers it to unsubmitted_
   /// when the operation is inline or the SQ ring is full.
   void enqueue_action(OperationId id, ActionBase& action);
+
+  /// Allocates an ActionType in the action pool, registers it in pending_ and
+  /// enqueues it. Used by the operations whose action is not the generic
+  /// Action<Op, Callback> (currently the directory actions). The action is
+  /// constructed as ActionType(id, std::forward<Args>(args)...).
+  template <typename ActionType, typename... Args> OperationId emplace_action(Args&&... args) {
+    static_assert(sizeof(ActionType) <= max_size_action,
+                  "Action exceeds max_size_action: shrink the callback / buffer or raise max_size_action");
+    const OperationId id = pending_.reserve_id();
+    try {
+      std::pmr::polymorphic_allocator<ActionType> allocator{action_pool_};
+      auto action = BoxPtr<ActionType>::make(allocator, id, std::forward<Args>(args)...);
+      ActionBase& action_ref = *action;
+      pending_.assign(id, std::move(action));
+      enqueue_action(id, action_ref);
+    } catch (...) {
+      pending_.erase(id);
+      throw;
+    }
+    return id;
+  }
   /// Reserves a kernel SQE slot and writes action into it. Returns false when the
   /// kernel submission queue is full.
   bool try_enqueue_sqe(ActionBase& action);
