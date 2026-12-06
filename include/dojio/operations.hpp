@@ -541,4 +541,15 @@ concept OperationType =
 template <typename Op>
 concept InlineOperation = std::decay_t<Op>::is_inline;
 
+/// Return value of a multi-produce operation callback.
+///
+/// A multi-produce operation (see ReadDirOp in <dojio/dir.hpp>) invokes its callback
+/// several times, once per produced item. The callback returns Continue to keep the
+/// operation going, or Stop to end it immediately. Single-shot operations ignore the
+/// callback return value.
+enum class OperationAction : std::uint8_t {
+  Stop,     ///< end the operation after the callback returns
+  Continue, ///< keep producing
+};
+
 } // namespace dojio

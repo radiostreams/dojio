@@ -81,7 +81,7 @@ endfunction()
 set(DOJIO_PLATFORM_SOURCES "dojio/memory_pool.cpp")
 set(DOJIO_PLATFORM_HEADERS)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp")
+    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp" "dojio/dir.cpp")
     list(APPEND DOJIO_PLATFORM_HEADERS "dojio/ring.hpp")
 else()
     list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring_engine_stub.cpp")
@@ -104,12 +104,19 @@ dojio_add_library(dojio
 target_include_directories(dojio PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 # unit tests (doctest) — public API only
+# the directory operations are Linux-only (getdents64), so their tests are too
+set(DOJIO_DIR_TEST_SOURCES)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(DOJIO_DIR_TEST_SOURCES "tests/test_dir.cpp" "tests/test_list_recursive.cpp")
+endif()
+
 dojio_add_test(dojio_unit_tests
     SOURCES "tests/entry_point_unit_test.cpp" "tests/test_contracts.cpp" "tests/test_result.cpp"
             "tests/test_box_ptr.cpp" "tests/test_shared_value.cpp" "tests/test_fd_timer.cpp" "tests/test_memory_pool.cpp" "tests/test_operations.cpp"
             "tests/test_ring_engine.cpp" "tests/test_slot_table.cpp" "tests/test_ops_file.cpp" "tests/test_ops_socket.cpp"
             "tests/test_ops_pipe.cpp" "tests/test_socket.cpp" "tests/test_timer.cpp" "tests/test_version.cpp"
             "tests/test_mkdir_recursive.cpp"
+            ${DOJIO_DIR_TEST_SOURCES}
     LIBS dojio fmt::fmt
 )
 
@@ -149,6 +156,13 @@ dojio_add_demo(demo_file_rw
     SOURCES "demos/demo_file_rw.cpp"
     LIBS dojio fmt::fmt
 )
+# the directory operations are Linux-only (getdents64), so is their demo
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    dojio_add_demo(demo_find
+        SOURCES "demos/demo_find.cpp"
+        LIBS dojio fmt::fmt
+    )
+endif()
 
 # the demos are end-to-end programs: running them through CTest exercises the whole
 # io_uring path. They require io_uring, so the tests are limited to Linux; a test
@@ -157,11 +171,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME demo_udp_pingpong_test COMMAND demo_udp_pingpong 200 64)
     add_test(NAME demo_tcp_hello_test COMMAND demo_tcp_hello 2 500 42123)
     add_test(NAME demo_file_rw_test COMMAND demo_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
+    add_test(NAME demo_find_test COMMAND demo_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
 
     # the demos use fixed ports and write large files: keep them from running
     # concurrently with each other or with a parallel `ctest -j`
     set_tests_properties(
-        demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test
+        demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test demo_find_test
         PROPERTIES
             LABELS "demo"
             RUN_SERIAL TRUE
