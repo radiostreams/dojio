@@ -100,12 +100,12 @@ std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] std::int32_t flags) {
 }
 
 struct stat statx_to_stat([[maybe_unused]] const void* data, [[maybe_unused]] std::uint64_t size) {
-  struct stat tmp {};
+  struct stat tmp{};
 #if defined(__linux__)
   if (size < static_cast<std::uint64_t>(sizeof(struct statx))) {
     return tmp;
   }
-  struct statx stx {};
+  struct statx stx{};
   // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: lift the kernel-written statx bytes into a real
   // statx object
   std::memcpy(&stx, data, sizeof(stx));

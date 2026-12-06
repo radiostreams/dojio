@@ -9,9 +9,9 @@
 #include <fmt/format.h>
 #include <fstream>
 #include <memory_resource>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <variant>
 #include <vector>
 
 #include <dojio/dir.hpp>
@@ -88,11 +88,11 @@ std::vector<std::string> list_dir(dojio::RingEngine& engine, dojio::DirHandle ha
   engine.submit(dojio::readdir(std::move(handle), options, resource),
                 [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                   REQUIRE(result.has_value());
-                  if (std::holds_alternative<dojio::Done>(result->item)) {
+                  if (!result->item.has_value()) {
                     saw_done = true;
                     return dojio::OperationAction::Stop;
                   }
-                  names.emplace_back(std::get<dojio::DirEntry>(result->item).name);
+                  names.emplace_back(result->item->name);
                   return dojio::OperationAction::Continue;
                 });
   engine.process(Mode::Batch);
@@ -237,7 +237,7 @@ TEST_CASE("readdir reports the entry types") {
   engine->submit(dojio::readdir(open_dir(*engine, dir.path(), resource), {}, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (const auto* entry = std::get_if<dojio::DirEntry>(&result->item)) {
+                   if (const auto& entry = result->item) {
                      if (entry->name == "regular.txt") {
                        saw_regular = entry->type == dojio::DirEntryType::Regular;
                      }
@@ -288,7 +288,7 @@ TEST_CASE("readdir can pause mid-bulk by moving the handle out and resume later"
   engine->submit(dojio::readdir(open_dir(*engine, dir.path(), resource), options, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (const auto* entry = std::get_if<dojio::DirEntry>(&result->item)) {
+                   if (const auto& entry = result->item) {
                      first.emplace_back(entry->name);
                      if (first.size() == 3) {
                        paused = std::move(result->handle);
@@ -307,11 +307,11 @@ TEST_CASE("readdir can pause mid-bulk by moving the handle out and resume later"
   engine->submit(dojio::readdir(std::move(paused), options, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (std::holds_alternative<dojio::Done>(result->item)) {
+                   if (!result->item.has_value()) {
                      saw_done = true;
                      return dojio::OperationAction::Stop;
                    }
-                   rest.emplace_back(std::get<dojio::DirEntry>(result->item).name);
+                   rest.emplace_back(result->item->name);
                    return dojio::OperationAction::Continue;
                  });
   engine->process(Mode::Batch);
@@ -342,7 +342,7 @@ TEST_CASE("readdir resumes across several small bulks") {
   engine->submit(dojio::readdir(open_dir(*engine, dir.path(), resource), options, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (const auto* entry = std::get_if<dojio::DirEntry>(&result->item)) {
+                   if (const auto& entry = result->item) {
                      names.emplace_back(entry->name);
                    }
                    return dojio::OperationAction::Continue;
@@ -366,7 +366,7 @@ TEST_CASE("readdir interleaves with other operations on the same engine") {
   engine->submit(dojio::readdir(std::move(handle), {}, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (const auto* entry = std::get_if<dojio::DirEntry>(&result->item)) {
+                   if (const auto& entry = result->item) {
                      names.emplace_back(entry->name);
                    }
                    return dojio::OperationAction::Continue;
@@ -452,11 +452,11 @@ TEST_CASE("readdir is driven by non-blocking polling") {
   engine->submit(dojio::readdir(open_dir(*engine, dir.path(), resource), {}, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (std::holds_alternative<dojio::Done>(result->item)) {
+                   if (!result->item.has_value()) {
                      done = true;
                      return dojio::OperationAction::Stop;
                    }
-                   names.emplace_back(std::get<dojio::DirEntry>(result->item).name);
+                   names.emplace_back(result->item->name);
                    return dojio::OperationAction::Continue;
                  });
   for (std::int32_t i = 0; i < 1000 && !done; i++) {
@@ -482,7 +482,7 @@ TEST_CASE("moving the handle out and returning Continue also pauses the listing"
   engine->submit(dojio::readdir(open_dir(*engine, dir.path(), resource), options, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (const auto* entry = std::get_if<dojio::DirEntry>(&result->item)) {
+                   if (const auto& entry = result->item) {
                      first.emplace_back(entry->name);
                      if (first.size() == 2) {
                        paused = std::move(result->handle);
@@ -499,7 +499,7 @@ TEST_CASE("moving the handle out and returning Continue also pauses the listing"
   engine->submit(dojio::readdir(std::move(paused), options, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (const auto* entry = std::get_if<dojio::DirEntry>(&result->item)) {
+                   if (const auto& entry = result->item) {
                      rest.emplace_back(entry->name);
                    }
                    return dojio::OperationAction::Continue;
@@ -569,21 +569,21 @@ TEST_CASE("several readdir operations progress concurrently") {
   engine->submit(dojio::readdir(std::move(handle_a), options, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (std::holds_alternative<dojio::Done>(result->item)) {
+                   if (!result->item.has_value()) {
                      done_a = true;
                      return dojio::OperationAction::Stop;
                    }
-                   names_a.emplace_back(std::get<dojio::DirEntry>(result->item).name);
+                   names_a.emplace_back(result->item->name);
                    return dojio::OperationAction::Continue;
                  });
   engine->submit(dojio::readdir(std::move(handle_b), options, resource),
                  [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                    REQUIRE(result.has_value());
-                   if (std::holds_alternative<dojio::Done>(result->item)) {
+                   if (!result->item.has_value()) {
                      done_b = true;
                      return dojio::OperationAction::Stop;
                    }
-                   names_b.emplace_back(std::get<dojio::DirEntry>(result->item).name);
+                   names_b.emplace_back(result->item->name);
                    return dojio::OperationAction::Continue;
                  });
   engine->process(Mode::Batch);
@@ -612,11 +612,11 @@ TEST_CASE("readdir can be paused and resumed repeatedly") {
     engine->submit(dojio::readdir(std::move(handle), options, resource),
                    [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
                      REQUIRE(result.has_value());
-                     if (std::holds_alternative<dojio::Done>(result->item)) {
+                     if (!result->item.has_value()) {
                        done = true;
                        return dojio::OperationAction::Stop;
                      }
-                     all.emplace_back(std::get<dojio::DirEntry>(result->item).name);
+                     all.emplace_back(result->item->name);
                      if (all.size() % 3 == 0) {
                        handle = std::move(result->handle);
                        pauses += 1;

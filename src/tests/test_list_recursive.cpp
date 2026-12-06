@@ -73,16 +73,16 @@ Listing run_list(dojio::RingEngine& engine, std::string_view root, dojio::ListRe
                  std::pmr::memory_resource* resource) {
   Listing listing;
   dojio::list_recursive(engine, to_pmr(root, resource), options, resource,
-                        [&](dojio::RingEngine&, dojio::Result<dojio::DirItem> result) -> Action {
+                        [&](dojio::RingEngine&, dojio::Result<dojio::DirEntryOpt> result) -> Action {
                           if (!result.has_value()) {
                             listing.errors.push_back(dojio::detail::describe(result.error()));
                             return Action::Continue;
                           }
-                          if (std::holds_alternative<dojio::Done>(*result)) {
+                          if (!result->has_value()) {
                             listing.saw_done = true;
                             return Action::Stop;
                           }
-                          const dojio::DirEntry& entry = std::get<dojio::DirEntry>(*result);
+                          const dojio::DirEntry& entry = **result;
                           listing.paths.emplace_back(entry.name);
                           listing.types.push_back(entry.type);
                           return Action::Continue;
@@ -107,7 +107,7 @@ bool is_contiguous_block(const std::vector<std::string>& paths, std::string_view
 
 } // namespace
 
-TEST_CASE("list_recursive lists every entry depth-first and reports Done") {
+TEST_CASE("list_recursive lists every entry depth-first and reports std::nullopt") {
   TempDir dir("basic");
   dir.file("a.txt");
   dir.file("sub1/b.txt");
@@ -140,9 +140,8 @@ TEST_CASE("list_recursive lists every entry depth-first and reports Done") {
   std::sort(expected.begin(), expected.end());
   CHECK(sorted == expected);
 
-  // the root is reported first, Done last
+  // the root is reported first, std::nullopt signals completion (not a path)
   CHECK(listing.paths.front() == root);
-  CHECK(std::find(listing.paths.begin(), listing.paths.end(), "Done") == listing.paths.end());
 
   // strict depth-first: every subtree is one contiguous block
   CHECK(is_contiguous_block(listing.paths, root + "/sub1/"));
@@ -240,13 +239,13 @@ TEST_CASE("list_recursive stops when the callback returns Stop") {
   std::vector<std::string> paths;
   bool saw_done = false;
   dojio::list_recursive(*engine, to_pmr(dir.path().string(), resource), {}, resource,
-                        [&](dojio::RingEngine&, dojio::Result<dojio::DirItem> result) -> Action {
+                        [&](dojio::RingEngine&, dojio::Result<dojio::DirEntryOpt> result) -> Action {
                           REQUIRE(result.has_value());
-                          if (std::holds_alternative<dojio::Done>(*result)) {
+                          if (!result->has_value()) {
                             saw_done = true;
                             return Action::Stop;
                           }
-                          paths.emplace_back(std::get<dojio::DirEntry>(*result).name);
+                          paths.emplace_back(result->value().name);
                           return paths.size() >= 2 ? Action::Stop : Action::Continue;
                         });
   engine->process(Mode::Batch);
@@ -254,7 +253,7 @@ TEST_CASE("list_recursive stops when the callback returns Stop") {
   CHECK(saw_done);
 }
 
-TEST_CASE("list_recursive reports the error and Done for a missing root") {
+TEST_CASE("list_recursive reports the error and std::nullopt for a missing root") {
   auto resource = std::pmr::new_delete_resource();
   auto engine = make_engine();
   const Listing listing = run_list(*engine, "/dojio/missing/root/path", {}, resource);

@@ -20,9 +20,9 @@
 #include <filesystem>
 #include <fmt/format.h>
 #include <memory_resource>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <variant>
 
 #include <cxxopts.hpp>
 
@@ -109,16 +109,16 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
 
   bool had_error = false;
   dojio::list_recursive(*engine, std::move(root_path), list_options, resource,
-                        [&](dojio::RingEngine&, dojio::Result<dojio::DirItem> result) -> dojio::OperationAction {
+                        [&](dojio::RingEngine&, dojio::Result<dojio::DirEntryOpt> result) -> dojio::OperationAction {
                           if (!result.has_value()) {
                             fmt::print(stderr, "demo_find: {}: {}\n", root, dojio::detail::describe(result.error()));
                             had_error = true;
                             return dojio::OperationAction::Continue;
                           }
-                          if (std::holds_alternative<dojio::Done>(*result)) {
+                          if (!result->has_value()) {
                             return dojio::OperationAction::Stop;
                           }
-                          const dojio::DirEntry& entry = std::get<dojio::DirEntry>(*result);
+                          const dojio::DirEntry& entry = result->value();
                           if (type_filter.set && entry.type != type_filter.type) {
                             return dojio::OperationAction::Continue;
                           }

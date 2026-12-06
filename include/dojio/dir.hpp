@@ -34,6 +34,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory_resource>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -97,11 +98,9 @@ struct DirEntry {
   DirEntryType type = DirEntryType::Unknown;
 };
 
-/// End-of-listing marker: a listing is complete once its callback receives Done.
-struct Done {};
-
-/// Item yielded by a directory listing: either one entry or the Done marker.
-using DirItem = std::variant<DirEntry, Done>;
+/// Item yielded by a directory listing: a DirEntry while entries remain, or
+/// std::nullopt once the directory is exhausted.
+using DirEntryOpt = std::optional<DirEntry>;
 
 namespace detail {
 
@@ -230,14 +229,14 @@ inline OpenDirOp opendir(FileDescriptor parent, std::pmr::string path);
 /// (std::move(result.handle)) pauses the listing exactly where it stopped and lets the
 /// caller resume it later with another readdir.
 struct ReaddirEntry {
-  DirItem item;
+  DirEntryOpt item;
   DirHandle& handle;
 };
 
 /// Reads directory entries from a DirHandle (getdents64(2) semantics).
 ///
 /// Multi-produce operation: the callback is invoked once per entry, and once with
-/// Done when the directory is exhausted. Its return value controls the listing:
+/// std::nullopt when the directory is exhausted. Its return value controls the listing:
 ///  - OperationAction::Continue keeps the listing going;
 ///  - OperationAction::Stop ends it (the operation completes after the callback).
 /// One bulk is fully enumerated per completion; the next bulk is then scheduled by
@@ -351,7 +350,7 @@ public:
       if (!op_.options.include_dot_entries && (entry.name == "." || entry.name == "..")) {
         continue;
       }
-      ReaddirEntry value{DirItem(entry), op_.handle};
+      ReaddirEntry value{DirEntryOpt(entry), op_.handle};
       if (callback_(engine, ReadDirOp::result(value)) == OperationAction::Stop) {
         return; // the caller asked to stop: terminate the listing
       }
@@ -362,7 +361,7 @@ public:
 
     if (op_.handle.filled_ == 0) {
       // end of directory: report it once and terminate
-      ReaddirEntry value{DirItem(Done{}), op_.handle};
+      ReaddirEntry value{DirEntryOpt(std::nullopt), op_.handle};
       static_cast<void>(callback_(engine, ReadDirOp::result(value)));
       return;
     }
@@ -472,7 +471,7 @@ private:
       }
       if (is_root && not_a_directory) {
         const DirEntry root_entry{frames_.back().path, 0, DirEntryType::Regular};
-        if (callback_(engine, Result<DirItem>(DirItem(root_entry))) == OperationAction::Stop) {
+        if (callback_(engine, Result<DirEntryOpt>(DirEntryOpt(root_entry))) == OperationAction::Stop) {
           stopped_ = true;
           frames_.pop_back();
           emit_done(engine);
@@ -487,7 +486,7 @@ private:
     }
     if (is_root) {
       const DirEntry root_entry{frames_.back().path, 0, DirEntryType::Directory};
-      if (callback_(engine, Result<DirItem>(DirItem(root_entry))) == OperationAction::Stop) {
+      if (callback_(engine, Result<DirEntryOpt>(DirEntryOpt(root_entry))) == OperationAction::Stop) {
         stopped_ = true;
         frames_.pop_back();
         emit_done(engine);
@@ -507,11 +506,11 @@ private:
       advance(engine, std::move(self));
       return OperationAction::Stop;
     }
-    if (std::holds_alternative<Done>(item->item)) {
+    if (!item->item.has_value()) {
       advance(engine, std::move(self));
       return OperationAction::Stop;
     }
-    const DirEntry& entry = std::get<DirEntry>(item->item);
+    const DirEntry& entry = *item->item;
     frames_.back().entries.push_back(
         EntryRecord{std::pmr::string(entry.name.data(), entry.name.size(), resource_), entry.inode, entry.type});
     return OperationAction::Continue;
@@ -538,7 +537,7 @@ private:
       frame.index += 1;
       const std::pmr::string full = join_path(frame.path, record.name);
       const DirEntry entry{full, record.inode, record.type};
-      if (callback_(engine, Result<DirItem>(DirItem(entry))) == OperationAction::Stop) {
+      if (callback_(engine, Result<DirEntryOpt>(DirEntryOpt(entry))) == OperationAction::Stop) {
         stopped_ = true;
         emit_done(engine);
         return;
@@ -569,7 +568,7 @@ private:
   }
 
   void report_error(RingEngine& engine, const ErrorCode& error) {
-    if (callback_(engine, Result<DirItem>(tl::unexpected(error))) == OperationAction::Stop) {
+    if (callback_(engine, Result<DirEntryOpt>(tl::unexpected(error))) == OperationAction::Stop) {
       stopped_ = true;
     }
   }
@@ -579,7 +578,7 @@ private:
       return;
     }
     done_emitted_ = true;
-    static_cast<void>(callback_(engine, Result<DirItem>(DirItem(Done{}))));
+    static_cast<void>(callback_(engine, Result<DirEntryOpt>(DirEntryOpt(std::nullopt))));
   }
 
   std::pmr::string root_;
@@ -594,18 +593,18 @@ private:
 } // namespace detail
 
 /// Asynchronously lists root and its subdirectories, depth-first and in order, calling
-/// callback for the root, every entry, and finally Done. A callback returning Stop
-/// ends the traversal; an error is reported through the same callback (as an
-/// unexpected Result<DirItem>) and the offending directory is skipped.
+/// callback for the root, every entry, and finally std::nullopt. A callback returning
+/// Stop ends the traversal; an error is reported through the same callback (as an
+/// unexpected Result<DirEntryOpt>) and the offending directory is skipped.
 ///
 /// The returned OperationId identifies the first (opendir) operation; the traversal
 /// then resubmits operations on its own, so it is driven by engine.process() until the
-/// callback receives Done.
+/// callback receives std::nullopt.
 template <typename Callback>
 OperationId list_recursive(RingEngine& engine, std::pmr::string root, ListRecursiveOptions options,
                            std::pmr::memory_resource* resource, Callback callback) {
-  static_assert(std::is_invocable_r_v<OperationAction, Callback&, RingEngine&, Result<DirItem>>,
-                "list_recursive callback must return OperationAction as callback(RingEngine&, Result<DirItem>)");
+  static_assert(std::is_invocable_r_v<OperationAction, Callback&, RingEngine&, Result<DirEntryOpt>>,
+                "list_recursive callback must return OperationAction as callback(RingEngine&, Result<DirEntryOpt>)");
   auto state = SharedValue<detail::ListRecursiveState<Callback>>::make(resource, std::move(root), options, resource,
                                                                        std::move(callback));
   return state->start(engine, state);

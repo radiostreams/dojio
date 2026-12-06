@@ -82,7 +82,7 @@ struct ClientCounters {
 
 /// CPU time of the calling thread, in seconds.
 double thread_cpu_seconds() {
-  struct timespec ts {};
+  struct timespec ts{};
   ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
   return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
