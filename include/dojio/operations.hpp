@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -172,14 +173,15 @@ struct OpenAtOp {
 
 /// Constructs an OpenAtOp operation with open(2) semantics (path relative to the
 /// current working directory).
-inline OpenAtOp open_at(std::string path, std::int32_t flags, std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
-  return OpenAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), flags, mode};
+inline OpenAtOp open_at(std::string_view path, std::int32_t flags,
+                        std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
+  return OpenAtOp{FileDescriptor{k_at_fdcwd}, std::string{path}, flags, mode};
 }
 
 /// Constructs an OpenAtOp operation with openat(2) semantics (path relative to dirfd).
-inline OpenAtOp open_at(FileDescriptor dirfd, std::string path, std::int32_t flags,
+inline OpenAtOp open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
                         std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
-  return OpenAtOp{dirfd, std::move(path), flags, mode};
+  return OpenAtOp{dirfd, std::string{path}, flags, mode};
 }
 
 /// Creates a directory (mkdirat(2) semantics; mkdir(2) when dirfd is AT_FDCWD).
@@ -199,14 +201,14 @@ struct MkdirAtOp {
 
 /// Constructs a MkdirAtOp operation with mkdir(2) semantics (path relative to the
 /// current working directory).
-inline MkdirAtOp mkdir_at(std::string path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
-  return MkdirAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), mode};
+inline MkdirAtOp mkdir_at(std::string_view path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
+  return MkdirAtOp{FileDescriptor{k_at_fdcwd}, std::string{path}, mode};
 }
 
 /// Constructs a MkdirAtOp operation with mkdirat(2) semantics (path relative to dirfd).
-inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string path,
+inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string_view path,
                           std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
-  return MkdirAtOp{dirfd, std::move(path), mode};
+  return MkdirAtOp{dirfd, std::string{path}, mode};
 }
 
 /// Removes a file or an empty directory (unlinkat(2) semantics; unlink(2) /

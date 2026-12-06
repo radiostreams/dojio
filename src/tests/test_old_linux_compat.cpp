@@ -24,6 +24,7 @@
 
 #include <fmt/format.h>
 
+#include <dojio/composite_operations.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
 
@@ -245,6 +246,35 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs mkdirat through the synchronous pat
     CHECK(engine->count_operations(State::Failed) == 0);
 
     ::rmdir(dir.c_str());
+  }
+}
+
+TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs mkdir_recursive through the synchronous path") {
+  for (const bool sqpoll : {true, false}) {
+    CAPTURE(sqpoll);
+    auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
+    REQUIRE(ring_engine_result.has_value());
+    auto engine = std::move(ring_engine_result).value();
+    using Mode = dojio::RingEngine::ProcessMode;
+    using State = dojio::RingEngine::OperationState;
+    const std::string base = make_tmp_path("old_linux_mkdir_recursive");
+    REQUIRE(::mkdir(base.c_str(), 0755) == 0);
+    const std::string deep = base + "/a/b/c";
+
+    // every mkdirat of the chain is forced inline on this build
+    bool done = false;
+    dojio::mkdir_recursive(*engine, deep, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
+      REQUIRE(r.has_value());
+      done = true;
+    });
+    engine->process(Mode::Batch);
+    CHECK(done);
+    struct stat st {};
+    REQUIRE(::stat(deep.c_str(), &st) == 0);
+    CHECK(S_ISDIR(st.st_mode));
+    CHECK(engine->count_operations(State::Pending) == 0);
+
+    std::filesystem::remove_all(base);
   }
 }
 
