@@ -109,6 +109,7 @@ dojio_add_test(dojio_unit_tests
             "tests/test_box_ptr.cpp" "tests/test_shared_value.cpp" "tests/test_fd_timer.cpp" "tests/test_memory_pool.cpp" "tests/test_operations.cpp"
             "tests/test_ring_engine.cpp" "tests/test_slot_table.cpp" "tests/test_ops_file.cpp" "tests/test_ops_socket.cpp"
             "tests/test_ops_pipe.cpp" "tests/test_socket.cpp" "tests/test_timer.cpp" "tests/test_version.cpp"
+            "tests/test_mkdir_recursive.cpp"
     LIBS dojio fmt::fmt
 )
 

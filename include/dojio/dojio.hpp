@@ -33,6 +33,7 @@
 
 #include <dojio/action.hpp>
 #include <dojio/buffer.hpp>
+#include <dojio/composite_operations.hpp>
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/error.hpp>
