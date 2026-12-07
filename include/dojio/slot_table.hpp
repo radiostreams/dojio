@@ -136,9 +136,24 @@ public:
     return index.has_value() && slots_[*index].value.has_value();
   }
 
+  /// Intrusive FIFO link stored in the slot of id, or k_invalid_operation_id when id
+  /// is stale or has no link. The MPMC queue threads its items through this link, so a
+  /// slot table doubles as an O(1) intrusive FIFO.
+  [[nodiscard]] OperationId link(OperationId id) const noexcept {
+    const std::optional<std::size_t> index = index_for(id);
+    return index.has_value() ? slots_[*index].next : k_invalid_operation_id;
+  }
+
+  /// Sets the intrusive FIFO link of the slot of id. Precondition: id is live.
+  void set_link(OperationId id, OperationId next) {
+    const std::optional<std::size_t> index = index_for(id);
+    enforce_precondition(index.has_value());
+    slots_[*index].next = next;
+  }
+
   /// Removes and returns the value of id, recycling its slot. An empty optional is
   /// returned when id is stale or was never assigned.
-  [[nodiscard]] std::optional<T> take(OperationId id) noexcept {
+  [[nodiscard]] std::optional<T> take(OperationId id) {
     const std::optional<std::size_t> index = index_for(id);
     if (!index.has_value()) {
       return std::nullopt;
@@ -180,6 +195,8 @@ private:
 
   struct Slot {
     std::optional<T> value;
+    /// Intrusive FIFO link of the slot (k_invalid_operation_id when unset).
+    OperationId next = k_invalid_operation_id;
     std::uint32_t generation = 1;
     std::uint64_t next_free = k_no_free;
   };
@@ -208,6 +225,7 @@ private:
   void release_slot(std::size_t index) noexcept {
     Slot& slot = slots_[index];
     slot.value.reset();
+    slot.next = k_invalid_operation_id;
     // advance the generation within its 20-bit field, skipping both reserved values
     // so the id of a recycled slot never collides with k_invalid_operation_id or ~0ULL
     do {

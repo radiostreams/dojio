@@ -187,7 +187,7 @@ private:
       return;
     }
     std::pmr::polymorphic_allocator<std::pmr::vector<std::byte>> allocator{resource};
-    buffer_ = BoxPtr<std::pmr::vector<std::byte>>::make(allocator, resource);
+    buffer_ = BoxPtr<std::pmr::vector<std::byte>>::make_with_allocator(allocator, resource);
     buffer_->resize(static_cast<std::size_t>(bytes));
     cursor_ = 0;
     filled_ = 0;
@@ -605,8 +605,8 @@ OperationId list_recursive(RingEngine& engine, std::pmr::string root, ListRecurs
                            std::pmr::memory_resource* resource, Callback callback) {
   static_assert(std::is_invocable_r_v<OperationAction, Callback&, RingEngine&, Result<DirEntryOpt>>,
                 "list_recursive callback must return OperationAction as callback(RingEngine&, Result<DirEntryOpt>)");
-  auto state = SharedValue<detail::ListRecursiveState<Callback>>::make(resource, std::move(root), options, resource,
-                                                                       std::move(callback));
+  auto state = SharedValue<detail::ListRecursiveState<Callback>>::make_with_allocator(
+      resource, std::move(root), options, resource, std::move(callback));
   return state->start(engine, state);
 }
 

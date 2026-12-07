@@ -224,7 +224,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
     return 1;
   }
 
-  dojio::SharedValue<Counters> counters = dojio::SharedValue<Counters>::make(std::pmr::new_delete_resource());
+  dojio::SharedValue<Counters> counters = dojio::SharedValue<Counters>::make();
   counters->latencies_ns.resize(static_cast<std::size_t>(iterations));
   counters->send_times.resize(static_cast<std::size_t>(iterations));
 

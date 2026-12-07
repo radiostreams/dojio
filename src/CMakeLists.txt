@@ -81,7 +81,7 @@ endfunction()
 set(DOJIO_PLATFORM_SOURCES "dojio/memory_pool.cpp")
 set(DOJIO_PLATFORM_HEADERS)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp" "dojio/dir.cpp")
+    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp" "dojio/dir.cpp" "dojio/mpmc_queue.cpp")
     list(APPEND DOJIO_PLATFORM_HEADERS "dojio/ring.hpp")
 else()
     list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring_engine_stub.cpp")
@@ -100,6 +100,7 @@ dojio_add_library(dojio
     SOURCES "dojio/contracts.cpp" "dojio/ops.cpp" "dojio/result.cpp" "dojio/socket.cpp" "dojio/version.cpp"
             ${DOJIO_PLATFORM_SOURCES}
     HEADERS ${DOJIO_PLATFORM_HEADERS}
+    PUBLIC_LIBS Threads::Threads
 )
 target_include_directories(dojio PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
@@ -112,7 +113,8 @@ endif()
 
 dojio_add_test(dojio_unit_tests
     SOURCES "tests/entry_point_unit_test.cpp" "tests/test_contracts.cpp" "tests/test_result.cpp"
-            "tests/test_box_ptr.cpp" "tests/test_shared_value.cpp" "tests/test_fd_timer.cpp" "tests/test_memory_pool.cpp" "tests/test_operations.cpp"
+            "tests/test_box_ptr.cpp" "tests/test_shared_value.cpp" "tests/test_atomic_shared_value.cpp"
+            "tests/test_fd_timer.cpp" "tests/test_memory_pool.cpp" "tests/test_operations.cpp"
             "tests/test_ring_engine.cpp" "tests/test_slot_table.cpp" "tests/test_ops_file.cpp" "tests/test_ops_socket.cpp"
             "tests/test_ops_pipe.cpp" "tests/test_socket.cpp" "tests/test_timer.cpp" "tests/test_version.cpp"
             "tests/test_mkdir_recursive.cpp" "tests/test_udp_sendto_recvfrom.cpp"
@@ -131,6 +133,19 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         LIBS dojio fmt::fmt
         DEFINITIONS DOJIO_FORCE_LINUX_OLD_KERNEL
     )
+
+    # the MPMC queue is built on eventfd and on the ring engine, so its tests are
+    # Linux-only
+    dojio_add_test(dojio_mpmc_queue_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_mpmc_queue.cpp"
+        LIBS dojio fmt::fmt Threads::Threads
+    )
+
+    # MPMC queue transfer benchmark (plain main: it measures a threaded end-to-end run,
+    # so it does not use nanobench)
+    add_executable(bench_mpmc_queue "benches/bench_mpmc_queue.cpp")
+    target_link_libraries(bench_mpmc_queue PRIVATE dojio fmt::fmt Threads::Threads ${DOJIO_COMMON_LINK_FLAGS})
+    target_compile_options(bench_mpmc_queue PRIVATE ${DOJIO_COMMON_FLAGS})
 endif()
 
 # benches (nanobench)

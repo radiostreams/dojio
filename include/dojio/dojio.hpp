@@ -32,6 +32,7 @@
 /// Umbrella header of the dojio library: a io_uring interface for modern C++.
 
 #include <dojio/action.hpp>
+#include <dojio/atomic_shared_value.hpp>
 #include <dojio/buffer.hpp>
 #include <dojio/composite_operations.hpp>
 #include <dojio/contracts.hpp>
@@ -40,6 +41,7 @@
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/memory_pool.hpp>
+#include <dojio/mpmc_queue.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/result.hpp>

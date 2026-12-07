@@ -79,7 +79,7 @@ template <typename To, typename From> [[nodiscard]] constexpr To uring_cast(From
 /// Example:
 ///   std::pmr::monotonic_buffer_resource resource;
 ///   std::pmr::polymorphic_allocator<Widget> allocator{&resource};
-///   auto box = BoxPtr<Widget>::make(allocator, 42, "hello");
+///   auto box = BoxPtr<Widget>::make_with_allocator(allocator, 42, "hello");
 ///   box->run();
 template <typename T> class BoxPtr {
   static_assert(!std::is_void_v<T>, "BoxPtr requires a complete object type");
@@ -134,11 +134,18 @@ public:
 
   ~BoxPtr() { reset(); }
 
+  /// Creates a box whose object is allocated from the default resource
+  /// (std::pmr::new_delete_resource()) and constructed with the given arguments.
+  template <typename... Args> [[nodiscard]] static BoxPtr make(Args&&... args) {
+    std::pmr::polymorphic_allocator<T> allocator{};
+    return make_with_allocator(allocator, std::forward<Args>(args)...);
+  }
+
   /// Creates a box whose object is allocated from allocator and constructed with
   /// the remaining arguments. On constructor failure the storage is returned to
   /// the allocator and the exception is propagated.
   template <typename... Args>
-  [[nodiscard]] static BoxPtr make(std::pmr::polymorphic_allocator<T>& allocator, Args&&... args) {
+  [[nodiscard]] static BoxPtr make_with_allocator(std::pmr::polymorphic_allocator<T>& allocator, Args&&... args) {
     T* ptr = allocator.allocate(1);
     try {
       std::construct_at(ptr, std::forward<Args>(args)...);
@@ -236,9 +243,10 @@ template <typename T> [[nodiscard]] constexpr std::size_t shared_object_offset()
 ///
 /// Example:
 ///   std::pmr::monotonic_buffer_resource resource;
-///   auto box = SharedValue<Widget>::make(&resource, 42);
+///   auto box = SharedValue<Widget>::make_with_allocator(&resource, 42);
 ///   auto shared = box;
-///   box.reset(); // the object stays alive through shared
+///   // releasing the first reference leaves the object alive through shared
+///   box = SharedValue<Widget>{};
 template <typename T> class SharedValue {
   static_assert(!std::is_void_v<T>, "SharedValue requires a complete object type");
   static_assert(!std::is_array_v<T>, "SharedValue does not support array types");
@@ -264,7 +272,7 @@ public:
   /// taken.
   SharedValue& operator=(SharedValue&& other) noexcept {
     if (this != &other) {
-      reset();
+      release();
       control_ = std::exchange(other.control_, nullptr);
       ptr_ = std::exchange(other.ptr_, nullptr);
     }
@@ -275,7 +283,7 @@ public:
   template <typename U>
     requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T>)
   SharedValue& operator=(SharedValue<U>&& other) noexcept {
-    reset();
+    release();
     control_ = std::exchange(other.control_, nullptr);
     ptr_ = std::exchange(other.ptr_, nullptr);
     return *this;
@@ -290,7 +298,7 @@ public:
   /// Copy assignment shares the object of other, dropping the current reference.
   SharedValue& operator=(const SharedValue& other) noexcept {
     if (this != &other) {
-      reset();
+      release();
       control_ = other.control_;
       ptr_ = other.ptr_;
       if (control_ != nullptr) {
@@ -300,7 +308,13 @@ public:
     return *this;
   }
 
-  ~SharedValue() { reset(); }
+  ~SharedValue() { release(); }
+
+  /// Creates an object in a single allocation from std::pmr::new_delete_resource(),
+  /// constructed with the given arguments.
+  template <typename... Args> [[nodiscard]] static SharedValue make(Args&&... args) {
+    return make_with_allocator(std::pmr::new_delete_resource(), std::forward<Args>(args)...);
+  }
 
   /// Creates an object in a single allocation holding the reference count, the memory
   /// resource and the object itself, constructed with the remaining arguments. resource
@@ -308,7 +322,7 @@ public:
   /// std::pmr::new_delete_resource(), a monotonic resource or a pool). On constructor
   /// failure the storage is returned to the resource and the exception is propagated.
   template <typename... Args>
-  [[nodiscard]] static SharedValue make(std::pmr::memory_resource* resource, Args&&... args) {
+  [[nodiscard]] static SharedValue make_with_allocator(std::pmr::memory_resource* resource, Args&&... args) {
     constexpr std::size_t offset = detail::shared_object_offset<T>();
     constexpr std::size_t total = offset + sizeof(T);
     constexpr std::size_t alignment =
@@ -355,8 +369,9 @@ public:
     return std::pmr::polymorphic_allocator<T>{resource()};
   }
 
+private:
   /// Drops a reference, destroying and deallocating the object with the last one.
-  void reset() noexcept {
+  void release() noexcept {
     if (control_ == nullptr) {
       return;
     }
@@ -369,7 +384,6 @@ public:
     ptr_ = nullptr;
   }
 
-private:
   SharedValue(detail::SharedControl* control, T* ptr) noexcept : control_(control), ptr_(ptr) {}
 
   template <typename U> friend class SharedValue;

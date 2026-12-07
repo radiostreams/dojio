@@ -161,8 +161,7 @@ void accept_next(dojio::RingEngine& ring, dojio::FileDescriptor lfd, std::int32_
     counters->accepted += 1;
     counters->active += 1;
     enable_nodelay(res->fd.value());
-    dojio::SharedValue<ConnectionState> state =
-        dojio::SharedValue<ConnectionState>::make(std::pmr::new_delete_resource());
+    dojio::SharedValue<ConnectionState> state = dojio::SharedValue<ConnectionState>::make();
     // `window` independent chains, each owning one recv buffer and one send buffer
     for (std::int32_t i = 0; i < window; ++i) {
       auto recv_buf = dojio::result_or_fail(pool->borrow(), "server: borrow");
@@ -305,8 +304,7 @@ int main(int argc, char** argv) {
     engine->process(dojio::RingEngine::ProcessMode::Batch);
     ready.fetch_add(1);
 
-    dojio::SharedValue<ServerCounters> counters =
-        dojio::SharedValue<ServerCounters>::make(std::pmr::new_delete_resource());
+    dojio::SharedValue<ServerCounters> counters = dojio::SharedValue<ServerCounters>::make();
     counters->num_clients = num_clients;
     const double cpu_start = thread_cpu_seconds();
     accept_next(*engine, dojio::FileDescriptor{lfd}, num_clients, counters, pool, window, batch);
@@ -343,8 +341,7 @@ int main(int argc, char** argv) {
       });
       engine->process(dojio::RingEngine::ProcessMode::Batch);
 
-      dojio::SharedValue<ClientCounters> counters =
-          dojio::SharedValue<ClientCounters>::make(std::pmr::new_delete_resource());
+      dojio::SharedValue<ClientCounters> counters = dojio::SharedValue<ClientCounters>::make();
       counters->total_batches = (messages + batch - 1) / batch;
       const std::int32_t start_chains = std::min(window, counters->total_batches);
 

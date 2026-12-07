@@ -120,7 +120,7 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
   auto engine =
       dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256}), "async: ring engine");
 
-  dojio::SharedValue<Counters> counters = dojio::SharedValue<Counters>::make(std::pmr::new_delete_resource());
+  dojio::SharedValue<Counters> counters = dojio::SharedValue<Counters>::make();
   const auto flags = static_cast<std::int32_t>(O_WRONLY | O_CREAT | O_TRUNC);
   const auto mode = static_cast<std::uint32_t>(0644);
 
