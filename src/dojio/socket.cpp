@@ -228,8 +228,8 @@ void fill_sockaddr(MsgScratch& msg, const IpEndpoint& endpoint) {
     sa.sin_addr.s_addr = htonl(ep.address);
     sa.sin_port = htons(ep.port);
     static_assert(sizeof(sa) <= k_sockaddr_storage_size);
-    // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
-    // aligned buffer
+    // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into
+    // the aligned buffer
     std::memcpy(msg.addr.data(), &sa, sizeof(sa));
     msg.msg.msg_namelen = static_cast<std::uint32_t>(sizeof(sa));
     return;

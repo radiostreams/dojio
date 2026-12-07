@@ -57,8 +57,8 @@ TEST_CASE("send_to / recv_from over loopback UDP (IPv4)") {
     auto engine = std::move(ring_engine_result).value();
     using Mode = dojio::RingEngine::ProcessMode;
 
-    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram,
-                                     dojio::SocketProtocol::Udp, dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
+                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
     REQUIRE(sock.has_value());
     const dojio::FileDescriptor fd = *sock;
     const std::uint16_t port = bind_loopback(*engine, fd, dojio::Ipv4Endpoint::loopback(0));
@@ -109,8 +109,8 @@ TEST_CASE("send_to / recv_from over loopback UDP (IPv6)") {
     auto engine = std::move(ring_engine_result).value();
     using Mode = dojio::RingEngine::ProcessMode;
 
-    auto sock = dojio::create_socket(dojio::AddressFamily::Inet6, dojio::SocketType::Dgram,
-                                     dojio::SocketProtocol::Udp, dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+    auto sock = dojio::create_socket(dojio::AddressFamily::Inet6, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
+                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
     REQUIRE(sock.has_value());
     const dojio::FileDescriptor fd = *sock;
     const std::uint16_t port = bind_loopback(*engine, fd, dojio::Ipv6Endpoint::loopback(0));
@@ -146,10 +146,10 @@ TEST_CASE("recv_from reports the actual peer port of a distinct sender") {
   auto engine = std::move(ring_engine_result).value();
   using Mode = dojio::RingEngine::ProcessMode;
 
-  auto receiver = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram,
-                                       dojio::SocketProtocol::Udp, dojio::SocketFlag::NonBlock);
-  auto sender = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram,
-                                     dojio::SocketProtocol::Udp, dojio::SocketFlag::NonBlock);
+  auto receiver = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
+                                       dojio::SocketFlag::NonBlock);
+  auto sender = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
+                                     dojio::SocketFlag::NonBlock);
   REQUIRE(receiver.has_value());
   REQUIRE(sender.has_value());
   const dojio::FileDescriptor rfd = *receiver;
@@ -165,10 +165,9 @@ TEST_CASE("recv_from reports the actual peer port of a distinct sender") {
                    peer = r->peer;
                    received = to_string(r->buffer);
                  });
-  engine->submit(dojio::send_to(sfd, to_bytes("hello"), dojio::Ipv4Endpoint::loopback(rport)),
-                 [](dojio::RingEngine&, dojio::Result<dojio::SendToResult<std::vector<std::byte>>> r) {
-                   REQUIRE(r.has_value());
-                 });
+  engine->submit(
+      dojio::send_to(sfd, to_bytes("hello"), dojio::Ipv4Endpoint::loopback(rport)),
+      [](dojio::RingEngine&, dojio::Result<dojio::SendToResult<std::vector<std::byte>>> r) { REQUIRE(r.has_value()); });
   engine->process(Mode::Batch);
 
   CHECK(received == "hello");

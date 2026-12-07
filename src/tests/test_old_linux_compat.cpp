@@ -324,8 +324,8 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs send_to/recv_from through the synch
     using Mode = dojio::RingEngine::ProcessMode;
     using State = dojio::RingEngine::OperationState;
 
-    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram,
-                                     dojio::SocketProtocol::Udp, dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
+                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
     REQUIRE(sock.has_value());
     const dojio::FileDescriptor fd = *sock;
 
@@ -350,13 +350,13 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs send_to/recv_from through the synch
     std::string received;
     dojio::IpEndpoint peer{};
     std::uint64_t sent = 0;
-    engine->submit(dojio::send_to(fd, std::vector<std::byte>{std::byte{'i'}, std::byte{'n'}, std::byte{'l'},
-                                                           std::byte{'!'}},
-                                  dojio::Ipv4Endpoint::loopback(port)),
-                   [&](dojio::RingEngine&, dojio::Result<dojio::SendToResult<std::vector<std::byte>>> r) {
-                     REQUIRE(r.has_value());
-                     sent = r->size;
-                   });
+    engine->submit(
+        dojio::send_to(fd, std::vector<std::byte>{std::byte{'i'}, std::byte{'n'}, std::byte{'l'}, std::byte{'!'}},
+                       dojio::Ipv4Endpoint::loopback(port)),
+        [&](dojio::RingEngine&, dojio::Result<dojio::SendToResult<std::vector<std::byte>>> r) {
+          REQUIRE(r.has_value());
+          sent = r->size;
+        });
     engine->process(Mode::Batch);
     CHECK(sent == 4);
     engine->submit(dojio::recv_from(fd, std::vector<std::byte>(64)),

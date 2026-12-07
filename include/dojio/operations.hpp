@@ -433,8 +433,8 @@ namespace detail {
 /// POD mirror of struct msghdr (64-bit Linux ABI). The library static_asserts the
 /// layout against the real type (see socket.cpp).
 struct MsgHeader {
-  std::uintptr_t msg_name = 0;      // void* msg_name
-  std::uint32_t msg_namelen = 0;    // socklen_t msg_namelen
+  std::uintptr_t msg_name = 0;   // void* msg_name
+  std::uint32_t msg_namelen = 0; // socklen_t msg_namelen
   std::uint32_t msg_namelen_pad = 0;
   std::uintptr_t msg_iov = 0;       // struct iovec* msg_iov
   std::uint64_t msg_iovlen = 0;     // size_t msg_iovlen

@@ -79,13 +79,11 @@ std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t fla
 /// sendmsg(2) wrapper used by the inline path of SendToOp; raw result code (negated
 /// errno on failure). The msghdr is rebuilt from the scratch because the inline path
 /// never goes through Action::fill_sqe.
-std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len,
-                        std::uint32_t flags);
+std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len, std::uint32_t flags);
 /// recvmsg(2) wrapper used by the inline path of RecvFromOp; raw result code (negated
 /// errno on failure). Writes the received peer address length back into
 /// scratch.msg.msg_namelen so the completion can decode the peer endpoint.
-std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity,
-                        std::uint32_t flags);
+std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags);
 /// Converts a sockaddr_in / sockaddr_in6 into an IpEndpoint. Implemented in the
 /// library, where the C socket types are available.
 [[nodiscard]] IpEndpoint sockaddr_to_ip_endpoint(const void* addr, std::uint32_t addr_len);
@@ -446,7 +444,7 @@ private:
     } else if constexpr (std::is_same_v<Operation, RecvFromOp<Buffer>>) {
       resize_received(size);
       return RecvFromResult<Buffer>{std::move(op_.buffer), size,
-                                     detail::sockaddr_to_ip_endpoint(op_.msg.addr.data(), op_.msg.msg.msg_namelen)};
+                                    detail::sockaddr_to_ip_endpoint(op_.msg.addr.data(), op_.msg.msg.msg_namelen)};
     } else if constexpr (std::is_same_v<Operation, OpenAtOp>) {
       return OpenAtResult{FileDescriptor{res}};
     } else if constexpr (std::is_same_v<Operation, AcceptOp>) {
