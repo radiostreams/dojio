@@ -36,11 +36,18 @@
 
 *Consequences if not respected*: Crash, memory corruptions, deadlock
 
-### Rule #4: Avoid std::function for callback type erasing
+### Rule #4: Avoid std::function if you can
 
-*Reason*: std::function has a performance cost. Try to avoid it when you can
+*Reason*: std::function has a performance cost and can imply memory allocation. Try to avoid it when you can pass directly a typed lambda.
 
 *Solution*: Pass your lambda directly to submit. If you have mutual dependencies betweem the lambda, use free functions with forward declarations.
 
 *Consequences if not respected*: Reduced performance, excessive memory allocation and poor readability.
 
+## Rule #5: If you are using Dojio async: use continuation passing style (CSP), not blocking calls 
+
+*Reason*: Do not block or wait for return within the RingEngine event loop. If you do, you will block the loop and destory performance
+
+*Solution*: CSP is a style where you do chain your actions are chained by continuation (callback). That contrast with *classic* style where every funtion *return* values.
+
+*Consequences if not respected*: Reduced performance and potentially deadlock.
