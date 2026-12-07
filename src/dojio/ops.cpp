@@ -85,6 +85,44 @@ std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t fla
   return 0;
 }
 
+std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len, std::uint32_t flags) {
+  // the inline path never went through Action::fill_sqe, so the msghdr is rebuilt here
+  // from the scratch; the C msghdr / iovec types only appear at this syscall boundary
+  msghdr msg{};
+  msg.msg_name = scratch.addr.data();
+  msg.msg_namelen = static_cast<socklen_t>(scratch.msg.msg_namelen);
+  iovec iov{};
+  // cppcheck-suppress misra-cpp-2023-5.2.3 ; sendmsg(2) takes a non-const buffer (C ABI boundary)
+  iov.iov_base = const_cast<void*>(buf);
+  iov.iov_len = static_cast<std::size_t>(len);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  const ::ssize_t n = ::sendmsg(fd, &msg, static_cast<int>(flags));
+  if (n < 0) {
+    return -errno;
+  }
+  return static_cast<std::int32_t>(n);
+}
+
+std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags) {
+  msghdr msg{};
+  msg.msg_name = scratch.addr.data();
+  msg.msg_namelen = static_cast<socklen_t>(k_sockaddr_storage_size);
+  iovec iov{};
+  iov.iov_base = buf;
+  iov.iov_len = static_cast<std::size_t>(capacity);
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  const ::ssize_t n = ::recvmsg(fd, &msg, static_cast<int>(flags));
+  if (n < 0) {
+    return -errno;
+  }
+  // report the peer address length back through the scratch so the completion can
+  // decode the endpoint from scratch.addr
+  scratch.msg.msg_namelen = static_cast<std::uint32_t>(msg.msg_namelen);
+  return static_cast<std::int32_t>(n);
+}
+
 std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] std::int32_t flags) {
 #if defined(__linux__)
   if (::pipe2(fds, flags) != 0) {

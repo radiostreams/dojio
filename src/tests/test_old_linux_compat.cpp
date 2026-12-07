@@ -314,3 +314,62 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs unlinkat through the synchronous pa
     CHECK(engine->count_operations(State::Failed) == 0);
   }
 }
+
+TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs send_to/recv_from through the synchronous path") {
+  for (const bool sqpoll : {true, false}) {
+    CAPTURE(sqpoll);
+    auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
+    REQUIRE(ring_engine_result.has_value());
+    auto engine = std::move(ring_engine_result).value();
+    using Mode = dojio::RingEngine::ProcessMode;
+    using State = dojio::RingEngine::OperationState;
+
+    auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
+                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+    REQUIRE(sock.has_value());
+    const dojio::FileDescriptor fd = *sock;
+
+    // the old-kernel build forces the inline bind(2) path; bind to an ephemeral port
+    bool bound = false;
+    engine->submit(dojio::bind(fd, dojio::Ipv4Endpoint::loopback(0)),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::BindResult> r) {
+                     REQUIRE(r.has_value());
+                     bound = true;
+                   });
+    engine->process(Mode::Batch);
+    REQUIRE(bound);
+    sockaddr_in sa{};
+    socklen_t len = sizeof(sa);
+    REQUIRE(::getsockname(fd.value(), reinterpret_cast<sockaddr*>(&sa), &len) == 0);
+    const std::uint16_t port = ntohs(sa.sin_port);
+    REQUIRE(port != 0);
+
+    // the old-kernel build forces the inline sendmsg(2)/recvmsg(2) path; the inline
+    // recvmsg runs synchronously, so the datagram is sent first (the ring path queues
+    // the recv and it completes when the datagram arrives)
+    std::string received;
+    dojio::IpEndpoint peer{};
+    std::uint64_t sent = 0;
+    engine->submit(
+        dojio::send_to(fd, std::vector<std::byte>{std::byte{'i'}, std::byte{'n'}, std::byte{'l'}, std::byte{'!'}},
+                       dojio::Ipv4Endpoint::loopback(port)),
+        [&](dojio::RingEngine&, dojio::Result<dojio::SendToResult<std::vector<std::byte>>> r) {
+          REQUIRE(r.has_value());
+          sent = r->size;
+        });
+    engine->process(Mode::Batch);
+    CHECK(sent == 4);
+    engine->submit(dojio::recv_from(fd, std::vector<std::byte>(64)),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::RecvFromResult<std::vector<std::byte>>> r) {
+                     REQUIRE(r.has_value());
+                     peer = r->peer;
+                     received = std::string{reinterpret_cast<const char*>(r->buffer.data()), r->size};
+                   });
+    engine->process(Mode::Batch);
+    CHECK(received == "inl!");
+    REQUIRE(std::holds_alternative<dojio::Ipv4Endpoint>(peer));
+    CHECK(std::get<dojio::Ipv4Endpoint>(peer).address == 0x7F000001u);
+    CHECK(std::get<dojio::Ipv4Endpoint>(peer).port == port);
+    CHECK(engine->count_operations(State::Failed) == 0);
+  }
+}

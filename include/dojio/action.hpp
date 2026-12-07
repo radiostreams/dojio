@@ -76,6 +76,17 @@ std::int32_t mkdirat_fd(std::int32_t dirfd, const char* path, std::uint32_t mode
 std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t flags);
 /// Reads the kernel-filled statx buffer and returns the equivalent struct stat.
 [[nodiscard]] struct stat statx_to_stat(const void* data, std::uint64_t size);
+/// sendmsg(2) wrapper used by the inline path of SendToOp; raw result code (negated
+/// errno on failure). The msghdr is rebuilt from the scratch because the inline path
+/// never goes through Action::fill_sqe.
+std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len, std::uint32_t flags);
+/// recvmsg(2) wrapper used by the inline path of RecvFromOp; raw result code (negated
+/// errno on failure). Writes the received peer address length back into
+/// scratch.msg.msg_namelen so the completion can decode the peer endpoint.
+std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags);
+/// Converts a sockaddr_in / sockaddr_in6 into an IpEndpoint. Implemented in the
+/// library, where the C socket types are available.
+[[nodiscard]] IpEndpoint sockaddr_to_ip_endpoint(const void* addr, std::uint32_t addr_len);
 
 } // namespace detail
 
@@ -155,9 +166,15 @@ public:
       return detail::mkdirat_fd(op_.dirfd.value(), op_.path.c_str(), op_.mode);
     } else if constexpr (std::is_same_v<Operation, UnlinkAtOp>) {
       return detail::unlinkat_fd(op_.dirfd.value(), op_.path.c_str(), op_.flags);
+    } else if constexpr (std::is_same_v<Operation, SendToOp<Buffer>>) {
+      return detail::sendmsg_fd(op_.fd.value(), op_.msg, op_.buffer.data(), buffer_bytes(),
+                                static_cast<std::uint32_t>(op_.flags));
+    } else if constexpr (std::is_same_v<Operation, RecvFromOp<Buffer>>) {
+      return detail::recvmsg_fd(op_.fd.value(), op_.msg, op_.buffer.data(), buffer_capacity_bytes(),
+                                static_cast<std::uint32_t>(op_.flags));
     } else {
-      // only listen, bind, ftruncate, pipe, mkdirat and unlinkat can be dispatched
-      // inline; anything else reaching here is a bug
+      // only listen, bind, ftruncate, pipe, mkdirat, unlinkat and the datagram ops can
+      // be dispatched inline; anything else reaching here is a bug
       unreachable();
     }
   }
@@ -219,6 +236,24 @@ private:
         sqe.buf_index = op_.buffer.index();
       }
     }
+  }
+
+  /// Wires the embedded msghdr scratch of a SendToOp / RecvFromOp: msg_name at the
+  /// sockaddr_storage, one iovec at the caller buffer. Called from fill_sqe, once the
+  /// action sits at its stable address, so the interior pointers stay valid.
+  void fill_msg_scratch(MsgScratch& msg, void* data, std::uint64_t bytes, bool recv) {
+    msg.msg.msg_name = detail::uring_cast<std::uintptr_t>(msg.addr.data());
+    if (recv) {
+      // for a receive, namelen is the capacity of the sockaddr_storage; the send_to
+      // factory already stored the destination length for a send
+      msg.msg.msg_namelen = static_cast<std::uint32_t>(k_sockaddr_storage_size);
+    }
+    msg.msg.msg_iov = detail::uring_cast<std::uintptr_t>(&msg.iov);
+    msg.msg.msg_iovlen = 1;
+    msg.msg.msg_control = 0;
+    msg.msg.msg_controllen = 0;
+    msg.iov.base = detail::uring_cast<std::uintptr_t>(data);
+    msg.iov.len = bytes;
   }
 
   void fill_sqe(Sqe& sqe) {
@@ -292,6 +327,23 @@ private:
       sqe.fd = op_.fd.value();
       sqe.op_flags = static_cast<std::uint32_t>(op_.flags);
       set_buffer(sqe, false, /*kernel_writes=*/true);
+    } else if constexpr (std::is_same_v<Operation, SendToOp<Buffer>>) {
+      // IORING_OP_SENDMSG takes a pointer to a msghdr; len is the msghdr count
+      sqe.opcode = static_cast<std::uint8_t>(IoOp::SendMsg);
+      sqe.fd = op_.fd.value();
+      sqe.op_flags = static_cast<std::uint32_t>(op_.flags);
+      fill_msg_scratch(op_.msg, op_.buffer.data(), buffer_bytes(), /*recv=*/false);
+      sqe.addr = detail::uring_cast<std::uintptr_t>(&op_.msg.msg);
+      sqe.len = 1;
+    } else if constexpr (std::is_same_v<Operation, RecvFromOp<Buffer>>) {
+      // IORING_OP_RECVMSG: the kernel writes the peer sockaddr into msg_name and
+      // updates msg_namelen in place
+      sqe.opcode = static_cast<std::uint8_t>(IoOp::RecvMsg);
+      sqe.fd = op_.fd.value();
+      sqe.op_flags = static_cast<std::uint32_t>(op_.flags);
+      fill_msg_scratch(op_.msg, op_.buffer.data(), buffer_capacity_bytes(), /*recv=*/true);
+      sqe.addr = detail::uring_cast<std::uintptr_t>(&op_.msg.msg);
+      sqe.len = 1;
     } else if constexpr (std::is_same_v<Operation, TimeoutOp>) {
       sqe.opcode = static_cast<std::uint8_t>(IoOp::Timeout);
       sqe.addr = detail::uring_cast<std::uintptr_t>(&op_.ts);
@@ -361,6 +413,10 @@ private:
       return simulated_old_kernel() || !capabilities.has(OpCapabilities::mkdir);
     } else if constexpr (std::is_same_v<Operation, UnlinkAtOp>) {
       return simulated_old_kernel() || !capabilities.has(OpCapabilities::unlink);
+    } else if constexpr (std::is_same_v<Operation, SendToOp<Buffer>>) {
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::sendmsg);
+    } else if constexpr (std::is_same_v<Operation, RecvFromOp<Buffer>>) {
+      return simulated_old_kernel() || !capabilities.has(OpCapabilities::recvmsg);
     } else {
       return false;
     }
@@ -383,6 +439,12 @@ private:
       return PwriteResult<Buffer>{std::move(op_.buffer), size, op_.offset};
     } else if constexpr (std::is_same_v<Operation, SendOp<Buffer>>) {
       return SendResult<Buffer>{std::move(op_.buffer), size};
+    } else if constexpr (std::is_same_v<Operation, SendToOp<Buffer>>) {
+      return SendToResult<Buffer>{std::move(op_.buffer), size};
+    } else if constexpr (std::is_same_v<Operation, RecvFromOp<Buffer>>) {
+      resize_received(size);
+      return RecvFromResult<Buffer>{std::move(op_.buffer), size,
+                                    detail::sockaddr_to_ip_endpoint(op_.msg.addr.data(), op_.msg.msg.msg_namelen)};
     } else if constexpr (std::is_same_v<Operation, OpenAtOp>) {
       return OpenAtResult{FileDescriptor{res}};
     } else if constexpr (std::is_same_v<Operation, AcceptOp>) {

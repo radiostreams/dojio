@@ -188,6 +188,12 @@ OpCapabilities IoUring::capabilities() const noexcept {
   if (supports_op(IoOp::UnlinkAt)) {
     capabilities.set(OpCapabilities::unlink);
   }
+  if (supports_op(IoOp::SendMsg)) {
+    capabilities.set(OpCapabilities::sendmsg);
+  }
+  if (supports_op(IoOp::RecvMsg)) {
+    capabilities.set(OpCapabilities::recvmsg);
+  }
   return capabilities;
 }
 
@@ -307,6 +313,8 @@ void copy_sqe(io_uring_sqe& dst, const Sqe& src) {
     break;
   case IoOp::Send:
   case IoOp::Recv:
+  case IoOp::SendMsg:
+  case IoOp::RecvMsg:
     dst.msg_flags = src.op_flags;
     break;
   case IoOp::Timeout:
