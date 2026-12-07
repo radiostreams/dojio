@@ -46,6 +46,29 @@ TEST_CASE("SlotTable insert/visit/take round-trip") {
   CHECK(table.contains(b));
 }
 
+TEST_CASE("SlotTable exposes an intrusive link that survives slot recycling") {
+  SlotTable<std::int32_t> table;
+  const OperationId first = table.insert(1);
+  const OperationId second = table.insert(2);
+  const OperationId third = table.insert(3);
+
+  // an unset link is k_invalid_operation_id
+  CHECK(table.link(first) == dojio::k_invalid_operation_id);
+  table.set_link(first, second);
+  table.set_link(second, third);
+  CHECK(table.link(first) == second);
+  CHECK(table.link(second) == third);
+  CHECK(table.link(third) == dojio::k_invalid_operation_id);
+
+  // taking a slot resets its link, and a recycled slot starts with no link
+  REQUIRE(table.take(first).has_value());
+  CHECK(table.link(first) == dojio::k_invalid_operation_id);
+  const OperationId recycled = table.insert(4);
+  CHECK(table.link(recycled) == dojio::k_invalid_operation_id);
+  // a stale id has no link either
+  CHECK(table.link(first) == dojio::k_invalid_operation_id);
+}
+
 TEST_CASE("SlotTable packs the index in the low 44 bits and the generation in the high 20") {
   SlotTable<std::int32_t> table;
   const OperationId id = table.insert(1);

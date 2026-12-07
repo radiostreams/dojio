@@ -72,7 +72,7 @@ TEST_CASE("SharedValue::make allocates a single region from the resource and for
 
   CHECK(Widget::alive == 0);
   {
-    auto box = dojio::SharedValue<Widget>::make(&resource, 20, 22);
+    auto box = dojio::SharedValue<Widget>::make_with_allocator(&resource, 20, 22);
 
     CHECK(static_cast<bool>(box));
     CHECK(box.get() != nullptr);
@@ -93,14 +93,14 @@ TEST_CASE("SharedValue::make allocates a single region from the resource and for
 }
 
 TEST_CASE("SharedValue::make works on the default resource") {
-  auto box = dojio::SharedValue<Widget>::make(std::pmr::new_delete_resource(), 7);
+  auto box = dojio::SharedValue<Widget>::make(7);
   CHECK(static_cast<bool>(box));
   CHECK(box->sum == 7);
   CHECK(box.resource() == std::pmr::new_delete_resource());
 }
 
 TEST_CASE("SharedValue move construction transfers the reference") {
-  auto source = dojio::SharedValue<Widget>::make(std::pmr::new_delete_resource(), 5);
+  auto source = dojio::SharedValue<Widget>::make(5);
   Widget* raw = source.get();
 
   dojio::SharedValue<Widget> destination{std::move(source)};
@@ -112,8 +112,8 @@ TEST_CASE("SharedValue move construction transfers the reference") {
 }
 
 TEST_CASE("SharedValue move assignment drops the previous reference") {
-  auto first = dojio::SharedValue<Widget>::make(std::pmr::new_delete_resource(), 1);
-  auto second = dojio::SharedValue<Widget>::make(std::pmr::new_delete_resource(), 2);
+  auto first = dojio::SharedValue<Widget>::make(1);
+  auto second = dojio::SharedValue<Widget>::make(2);
   Widget* second_raw = second.get();
 
   CHECK(Widget::alive == 2);
@@ -127,7 +127,7 @@ TEST_CASE("SharedValue move assignment drops the previous reference") {
 TEST_CASE("copy construction and assignment share the object and its reference count") {
   CountingResource resource;
 
-  auto box = dojio::SharedValue<Widget>::make(&resource, 7);
+  auto box = dojio::SharedValue<Widget>::make_with_allocator(&resource, 7);
   CHECK(box.use_count() == 1);
   {
     dojio::SharedValue<Widget> shared = box;
@@ -143,7 +143,7 @@ TEST_CASE("copy construction and assignment share the object and its reference c
     CHECK(assigned.use_count() == 3);
     CHECK(assigned.get() == box.get());
 
-    box.reset();
+    box = dojio::SharedValue<Widget>{}; // drop the reference
     CHECK_FALSE(static_cast<bool>(box));
     CHECK(Widget::alive == 1);
     CHECK(shared->sum == 7);
@@ -154,15 +154,16 @@ TEST_CASE("copy construction and assignment share the object and its reference c
   CHECK(resource.deallocations == 1);
 }
 
-TEST_CASE("SharedValue reset on an empty box is a no-op") {
+TEST_CASE("releasing a SharedValue drops the reference") {
   CountingResource resource;
 
-  auto box = dojio::SharedValue<Widget>::make(&resource, 3);
-  box.reset();
+  auto box = dojio::SharedValue<Widget>::make_with_allocator(&resource, 3);
+  box = dojio::SharedValue<Widget>{}; // drop the reference
   CHECK_FALSE(static_cast<bool>(box));
   CHECK(box.get() == nullptr);
   CHECK(resource.deallocations == 1);
-  box.reset();
+  // releasing an already empty value is a no-op
+  box = dojio::SharedValue<Widget>{};
   CHECK(resource.deallocations == 1);
 }
 
@@ -177,7 +178,7 @@ TEST_CASE("SharedValue::make returns the storage when the constructor throws") {
 
   CountingResource resource;
 
-  CHECK_THROWS_AS(dojio::SharedValue<Throwing>::make(&resource, true), std::runtime_error);
+  CHECK_THROWS_AS(dojio::SharedValue<Throwing>::make_with_allocator(&resource, true), std::runtime_error);
   CHECK(resource.allocations == 1);
   CHECK(resource.deallocations == 1);
 }
@@ -200,7 +201,7 @@ TEST_CASE("SharedValue converting move construction deallocates the concrete obj
 
   CHECK(sizeof(Derived) > sizeof(Base));
   {
-    auto derived = dojio::SharedValue<Derived>::make(&resource, 42);
+    auto derived = dojio::SharedValue<Derived>::make_with_allocator(&resource, 42);
     Derived* raw = derived.get();
 
     dojio::SharedValue<Base> base{std::move(derived)};

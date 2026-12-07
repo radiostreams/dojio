@@ -275,7 +275,7 @@ void mkdir_recursive(RingEngine& engine, FileDescriptor dirfd, std::string_view 
     callback(engine, Result<void>());
     return;
   }
-  auto state = SharedValue<detail::MkdirRecursiveState<Callback>>::make(
+  auto state = SharedValue<detail::MkdirRecursiveState<Callback>>::make_with_allocator(
       resource,
       detail::MkdirRecursiveState<Callback>{.ancestors = detail::dir_ancestors(std::move(normalized), resource),
                                             .uncreated = std::pmr::vector<std::pmr::string>{resource},

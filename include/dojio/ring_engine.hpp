@@ -216,7 +216,8 @@ private:
     const OperationId id = pending_.reserve_id();
     try {
       std::pmr::polymorphic_allocator<ActionType> allocator{action_pool_};
-      auto action = BoxPtr<ActionType>::make(allocator, id, std::move(op), std::move(callback), timer, capabilities_);
+      auto action = BoxPtr<ActionType>::make_with_allocator(allocator, id, std::move(op), std::move(callback), timer,
+                                                            capabilities_);
       ActionBase& action_ref = *action;
       // insert into pending_ before writing to the ring so an SQPOLL kernel thread
       // observing the SQE immediately always sees a live, stable Action
@@ -244,7 +245,7 @@ private:
     const OperationId id = pending_.reserve_id();
     try {
       std::pmr::polymorphic_allocator<ActionType> allocator{action_pool_};
-      auto action = BoxPtr<ActionType>::make(allocator, id, std::forward<Args>(args)...);
+      auto action = BoxPtr<ActionType>::make_with_allocator(allocator, id, std::forward<Args>(args)...);
       ActionBase& action_ref = *action;
       pending_.assign(id, std::move(action));
       enqueue_action(id, action_ref);
