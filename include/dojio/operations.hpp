@@ -422,6 +422,111 @@ template <BufferLike Buffer> RecvOp<Buffer> recv(FileDescriptor fd, Buffer buffe
   return RecvOp<Buffer>{fd, flags, std::move(buffer)};
 }
 
+/// Size of a struct msghdr on 64-bit Linux (stable kernel ABI); SendToOp / RecvFromOp
+/// embed a POD mirror of it so the public headers stay free of <sys/socket.h>.
+inline constexpr std::uint64_t k_msghdr_size = 56;
+/// Size of a struct iovec on 64-bit Linux (stable kernel ABI).
+inline constexpr std::uint64_t k_iovec_size = 16;
+
+namespace detail {
+
+/// POD mirror of struct msghdr (64-bit Linux ABI). The library static_asserts the
+/// layout against the real type (see socket.cpp).
+struct MsgHeader {
+  std::uintptr_t msg_name = 0;      // void* msg_name
+  std::uint32_t msg_namelen = 0;    // socklen_t msg_namelen
+  std::uint32_t msg_namelen_pad = 0;
+  std::uintptr_t msg_iov = 0;       // struct iovec* msg_iov
+  std::uint64_t msg_iovlen = 0;     // size_t msg_iovlen
+  std::uintptr_t msg_control = 0;   // void* msg_control
+  std::uint64_t msg_controllen = 0; // size_t msg_controllen
+  std::int32_t msg_flags = 0;       // int msg_flags
+  std::int32_t msg_flags_pad = 0;
+};
+
+/// POD mirror of struct iovec (64-bit Linux ABI).
+struct IoVec {
+  std::uintptr_t base = 0; // void* iov_base
+  std::uint64_t len = 0;   // size_t iov_len
+};
+
+} // namespace detail
+
+static_assert(sizeof(detail::MsgHeader) == k_msghdr_size, "MsgHeader must mirror struct msghdr");
+static_assert(sizeof(detail::IoVec) == k_iovec_size, "IoVec must mirror struct iovec");
+
+/// Scratch header embedded in SendToOp / RecvFromOp: a msghdr followed by its single
+/// iovec and the sockaddr_storage for the peer address. IORING_OP_SENDMSG /
+/// IORING_OP_RECVMSG take a pointer to a msghdr, so the kernel uses this in place;
+/// Action::fill_sqe wires the pointers once the action sits at its stable address.
+struct MsgScratch {
+  detail::MsgHeader msg{};
+  detail::IoVec iov{};
+  StaticBuffer<k_sockaddr_storage_size> addr{};
+};
+
+/// Result value of a RecvFromOp: the submitted buffer holding the received datagram,
+/// the number of bytes received, and the peer endpoint the datagram came from.
+template <class Buffer> struct RecvFromResult {
+  Buffer buffer;
+  std::uint64_t size = 0;
+  IpEndpoint peer{};
+};
+
+/// Result value of a SendToOp: the submitted buffer, returned for reuse, and the number
+/// of bytes sent.
+template <class Buffer> struct SendToResult {
+  Buffer buffer;
+  std::uint64_t size = 0;
+};
+
+/// Receives a datagram on an unconnected socket (recvmsg(2) semantics). The result
+/// carries the peer endpoint alongside the received content.
+template <class Buffer> struct RecvFromOp {
+  FileDescriptor fd;
+  std::int32_t flags = 0;
+  Buffer buffer;
+  MsgScratch msg{}; // msghdr + iovec + sockaddr_storage scratch, wired by Action::fill_sqe
+  using result_value = RecvFromResult<Buffer>;
+  using result = tl::expected<result_value, ErrorCode>;
+};
+
+/// Constructs a RecvFromOp operation (recvmsg(2) semantics on an unconnected socket).
+template <BufferLike Buffer> RecvFromOp<Buffer> recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+  return RecvFromOp<Buffer>{fd, flags, std::move(buffer), MsgScratch{}};
+}
+
+/// Sends a datagram on an unconnected socket to a peer endpoint (sendmsg(2) semantics).
+template <class Buffer> struct SendToOp {
+  FileDescriptor fd;
+  std::int32_t flags = 0;
+  Buffer buffer;
+  IpEndpoint peer{};
+  MsgScratch msg{}; // msghdr + iovec + sockaddr_storage scratch, the sockaddr filled by send_to
+  using result_value = SendToResult<Buffer>;
+  using result = tl::expected<result_value, ErrorCode>;
+};
+
+namespace detail {
+
+/// Fills the sockaddr_storage of a MsgScratch (and msg_namelen) from an IpEndpoint.
+/// Implemented in the library, where sockaddr_in / sockaddr_in6 are available.
+void fill_sockaddr(MsgScratch& msg, const IpEndpoint& endpoint);
+
+} // namespace detail
+
+/// Constructs a SendToOp operation (sendmsg(2) semantics on an unconnected socket).
+template <BufferLike Buffer>
+SendToOp<Buffer> send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, std::int32_t flags = 0) {
+  SendToOp<Buffer> op{};
+  op.fd = fd;
+  op.flags = flags;
+  op.buffer = std::move(buffer);
+  op.peer = peer;
+  detail::fill_sockaddr(op.msg, peer);
+  return op;
+}
+
 /// Plain mirror of __kernel_timespec (identical layout: two 64-bit fields).
 struct Timespec {
   std::int64_t sec = 0;

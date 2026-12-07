@@ -43,6 +43,8 @@ enum class IoOp : std::uint8_t {
   Fsync = 3,        // IORING_OP_FSYNC
   ReadFixed = 4,    // IORING_OP_READ_FIXED
   WriteFixed = 5,   // IORING_OP_WRITE_FIXED
+  SendMsg = 9,      // IORING_OP_SENDMSG
+  RecvMsg = 10,     // IORING_OP_RECVMSG
   Timeout = 11,     // IORING_OP_TIMEOUT
   Accept = 13,      // IORING_OP_ACCEPT
   AsyncCancel = 14, // IORING_OP_ASYNC_CANCEL
@@ -95,9 +97,11 @@ struct OpCapabilities {
   static constexpr std::uint8_t pipe = 2;        ///< IORING_OP_PIPE
   static constexpr std::uint8_t mkdir = 3;       ///< IORING_OP_MKDIRAT
   static constexpr std::uint8_t unlink = 4;      ///< IORING_OP_UNLINKAT
+  static constexpr std::uint8_t sendmsg = 5;     ///< IORING_OP_SENDMSG
+  static constexpr std::uint8_t recvmsg = 6;     ///< IORING_OP_RECVMSG
 
   /// Number of tracked capabilities (bitset width). std::bitset requires std::size_t.
-  static constexpr std::size_t count = 5;
+  static constexpr std::size_t count = 7;
 
   /// One bit per capability, indexed by the offsets above.
   std::bitset<count> supported{};

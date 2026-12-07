@@ -32,6 +32,7 @@
 #include <array>
 #include <cstdint>
 #include <string_view>
+#include <variant>
 
 #include <dojio/buffer.hpp>
 #include <dojio/fd.hpp>
@@ -94,6 +95,10 @@ struct Ipv4Endpoint {
 
   /// Parses a dotted-quad IPv4 address (e.g. "127.0.0.1") with a port, both in host byte order.
   static Result<Ipv4Endpoint> parse(std::string_view ip, std::uint16_t port);
+
+  /// Endpoints are value types: member-wise ordering, which also makes std::variant
+  /// of endpoints equality-comparable and usable as a std::map key.
+  constexpr auto operator<=>(const Ipv4Endpoint&) const = default;
 };
 
 /// An IPv6 endpoint: the 16 address bytes (as produced by inet_pton, i.e. network
@@ -112,6 +117,14 @@ struct Ipv6Endpoint {
 
   /// Parses an IPv6 address (e.g. "::1") with a port in host byte order.
   static Result<Ipv6Endpoint> parse(std::string_view ip, std::uint16_t port);
+
+  /// Endpoints are value types: member-wise ordering, which also makes std::variant
+  /// of endpoints equality-comparable and usable as a std::map key.
+  constexpr auto operator<=>(const Ipv6Endpoint&) const = default;
 };
+
+/// An IP endpoint of either address family: the address type used by the datagram
+/// operations (send_to / recv_from) and by BindOp / ConnectOp.
+using IpEndpoint = std::variant<Ipv4Endpoint, Ipv6Endpoint>;
 
 } // namespace dojio

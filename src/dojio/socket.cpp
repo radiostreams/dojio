@@ -38,6 +38,7 @@
 
 #include <bit>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <string>
 
@@ -51,6 +52,21 @@ namespace dojio {
 static_assert(alignof(StaticBuffer<k_sockaddr_storage_size>) >= alignof(sockaddr_in));
 static_assert(alignof(StaticBuffer<k_sockaddr_storage_size>) >= alignof(sockaddr_in6));
 static_assert(alignof(StaticBuffer<k_sockaddr_in_size>) >= alignof(sockaddr_in));
+
+// The POD mirrors embedded in SendToOp / RecvFromOp must match the real C types the
+// kernel expects in a msghdr, field by field (64-bit Linux ABI).
+static_assert(sizeof(detail::MsgHeader) == sizeof(msghdr));
+static_assert(offsetof(detail::MsgHeader, msg_name) == offsetof(msghdr, msg_name));
+static_assert(offsetof(detail::MsgHeader, msg_namelen) == offsetof(msghdr, msg_namelen));
+static_assert(offsetof(detail::MsgHeader, msg_iov) == offsetof(msghdr, msg_iov));
+static_assert(offsetof(detail::MsgHeader, msg_iovlen) == offsetof(msghdr, msg_iovlen));
+static_assert(offsetof(detail::MsgHeader, msg_control) == offsetof(msghdr, msg_control));
+static_assert(offsetof(detail::MsgHeader, msg_controllen) == offsetof(msghdr, msg_controllen));
+static_assert(offsetof(detail::MsgHeader, msg_flags) == offsetof(msghdr, msg_flags));
+static_assert(sizeof(detail::IoVec) == sizeof(iovec));
+static_assert(offsetof(detail::IoVec, base) == offsetof(iovec, iov_base));
+static_assert(offsetof(detail::IoVec, len) == offsetof(iovec, iov_len));
+static_assert(alignof(StaticBuffer<k_sockaddr_storage_size>) >= alignof(sockaddr_storage));
 
 namespace {
 
@@ -201,5 +217,55 @@ ConnectOp connect(FileDescriptor fd, Ipv6Endpoint endpoint) {
   op.addr_len = static_cast<std::uint32_t>(sizeof(sa));
   return op;
 }
+
+namespace detail {
+
+void fill_sockaddr(MsgScratch& msg, const IpEndpoint& endpoint) {
+  if (std::holds_alternative<Ipv4Endpoint>(endpoint)) {
+    const Ipv4Endpoint& ep = std::get<Ipv4Endpoint>(endpoint);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(ep.address);
+    sa.sin_port = htons(ep.port);
+    static_assert(sizeof(sa) <= k_sockaddr_storage_size);
+    // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
+    // aligned buffer
+    std::memcpy(msg.addr.data(), &sa, sizeof(sa));
+    msg.msg.msg_namelen = static_cast<std::uint32_t>(sizeof(sa));
+    return;
+  }
+  const Ipv6Endpoint& ep = std::get<Ipv6Endpoint>(endpoint);
+  sockaddr_in6 sa{};
+  sa.sin6_family = AF_INET6;
+  sa.sin6_addr = std::bit_cast<decltype(sa.sin6_addr)>(ep.address);
+  sa.sin6_port = htons(ep.port);
+  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
+  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
+  // aligned buffer
+  std::memcpy(msg.addr.data(), &sa, sizeof(sa));
+  msg.msg.msg_namelen = static_cast<std::uint32_t>(sizeof(sa));
+}
+
+IpEndpoint sockaddr_to_ip_endpoint(const void* addr, std::uint32_t addr_len) {
+  // addr points at a sockaddr_in / sockaddr_in6 stored by the kernel (C ABI boundary)
+  const auto* sa = static_cast<const sockaddr*>(addr);
+  if (addr_len >= sizeof(sockaddr_in) && sa->sa_family == AF_INET) {
+    const auto* sa4 = static_cast<const sockaddr_in*>(addr);
+    return Ipv4Endpoint{static_cast<std::uint32_t>(ntohl(sa4->sin_addr.s_addr)),
+                        static_cast<std::uint16_t>(ntohs(sa4->sin_port))};
+  }
+  if (addr_len >= sizeof(sockaddr_in6) && sa->sa_family == AF_INET6) {
+    const auto* sa6 = static_cast<const sockaddr_in6*>(addr);
+    Ipv6Endpoint ep{};
+    ep.address = std::bit_cast<std::array<std::uint8_t, 16>>(sa6->sin6_addr);
+    ep.port = static_cast<std::uint16_t>(ntohs(sa6->sin6_port));
+    return ep;
+  }
+  // recvmsg returned a sockaddr family that is neither AF_INET nor AF_INET6: a bug
+  enforce_invariant(false);
+  return Ipv4Endpoint{};
+}
+
+} // namespace detail
 
 } // namespace dojio
