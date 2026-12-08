@@ -81,7 +81,8 @@ endfunction()
 set(DOJIO_PLATFORM_SOURCES "dojio/memory_pool.cpp")
 set(DOJIO_PLATFORM_HEADERS)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp" "dojio/dir.cpp" "dojio/mpmc_queue.cpp")
+    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp" "dojio/dir.cpp" "dojio/mpmc_queue.cpp"
+                                         "dojio/limiter.cpp")
     list(APPEND DOJIO_PLATFORM_HEADERS "dojio/ring.hpp")
 else()
     list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring_engine_stub.cpp")
@@ -138,6 +139,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Linux-only
     dojio_add_test(dojio_mpmc_queue_tests
         SOURCES "tests/entry_point_unit_test.cpp" "tests/test_mpmc_queue.cpp"
+        LIBS dojio fmt::fmt Threads::Threads
+    )
+
+    # the limiter is built on eventfd and on the ring engine, so its tests are
+    # Linux-only
+    dojio_add_test(dojio_limiter_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_limiter.cpp"
         LIBS dojio fmt::fmt Threads::Threads
     )
 

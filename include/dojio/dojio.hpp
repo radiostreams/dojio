@@ -40,6 +40,7 @@
 #include <dojio/dojio_memory.hpp>
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
+#include <dojio/limiter.hpp>
 #include <dojio/memory_pool.hpp>
 #include <dojio/mpmc_queue.hpp>
 #include <dojio/operation_id.hpp>
