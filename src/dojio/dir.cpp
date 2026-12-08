@@ -36,15 +36,117 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <utility>
 
 namespace dojio {
 
-void DirHandle::close_fd() noexcept {
-  if (fd_.value() >= 0) {
-    // close(2): the raw descriptor is a C ABI boundary value
-    static_cast<void>(::close(fd_.value()));
-    fd_ = FileDescriptor{};
+namespace detail {
+
+/// Implementation of DirHandle: the directory descriptor, the getdents64(2) scratch
+/// buffer and the parse position. Hidden from the public header (pimpl).
+struct DirHandleImpl {
+  explicit DirHandleImpl(FileDescriptor descriptor) noexcept : fd(descriptor) {}
+
+  DirHandleImpl(const DirHandleImpl&) = delete;
+  DirHandleImpl& operator=(const DirHandleImpl&) = delete;
+  DirHandleImpl(DirHandleImpl&&) = delete;
+  DirHandleImpl& operator=(DirHandleImpl&&) = delete;
+
+  ~DirHandleImpl() {
+    if (fd.value() >= 0) {
+      // close(2): the raw descriptor is a C ABI boundary value
+      static_cast<void>(::close(fd.value()));
+    }
   }
+
+  FileDescriptor fd;
+  BoxPtr<std::pmr::vector<std::byte>> buffer;
+  std::uint64_t cursor = 0; ///< parse offset inside buffer
+  std::uint64_t filled = 0; ///< number of valid bytes in buffer
+};
+
+namespace {
+
+/// Allocates a DirHandleImpl from resource. make_with_allocator takes the
+/// polymorphic_allocator by reference, so it is built in a local first.
+BoxPtr<DirHandleImpl> make_dir_handle_impl(FileDescriptor fd, std::pmr::memory_resource* resource) {
+  std::pmr::polymorphic_allocator<DirHandleImpl> allocator{resource};
+  return BoxPtr<DirHandleImpl>::make_with_allocator(allocator, fd);
+}
+
+} // namespace
+
+} // namespace detail
+
+DirHandle::DirHandle() = default;
+
+DirHandle::DirHandle(FileDescriptor fd, std::pmr::memory_resource* resource)
+    : impl_(detail::make_dir_handle_impl(fd, resource)) {}
+
+DirHandle::DirHandle(DirHandle&& other) noexcept : impl_(std::move(other.impl_)) {}
+
+DirHandle& DirHandle::operator=(DirHandle&& other) noexcept {
+  if (this != &other) {
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
+
+DirHandle::~DirHandle() = default;
+
+bool DirHandle::valid() const noexcept { return static_cast<bool>(impl_); }
+
+FileDescriptor DirHandle::fd() const noexcept { return impl_ ? impl_->fd : FileDescriptor{}; }
+
+void DirHandle::reserve_buffer(std::uint64_t entries, std::pmr::memory_resource* resource) {
+  if (!impl_ || impl_->cursor < impl_->filled) {
+    return;
+  }
+  const std::uint64_t bytes = entries * k_dirent_record_size;
+  if (impl_->buffer && impl_->buffer->size() >= static_cast<std::size_t>(bytes)) {
+    impl_->cursor = 0;
+    impl_->filled = 0;
+    return;
+  }
+  std::pmr::polymorphic_allocator<std::pmr::vector<std::byte>> allocator{resource};
+  impl_->buffer = BoxPtr<std::pmr::vector<std::byte>>::make_with_allocator(allocator, resource);
+  impl_->buffer->resize(static_cast<std::size_t>(bytes));
+  impl_->cursor = 0;
+  impl_->filled = 0;
+}
+
+std::int32_t DirHandle::execute_readdir() {
+  if (!impl_) {
+    // moved-from / never-opened handle: report an invalid descriptor like getdents64(2)
+    return -EBADF;
+  }
+  if (impl_->cursor < impl_->filled) {
+    // the current bulk is not exhausted: hand its remaining bytes to complete()
+    return static_cast<std::int32_t>(impl_->filled - impl_->cursor);
+  }
+  std::byte* buffer = impl_->buffer ? impl_->buffer->data() : nullptr;
+  const std::uint64_t capacity = impl_->buffer ? static_cast<std::uint64_t>(impl_->buffer->size()) : 0;
+  const std::int32_t res = detail::getdents64_fd(impl_->fd.value(), buffer, capacity);
+  if (res >= 0) {
+    impl_->cursor = 0;
+    impl_->filled = static_cast<std::uint64_t>(res);
+  }
+  return res;
+}
+
+std::uint64_t DirHandle::cursor() const noexcept { return impl_ ? impl_->cursor : 0; }
+
+void DirHandle::set_cursor(std::uint64_t cursor) noexcept {
+  if (impl_) {
+    impl_->cursor = cursor;
+  }
+}
+
+std::uint64_t DirHandle::filled() const noexcept { return impl_ ? impl_->filled : 0; }
+
+std::span<const std::byte> DirHandle::filled_span() const noexcept {
+  const std::byte* data = impl_ && impl_->buffer ? impl_->buffer->data() : nullptr;
+  return std::span<const std::byte>{data, static_cast<std::size_t>(filled())};
 }
 
 namespace detail {
@@ -102,6 +204,289 @@ bool parse_dir_entry(std::span<const std::byte> buffer, std::uint64_t& cursor, D
   out.type = static_cast<DirEntryType>(record.d_type);
   cursor += static_cast<std::uint64_t>(record.d_reclen);
   return true;
+}
+
+/// Resumable state of one readdir_recursive walk: the depth-first frame stack, the
+/// buffered entries of every directory on the current path, and the root descriptor
+/// descendants are opened from. Hidden from the public header (pimpl).
+class RecursiveDirState {
+public:
+  /// One entry buffered from a directory; name is the last path segment only.
+  struct EntryRecord {
+    std::pmr::string name;
+    std::uint64_t inode = 0;
+    DirEntryType type = DirEntryType::Unknown;
+  };
+
+  /// One directory of the current depth-first path.
+  struct Frame {
+    Frame(std::pmr::string frame_path, std::pmr::memory_resource* resource, std::uint64_t frame_depth,
+          DirHandle directory)
+        : path(std::move(frame_path)), entries(resource), depth(frame_depth), dir(std::move(directory)) {}
+
+    Frame(Frame&&) noexcept = default;
+    Frame& operator=(Frame&&) noexcept = default;
+    Frame(const Frame&) = delete;
+    Frame& operator=(const Frame&) = delete;
+    ~Frame() = default;
+
+    std::pmr::string path;                 ///< path relative to the initial open point ("" for the root)
+    std::pmr::vector<EntryRecord> entries; ///< buffered entries, in readdir order
+    std::size_t index = 0;                 ///< next entry to yield (advanced once acknowledged)
+    std::uint64_t depth = 0;
+    DirHandle dir; ///< open directory: the root keeps it, descendants release it
+    bool has_error = false;
+    ErrorCode error{};
+  };
+
+  RecursiveDirState(ReaddirRecursiveOptions walk_options, std::pmr::memory_resource* walk_resource)
+      : options(walk_options), resource(walk_resource), frames(walk_resource) {}
+
+  ReaddirRecursiveOptions options;
+  std::pmr::memory_resource* resource;
+  std::pmr::vector<Frame> frames;
+  bool root_reported = false;
+};
+
+/// Implementation of RecursiveDirHandle: shares the walk state, kept alive by the
+/// in-flight engine operations.
+struct RecursiveDirHandleImpl {
+  explicit RecursiveDirHandleImpl(SharedValue<RecursiveDirState> walk_state) : state(std::move(walk_state)) {}
+
+  SharedValue<RecursiveDirState> state;
+};
+
+/// Internal bridge that lets the driver construct / consume a RecursiveDirHandle and
+/// reach the walk state behind its opaque implementation.
+struct RecursiveDirAccess {
+  static RecursiveDirHandle make(SharedValue<RecursiveDirState> state, std::pmr::memory_resource* resource) {
+    std::pmr::polymorphic_allocator<RecursiveDirHandleImpl> allocator{resource};
+    return RecursiveDirHandle{BoxPtr<RecursiveDirHandleImpl>::make_with_allocator(allocator, std::move(state))};
+  }
+
+  static SharedValue<RecursiveDirState>& state(RecursiveDirHandle& handle) noexcept { return handle.impl_->state; }
+};
+
+} // namespace detail
+
+RecursiveDirHandle::RecursiveDirHandle() = default;
+
+RecursiveDirHandle::RecursiveDirHandle(BoxPtr<detail::RecursiveDirHandleImpl> impl) noexcept : impl_(std::move(impl)) {}
+
+RecursiveDirHandle::RecursiveDirHandle(RecursiveDirHandle&& other) noexcept : impl_(std::move(other.impl_)) {}
+
+RecursiveDirHandle& RecursiveDirHandle::operator=(RecursiveDirHandle&& other) noexcept {
+  if (this != &other) {
+    impl_ = std::move(other.impl_);
+  }
+  return *this;
+}
+
+RecursiveDirHandle::~RecursiveDirHandle() = default;
+
+bool RecursiveDirHandle::valid() const noexcept { return static_cast<bool>(impl_); }
+
+namespace detail {
+
+namespace {
+
+/// Callback and walk state kept alive by the in-flight engine operations.
+struct RecursiveDriver {
+  RecursiveDriver(RecursiveDirHandle walk, BoxPtr<RecursiveCallbackBase> user_callback)
+      : handle(std::move(walk)), callback(std::move(user_callback)) {}
+
+  RecursiveDirHandle handle;
+  BoxPtr<RecursiveCallbackBase> callback;
+};
+
+/// Outcome of a callback invocation: the walk stops driving when the callback paused
+/// (moved the handle out) or returned Stop.
+enum class RecursiveCallback : std::uint8_t { Accepted, Interrupted };
+
+OperationId recursive_advance(RingEngine& engine, SharedValue<RecursiveDriver> driver);
+OperationId recursive_collect(RingEngine& engine, SharedValue<RecursiveDriver> driver);
+OperationId recursive_open(RingEngine& engine, SharedValue<RecursiveDriver> driver, FileDescriptor parent,
+                           std::pmr::string path);
+OperationAction recursive_on_entry(RingEngine& engine, SharedValue<RecursiveDriver> driver, ReadDirOp::result item);
+
+/// Appends name to directory (both relative to the open point), allocating from
+/// resource; joins with a single '/' and never adds one after an empty directory.
+std::pmr::string recursive_join_path(const std::pmr::string& directory, const std::pmr::string& name,
+                                     std::pmr::memory_resource* resource) {
+  std::pmr::string result(resource);
+  result.reserve(directory.size() + name.size() + 1);
+  result.append(directory);
+  if (!directory.empty() && directory.back() != '/') {
+    result.push_back('/');
+  }
+  result.append(name);
+  return result;
+}
+
+/// Delivers one entry (or std::nullopt at the end of the walk) and reports whether the
+/// walk must stop driving.
+RecursiveCallback recursive_report(RingEngine& engine, SharedValue<RecursiveDriver> driver, DirRecursiveEntryOpt item) {
+  const OperationAction action =
+      driver->callback->invoke(engine, Result<DirRecursiveEntryOpt>(std::move(item)), driver->handle);
+  if (!driver->handle.valid() || action == OperationAction::Stop) {
+    return RecursiveCallback::Interrupted;
+  }
+  return RecursiveCallback::Accepted;
+}
+
+/// Delivers one error and reports whether the walk must stop driving.
+RecursiveCallback recursive_report_error(RingEngine& engine, SharedValue<RecursiveDriver> driver,
+                                         const ErrorCode& error) {
+  const OperationAction action =
+      driver->callback->invoke(engine, Result<DirRecursiveEntryOpt>(tl::unexpected(error)), driver->handle);
+  if (!driver->handle.valid() || action == OperationAction::Stop) {
+    return RecursiveCallback::Interrupted;
+  }
+  return RecursiveCallback::Accepted;
+}
+
+/// Submits readdir on the top frame's directory (already open) and buffers its entries.
+OperationId recursive_collect(RingEngine& engine, SharedValue<RecursiveDriver> driver) {
+  SharedValue<RecursiveDirState>& state = RecursiveDirAccess::state(driver->handle);
+  DirHandle dir = std::move(state->frames.back().dir);
+  return engine.submit(dojio::readdir(std::move(dir), state->options.readdir, state->resource),
+                       [driver](RingEngine& ring, ReadDirOp::result item) -> OperationAction {
+                         return recursive_on_entry(ring, driver, std::move(item));
+                       });
+}
+
+/// Handles one readdir completion: buffers entries, and on the end of the directory
+/// advances (reclaiming the root descriptor, which descendants are opened from).
+OperationAction recursive_on_entry(RingEngine& engine, SharedValue<RecursiveDriver> driver, ReadDirOp::result item) {
+  SharedValue<RecursiveDirState>& state = RecursiveDirAccess::state(driver->handle);
+  if (!item.has_value()) {
+    state->frames.back().has_error = true;
+    state->frames.back().error = item.error();
+    static_cast<void>(recursive_advance(engine, std::move(driver)));
+    return OperationAction::Stop;
+  }
+  if (!item->item.has_value()) {
+    if (state->frames.size() == 1) {
+      // end of the root listing: keep its descriptor to open descendants relative to
+      // the original open point; child descriptors are released by their readdir
+      state->frames.front().dir = std::move(item->handle);
+    }
+    static_cast<void>(recursive_advance(engine, std::move(driver)));
+    return OperationAction::Stop;
+  }
+  const DirEntry& entry = *item->item;
+  state->frames.back().entries.push_back(RecursiveDirState::EntryRecord{
+      std::pmr::string(entry.name.data(), entry.name.size(), state->resource), entry.inode, entry.type});
+  return OperationAction::Continue;
+}
+
+/// Opens a descendant relative to the open point, then reads it.
+OperationId recursive_open(RingEngine& engine, SharedValue<RecursiveDriver> driver, FileDescriptor parent,
+                           std::pmr::string path) {
+  return engine.submit(dojio::opendir(parent, std::move(path)), [driver](RingEngine& ring, OpenDirOp::result opened) {
+    SharedValue<RecursiveDirState>& state = RecursiveDirAccess::state(driver->handle);
+    if (!opened.has_value()) {
+      // an entry typed Unknown or a followed symlink that is not a directory is not an
+      // error: the subtree simply does not exist, so the skipped frame is dropped
+      bool not_a_directory = false;
+      if (const auto* io_error = std::get_if<IoError>(&opened.error())) {
+        not_a_directory = io_error->value == -ENOTDIR;
+      }
+      if (not_a_directory) {
+        state->frames.pop_back();
+      } else {
+        state->frames.back().has_error = true;
+        state->frames.back().error = opened.error();
+      }
+      static_cast<void>(recursive_advance(ring, std::move(driver)));
+      return;
+    }
+    state->frames.back().dir = std::move(opened).value();
+    static_cast<void>(recursive_collect(ring, std::move(driver)));
+  });
+}
+
+/// Emits the pending root / entry / error / end-of-walk item, committing the position
+/// only once the callback accepted it. Re-entering advance after a pause re-emits the
+/// item that was in flight.
+OperationId recursive_advance(RingEngine& engine, SharedValue<RecursiveDriver> driver) {
+  SharedValue<RecursiveDirState>& state = RecursiveDirAccess::state(driver->handle);
+  for (;;) {
+    if (!state->root_reported) {
+      // the open point itself, reported first, relative to itself
+      const DirEntry root_entry{std::string_view{"."}, 0, DirEntryType::Directory};
+      if (recursive_report(engine, driver, DirRecursiveEntryOpt(root_entry)) == RecursiveCallback::Interrupted) {
+        return k_invalid_operation_id;
+      }
+      state->root_reported = true;
+      continue;
+    }
+    if (state->frames.empty()) {
+      static_cast<void>(recursive_report(engine, driver, DirRecursiveEntryOpt(std::nullopt)));
+      return k_invalid_operation_id;
+    }
+    RecursiveDirState::Frame& frame = state->frames.back();
+    if (frame.has_error) {
+      const ErrorCode error = frame.error;
+      if (recursive_report_error(engine, driver, error) == RecursiveCallback::Interrupted) {
+        return k_invalid_operation_id;
+      }
+      frame.has_error = false;
+      state->frames.pop_back();
+      continue;
+    }
+    const std::uint64_t child_depth = frame.depth + 1;
+    if (child_depth > state->options.max_depth) {
+      state->frames.pop_back();
+      continue;
+    }
+    if (frame.index >= frame.entries.size()) {
+      state->frames.pop_back();
+      continue;
+    }
+    const RecursiveDirState::EntryRecord& record = frame.entries[frame.index];
+    std::pmr::string full = recursive_join_path(frame.path, record.name, state->resource);
+    const DirEntry entry{full, record.inode, record.type};
+    if (recursive_report(engine, driver, DirRecursiveEntryOpt(entry)) == RecursiveCallback::Interrupted) {
+      return k_invalid_operation_id;
+    }
+    frame.index += 1;
+    const bool is_directory = record.type == DirEntryType::Directory || record.type == DirEntryType::Unknown;
+    const bool is_followed_link = state->options.follow_symlinks && record.type == DirEntryType::Symlink;
+    if ((is_directory || is_followed_link) && child_depth < state->options.max_depth) {
+      // open descendants relative to the open point, so a walk keeps only the root
+      // descriptor plus the directory currently being read
+      const FileDescriptor open_point = state->frames.front().dir.fd();
+      state->frames.push_back(
+          RecursiveDirState::Frame{std::pmr::string{full, state->resource}, state->resource, child_depth, DirHandle{}});
+      return recursive_open(engine, std::move(driver), open_point, std::move(full));
+    }
+  }
+}
+
+} // namespace
+
+OperationId readdir_recursive_start(RingEngine& engine, std::variant<DirHandle, RecursiveDirHandle> start,
+                                    ReaddirRecursiveOptions options, std::pmr::memory_resource* resource,
+                                    BoxPtr<RecursiveCallbackBase> callback) {
+  RecursiveDirHandle handle;
+  bool begin_reading = false;
+  if (std::holds_alternative<DirHandle>(start)) {
+    auto state = SharedValue<RecursiveDirState>::make_with_allocator(resource, options, resource);
+    state->frames.push_back(
+        RecursiveDirState::Frame{std::pmr::string{resource}, resource, 0, std::move(std::get<DirHandle>(start))});
+    handle = RecursiveDirAccess::make(std::move(state), resource);
+    begin_reading = true;
+  } else {
+    handle = std::move(std::get<RecursiveDirHandle>(start));
+    enforce_precondition(RecursiveDirAccess::state(handle).get() != nullptr);
+  }
+
+  auto driver = SharedValue<RecursiveDriver>::make_with_allocator(resource, std::move(handle), std::move(callback));
+  if (begin_reading) {
+    return recursive_collect(engine, driver);
+  }
+  return recursive_advance(engine, driver);
 }
 
 } // namespace detail

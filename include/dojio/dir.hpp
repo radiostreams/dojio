@@ -113,6 +113,11 @@ namespace detail {
 // can befriend it.
 template <typename Callback> class ReaddirAction;
 
+/// Opaque implementation of a DirHandle (defined in src/dojio/dir.cpp), so the public
+/// header does not expose the directory descriptor, the getdents64(2) scratch buffer or
+/// the parse position.
+struct DirHandleImpl;
+
 /// getdents64(2) wrapper, implemented in the library (src/dojio/dir.cpp). Returns
 /// the number of bytes read (positive), 0 at end of directory, or a negated errno.
 std::int32_t getdents64_fd(std::int32_t fd, std::byte* buffer, std::uint64_t size);
@@ -137,82 +142,51 @@ bool parse_dir_entry(std::span<const std::byte> buffer, std::uint64_t& cursor, s
 /// the unparsed tail of the current bulk and the position of that entry. Submitting
 /// readdir again with the moved handle resumes by re-delivering that entry, so an
 /// interrupted callback never silently skips the entry it did not finish.
+///
+/// The implementation lives in the library (src/dojio/dir.cpp) behind an opaque
+/// detail::DirHandleImpl, so the descriptor and the scratch buffer stay out of the
+/// public header.
 class DirHandle {
 public:
-  DirHandle() = default;
-  explicit DirHandle(FileDescriptor fd) noexcept : fd_(fd) {}
-  DirHandle(DirHandle&& other) noexcept { take(other); }
-  DirHandle& operator=(DirHandle&& other) noexcept {
-    if (this != &other) {
-      close_fd();
-      take(other);
-    }
-    return *this;
-  }
+  DirHandle();
+  /// Adopts an already opened directory descriptor. The handle implementation is
+  /// allocated from resource (the global allocator by default); the getdents64 scratch
+  /// buffer is allocated later, from the resource passed to readdir.
+  explicit DirHandle(FileDescriptor fd, std::pmr::memory_resource* resource = std::pmr::new_delete_resource());
+  DirHandle(DirHandle&& other) noexcept;
+  DirHandle& operator=(DirHandle&& other) noexcept;
   DirHandle(const DirHandle&) = delete;
   DirHandle& operator=(const DirHandle&) = delete;
-  ~DirHandle() { close_fd(); }
+  ~DirHandle();
 
   /// True when the handle wraps a valid (non negative) directory descriptor.
-  [[nodiscard]] bool valid() const noexcept { return fd_.value() >= 0; }
+  [[nodiscard]] bool valid() const noexcept;
   /// The wrapped directory descriptor.
-  [[nodiscard]] FileDescriptor fd() const noexcept { return fd_; }
-  /// True when the last bulk still holds entries that have not been yielded (the entry
-  /// at cursor_ included, so a paused listing reports true).
-  [[nodiscard]] bool has_pending_entries() const noexcept { return cursor_ < filled_; }
+  [[nodiscard]] FileDescriptor fd() const noexcept;
 
 private:
   template <typename Callback> friend class detail::ReaddirAction;
 
-  /// Closes the owned descriptor (no-op when already invalid). Implemented in the
-  /// library (src/dojio/dir.cpp), where <unistd.h> lives.
-  void close_fd() noexcept;
-
-  /// Steals the state of other and leaves it invalid, so the moved-from handle never
-  /// closes the descriptor it no longer owns.
-  void take(DirHandle& other) noexcept {
-    fd_ = other.fd_;
-    buffer_ = std::move(other.buffer_);
-    cursor_ = other.cursor_;
-    filled_ = other.filled_;
-    other.fd_ = FileDescriptor{};
-    other.cursor_ = 0;
-    other.filled_ = 0;
-  }
-
   /// Allocates (or reuses) the getdents64 buffer for a bulk of up to `entries`
   /// records. Keeps the pending tail when one is present, so a paused listing
   /// resumes exactly where it stopped.
-  void reserve_buffer(std::uint64_t entries, std::pmr::memory_resource* resource) {
-    if (has_pending_entries()) {
-      return;
-    }
-    const std::uint64_t bytes = entries * k_dirent_record_size;
-    if (buffer_ && buffer_->size() >= static_cast<std::size_t>(bytes)) {
-      cursor_ = 0;
-      filled_ = 0;
-      return;
-    }
-    std::pmr::polymorphic_allocator<std::pmr::vector<std::byte>> allocator{resource};
-    buffer_ = BoxPtr<std::pmr::vector<std::byte>>::make_with_allocator(allocator, resource);
-    buffer_->resize(static_cast<std::size_t>(bytes));
-    cursor_ = 0;
-    filled_ = 0;
-  }
+  void reserve_buffer(std::uint64_t entries, std::pmr::memory_resource* resource);
 
-  [[nodiscard]] std::byte* buffer_data() noexcept { return buffer_ ? buffer_->data() : nullptr; }
-  [[nodiscard]] std::uint64_t buffer_capacity() const noexcept {
-    return buffer_ ? static_cast<std::uint64_t>(buffer_->size()) : 0;
-  }
+  /// One readdir step: hands the pending bytes back when the current bulk is not
+  /// exhausted, otherwise runs getdents64(2) into the buffer. Returns the number of
+  /// bytes available (positive), 0 at end of directory, or a negated errno.
+  std::int32_t execute_readdir();
+
+  /// Parse offset inside the current bulk.
+  [[nodiscard]] std::uint64_t cursor() const noexcept;
+  /// Moves the parse offset (used to commit an accepted entry).
+  void set_cursor(std::uint64_t cursor) noexcept;
+  /// Number of valid bytes in the current bulk (0 at end of directory).
+  [[nodiscard]] std::uint64_t filled() const noexcept;
   /// View of the bytes filled by the last getdents64(2) call.
-  [[nodiscard]] std::span<const std::byte> filled_span() const noexcept {
-    return std::span<const std::byte>{buffer_ ? buffer_->data() : nullptr, static_cast<std::size_t>(filled_)};
-  }
+  [[nodiscard]] std::span<const std::byte> filled_span() const noexcept;
 
-  FileDescriptor fd_;
-  BoxPtr<std::pmr::vector<std::byte>> buffer_;
-  std::uint64_t cursor_ = 0; ///< parse offset inside buffer_
-  std::uint64_t filled_ = 0; ///< number of valid bytes in buffer_
+  BoxPtr<detail::DirHandleImpl> impl_;
 };
 
 /// Opens a directory (openat(2) with O_DIRECTORY). Completes with a DirHandle
@@ -334,19 +308,7 @@ public:
 
   [[nodiscard]] bool is_inline() const override { return true; }
 
-  std::int32_t execute_inline() override {
-    if (op_.handle.has_pending_entries()) {
-      // resuming mid-bulk: hand the already-buffered bytes to complete()
-      return static_cast<std::int32_t>(op_.handle.filled_ - op_.handle.cursor_);
-    }
-    const std::int32_t res =
-        detail::getdents64_fd(op_.handle.fd_.value(), op_.handle.buffer_data(), op_.handle.buffer_capacity());
-    if (res >= 0) {
-      op_.handle.cursor_ = 0;
-      op_.handle.filled_ = static_cast<std::uint64_t>(res);
-    }
-    return res;
-  }
+  std::int32_t execute_inline() override { return op_.handle.execute_readdir(); }
 
   void fill(Sqe&) override { unreachable(); }
 
@@ -361,14 +323,14 @@ public:
     }
 
     // Parse through a local cursor and commit it to the handle only once the callback
-    // accepted the entry. While the callback runs, the handle's cursor_ is therefore
+    // accepted the entry. While the callback runs, the handle's position is therefore
     // still on the entry it received, so a Stop or a move-out leaves the listing on
     // that entry and a later readdir re-delivers it.
-    std::uint64_t cursor = op_.handle.cursor_;
+    std::uint64_t cursor = op_.handle.cursor();
     DirEntry entry{};
     while (detail::parse_dir_entry(op_.handle.filled_span(), cursor, entry)) {
       if (!op_.options.include_dot_entries && (entry.name == "." || entry.name == "..")) {
-        op_.handle.cursor_ = cursor;
+        op_.handle.set_cursor(cursor);
         continue;
       }
       ReaddirEntry value{DirEntryOpt(entry), op_.handle};
@@ -378,11 +340,11 @@ public:
       if (!op_.handle.valid()) {
         return; // the caller moved the handle out: pause on the interrupted entry
       }
-      op_.handle.cursor_ = cursor;
+      op_.handle.set_cursor(cursor);
     }
-    op_.handle.cursor_ = cursor;
+    op_.handle.set_cursor(cursor);
 
-    if (op_.handle.filled_ == 0) {
+    if (op_.handle.filled() == 0) {
       // end of directory: report it once and terminate
       ReaddirEntry value{DirEntryOpt(std::nullopt), op_.handle};
       static_cast<void>(callback_(engine, ReadDirOp::result(value)));
@@ -441,53 +403,13 @@ template <typename Callback> OperationId RingEngine::submit(ReadDirOp op, Callba
 
 namespace detail {
 
-/// Resumable state of one readdir_recursive walk.
-///
-/// Concrete (not templated on the callback) so a RecursiveDirHandle can own it and a
-/// walk can be paused and resumed: it keeps the depth-first frame stack, the buffered
-/// entries of every directory on the current path, and the root directory descriptor
-/// descendants are opened from.
-class RecursiveDirState {
-public:
-  /// One entry buffered from a directory; name is the last path segment only.
-  struct EntryRecord {
-    std::pmr::string name;
-    std::uint64_t inode = 0;
-    DirEntryType type = DirEntryType::Unknown;
-  };
+/// Opaque state of a RecursiveDirHandle (defined in src/dojio/dir.cpp), so the public
+/// header does not expose the depth-first frame stack, the buffered entries or the
+/// driver that walks them.
+struct RecursiveDirHandleImpl;
 
-  /// One directory of the current depth-first path.
-  struct Frame {
-    Frame(std::pmr::string frame_path, std::pmr::memory_resource* resource, std::uint64_t frame_depth,
-          DirHandle directory)
-        : path(std::move(frame_path)), entries(resource), depth(frame_depth), dir(std::move(directory)) {}
-
-    Frame(Frame&&) noexcept = default;
-    Frame& operator=(Frame&&) noexcept = default;
-    Frame(const Frame&) = delete;
-    Frame& operator=(const Frame&) = delete;
-    ~Frame() = default;
-
-    std::pmr::string path;                 ///< path relative to the initial open point ("" for the root)
-    std::pmr::vector<EntryRecord> entries; ///< buffered entries, in readdir order
-    std::size_t index = 0;                 ///< next entry to yield (advanced once acknowledged)
-    std::uint64_t depth = 0;
-    DirHandle dir; ///< open directory: the root keeps it, descendants release it
-    bool has_error = false;
-    ErrorCode error{};
-  };
-
-  RecursiveDirState(ReaddirRecursiveOptions options, std::pmr::memory_resource* resource)
-      : options_(options), resource_(resource), frames_(resource) {}
-
-  ReaddirRecursiveOptions options_;
-  std::pmr::memory_resource* resource_;
-  std::pmr::vector<Frame> frames_;
-  bool root_reported_ = false;
-};
-
-/// Internal bridge that lets the driver construct / consume a RecursiveDirHandle
-/// without widening its public API.
+/// Internal bridge that lets the library driver construct / consume a
+/// RecursiveDirHandle without widening its public API.
 struct RecursiveDirAccess;
 
 } // namespace detail
@@ -498,229 +420,62 @@ struct RecursiveDirAccess;
 /// Move-only. Moving it out of a readdir_recursive callback pauses the walk on the
 /// entry the callback was handling; submitting readdir_recursive again with the moved
 /// handle resumes there, re-delivering that entry (it is not skipped).
+///
+/// The implementation lives in the library (src/dojio/dir.cpp) behind an opaque
+/// detail::RecursiveDirHandleImpl.
 class RecursiveDirHandle {
 public:
-  RecursiveDirHandle() = default;
-  RecursiveDirHandle(RecursiveDirHandle&& other) noexcept = default;
-  RecursiveDirHandle& operator=(RecursiveDirHandle&& other) noexcept = default;
+  RecursiveDirHandle();
+  RecursiveDirHandle(RecursiveDirHandle&& other) noexcept;
+  RecursiveDirHandle& operator=(RecursiveDirHandle&& other) noexcept;
   RecursiveDirHandle(const RecursiveDirHandle&) = delete;
   RecursiveDirHandle& operator=(const RecursiveDirHandle&) = delete;
-  ~RecursiveDirHandle() = default;
+  ~RecursiveDirHandle();
 
   /// True when the handle carries a live walk state (false once moved from).
-  [[nodiscard]] bool valid() const noexcept { return static_cast<bool>(state_); }
+  [[nodiscard]] bool valid() const noexcept;
 
 private:
   friend struct detail::RecursiveDirAccess;
 
-  explicit RecursiveDirHandle(SharedValue<detail::RecursiveDirState> state) noexcept : state_(std::move(state)) {}
+  explicit RecursiveDirHandle(BoxPtr<detail::RecursiveDirHandleImpl> impl) noexcept;
 
-  SharedValue<detail::RecursiveDirState> state_;
+  BoxPtr<detail::RecursiveDirHandleImpl> impl_;
 };
 
 namespace detail {
 
-/// Internal bridge so the driver can build / consume a RecursiveDirHandle without
-/// widening its public API.
-struct RecursiveDirAccess {
-  [[nodiscard]] static RecursiveDirHandle make(SharedValue<RecursiveDirState> state) noexcept {
-    return RecursiveDirHandle{std::move(state)};
-  }
+/// Type-erased readdir_recursive callback. readdir_recursive (a template) stores the
+/// caller's callback in a RecursiveCallbackModel; the walk implementation can then live
+/// in the library instead of the header.
+class RecursiveCallbackBase {
+public:
+  RecursiveCallbackBase() = default;
+  RecursiveCallbackBase(const RecursiveCallbackBase&) = delete;
+  RecursiveCallbackBase& operator=(const RecursiveCallbackBase&) = delete;
+  virtual ~RecursiveCallbackBase() = default;
 
-  [[nodiscard]] static SharedValue<RecursiveDirState> take(RecursiveDirHandle&& handle) noexcept {
-    return std::move(handle.state_);
-  }
+  virtual OperationAction invoke(RingEngine& engine, Result<DirRecursiveEntryOpt> result,
+                                 RecursiveDirHandle& handle) = 0;
 };
 
-/// Callback and walk state kept alive by the in-flight engine operations.
-template <typename Callback> struct RecursiveDriver {
-  RecursiveDriver(SharedValue<RecursiveDirState> walk, Callback user_callback)
-      : state(std::move(walk)), callback(std::move(user_callback)) {}
+template <typename Callback> class RecursiveCallbackModel final : public RecursiveCallbackBase {
+public:
+  explicit RecursiveCallbackModel(Callback callback) : callback_(std::move(callback)) {}
 
-  SharedValue<RecursiveDirState> state;
-  Callback callback;
+  OperationAction invoke(RingEngine& engine, Result<DirRecursiveEntryOpt> result, RecursiveDirHandle& handle) override {
+    return callback_(engine, std::move(result), handle);
+  }
+
+private:
+  Callback callback_;
 };
 
-/// Outcome of one callback invocation: the walk stops driving when the callback paused
-/// (moved the handle out) or returned Stop.
-enum class RecursiveCallback : std::uint8_t { Accepted, Interrupted };
-
-/// Appends name to directory (both relative to the open point), allocating from
-/// resource; joins with a single '/' and never adds one after an empty directory.
-inline std::pmr::string recursive_join_path(const std::pmr::string& directory, const std::pmr::string& name,
-                                            std::pmr::memory_resource* resource) {
-  std::pmr::string result(resource);
-  result.reserve(directory.size() + name.size() + 1);
-  result.append(directory);
-  if (!directory.empty() && directory.back() != '/') {
-    result.push_back('/');
-  }
-  result.append(name);
-  return result;
-}
-
-/// Delivers one entry (or std::nullopt at the end of the walk) and reports whether the
-/// walk must stop driving.
-template <typename Callback>
-RecursiveCallback recursive_report(RingEngine& engine, const SharedValue<RecursiveDriver<Callback>>& driver,
-                                   DirRecursiveEntryOpt item) {
-  RecursiveDirHandle handle = RecursiveDirAccess::make(driver->state);
-  const OperationAction action = driver->callback(engine, Result<DirRecursiveEntryOpt>(std::move(item)), handle);
-  if (!handle.valid() || action == OperationAction::Stop) {
-    return RecursiveCallback::Interrupted;
-  }
-  return RecursiveCallback::Accepted;
-}
-
-/// Delivers one error and reports whether the walk must stop driving.
-template <typename Callback>
-RecursiveCallback recursive_report_error(RingEngine& engine, const SharedValue<RecursiveDriver<Callback>>& driver,
-                                         const ErrorCode& error) {
-  RecursiveDirHandle handle = RecursiveDirAccess::make(driver->state);
-  const OperationAction action = driver->callback(engine, Result<DirRecursiveEntryOpt>(tl::unexpected(error)), handle);
-  if (!handle.valid() || action == OperationAction::Stop) {
-    return RecursiveCallback::Interrupted;
-  }
-  return RecursiveCallback::Accepted;
-}
-
-template <typename Callback>
-OperationId readdir_recursive_advance(RingEngine& engine, SharedValue<RecursiveDriver<Callback>> driver);
-
-template <typename Callback>
-OperationId readdir_recursive_collect(RingEngine& engine, SharedValue<RecursiveDriver<Callback>> driver);
-
-template <typename Callback>
-OperationId readdir_recursive_open(RingEngine& engine, SharedValue<RecursiveDriver<Callback>> driver,
-                                   FileDescriptor parent, std::pmr::string path);
-
-template <typename Callback>
-OperationAction readdir_recursive_on_entry(RingEngine& engine, SharedValue<RecursiveDriver<Callback>> driver,
-                                           ReadDirOp::result item);
-
-/// Submits readdir on the top frame's directory (already open) and buffers its entries.
-template <typename Callback>
-OperationId readdir_recursive_collect(RingEngine& engine, SharedValue<RecursiveDriver<Callback>> driver) {
-  RecursiveDirState& state = *driver->state;
-  DirHandle dir = std::move(state.frames_.back().dir);
-  return engine.submit(dojio::readdir(std::move(dir), state.options_.readdir, state.resource_),
-                       [driver](RingEngine& ring, ReadDirOp::result item) -> OperationAction {
-                         return readdir_recursive_on_entry(ring, driver, std::move(item));
-                       });
-}
-
-/// Handles one readdir completion: buffers entries, and on the end of the directory
-/// advances (reclaiming the root descriptor, which descendants are opened from).
-template <typename Callback>
-OperationAction readdir_recursive_on_entry(RingEngine& engine, SharedValue<RecursiveDriver<Callback>> driver,
-                                           ReadDirOp::result item) {
-  RecursiveDirState& state = *driver->state;
-  if (!item.has_value()) {
-    state.frames_.back().has_error = true;
-    state.frames_.back().error = item.error();
-    static_cast<void>(readdir_recursive_advance(engine, std::move(driver)));
-    return OperationAction::Stop;
-  }
-  if (!item->item.has_value()) {
-    if (state.frames_.size() == 1) {
-      // end of the root listing: keep its descriptor to open descendants relative to
-      // the original open point; child descriptors are released by their readdir
-      state.frames_.front().dir = std::move(item->handle);
-    }
-    static_cast<void>(readdir_recursive_advance(engine, std::move(driver)));
-    return OperationAction::Stop;
-  }
-  const DirEntry& entry = *item->item;
-  state.frames_.back().entries.push_back(RecursiveDirState::EntryRecord{
-      std::pmr::string(entry.name.data(), entry.name.size(), state.resource_), entry.inode, entry.type});
-  return OperationAction::Continue;
-}
-
-/// Opens a descendant relative to the open point, then reads it.
-template <typename Callback>
-OperationId readdir_recursive_open(RingEngine& engine, SharedValue<RecursiveDriver<Callback>> driver,
-                                   FileDescriptor parent, std::pmr::string path) {
-  return engine.submit(dojio::opendir(parent, std::move(path)), [driver](RingEngine& ring, OpenDirOp::result opened) {
-    RecursiveDirState& state = *driver->state;
-    if (!opened.has_value()) {
-      // an entry typed Unknown or a followed symlink that is not a directory is not an
-      // error: the subtree simply does not exist, so the skipped frame is dropped
-      bool not_a_directory = false;
-      if (const auto* io_error = std::get_if<IoError>(&opened.error())) {
-        not_a_directory = io_error->value == -ENOTDIR;
-      }
-      if (not_a_directory) {
-        state.frames_.pop_back();
-      } else {
-        state.frames_.back().has_error = true;
-        state.frames_.back().error = opened.error();
-      }
-      static_cast<void>(readdir_recursive_advance(ring, std::move(driver)));
-      return;
-    }
-    state.frames_.back().dir = std::move(opened).value();
-    static_cast<void>(readdir_recursive_collect(ring, std::move(driver)));
-  });
-}
-
-/// Emits the pending root / entry / error / end-of-walk item, committing the position
-/// only once the callback accepted it. Re-entering advance after a pause re-emits the
-/// item that was in flight.
-template <typename Callback>
-OperationId readdir_recursive_advance(RingEngine& engine, SharedValue<RecursiveDriver<Callback>> driver) {
-  RecursiveDirState& state = *driver->state;
-  for (;;) {
-    if (!state.root_reported_) {
-      // the open point itself, reported first, relative to itself
-      const DirEntry root_entry{std::string_view{"."}, 0, DirEntryType::Directory};
-      if (recursive_report(engine, driver, DirRecursiveEntryOpt(root_entry)) == RecursiveCallback::Interrupted) {
-        return k_invalid_operation_id;
-      }
-      state.root_reported_ = true;
-      continue;
-    }
-    if (state.frames_.empty()) {
-      static_cast<void>(recursive_report(engine, driver, DirRecursiveEntryOpt(std::nullopt)));
-      return k_invalid_operation_id;
-    }
-    RecursiveDirState::Frame& frame = state.frames_.back();
-    if (frame.has_error) {
-      const ErrorCode error = frame.error;
-      if (recursive_report_error(engine, driver, error) == RecursiveCallback::Interrupted) {
-        return k_invalid_operation_id;
-      }
-      frame.has_error = false;
-      state.frames_.pop_back();
-      continue;
-    }
-    const std::uint64_t child_depth = frame.depth + 1;
-    if (child_depth > state.options_.max_depth) {
-      state.frames_.pop_back();
-      continue;
-    }
-    if (frame.index >= frame.entries.size()) {
-      state.frames_.pop_back();
-      continue;
-    }
-    const RecursiveDirState::EntryRecord& record = frame.entries[frame.index];
-    std::pmr::string full = recursive_join_path(frame.path, record.name, state.resource_);
-    const DirEntry entry{full, record.inode, record.type};
-    if (recursive_report(engine, driver, DirRecursiveEntryOpt(entry)) == RecursiveCallback::Interrupted) {
-      return k_invalid_operation_id;
-    }
-    frame.index += 1;
-    const bool is_directory = record.type == DirEntryType::Directory || record.type == DirEntryType::Unknown;
-    const bool is_followed_link = state.options_.follow_symlinks && record.type == DirEntryType::Symlink;
-    if ((is_directory || is_followed_link) && child_depth < state.options_.max_depth) {
-      // open descendants relative to the open point, so a walk keeps only the root
-      // descriptor plus the directory currently being read
-      const FileDescriptor open_point = state.frames_.front().dir.fd();
-      state.frames_.push_back(
-          RecursiveDirState::Frame{std::pmr::string{full, state.resource_}, state.resource_, child_depth, DirHandle{}});
-      return readdir_recursive_open(engine, std::move(driver), open_point, std::move(full));
-    }
-  }
-}
+/// Starts (or resumes) a recursive walk. Takes ownership of the type-erased callback.
+/// Implemented in the library (src/dojio/dir.cpp), where the walk state and driver live.
+OperationId readdir_recursive_start(RingEngine& engine, std::variant<DirHandle, RecursiveDirHandle> start,
+                                    ReaddirRecursiveOptions options, std::pmr::memory_resource* resource,
+                                    BoxPtr<RecursiveCallbackBase> callback);
 
 } // namespace detail
 
@@ -737,9 +492,9 @@ OperationId readdir_recursive_advance(RingEngine& engine, SharedValue<RecursiveD
 ///
 /// Reported names are the path relative to the original open point (e.g. "sub/c.txt"),
 /// never a path from the process working directory. Resuming a RecursiveDirHandle
-/// reuses the options and memory resource stored in it. The returned OperationId identifies
-/// the first submitted operation, or k_invalid_operation_id when resuming reached a
-/// synchronous end; the walk resubmits its operations, so it is driven by
+/// reuses the options and memory resource stored in it. The returned OperationId
+/// identifies the first submitted operation, or k_invalid_operation_id when resuming
+/// reached a synchronous end; the walk resubmits its operations, so it is driven by
 /// engine.process() until the callback receives std::nullopt.
 template <typename Callback>
 OperationId readdir_recursive(RingEngine& engine, std::variant<DirHandle, RecursiveDirHandle> start,
@@ -749,24 +504,12 @@ OperationId readdir_recursive(RingEngine& engine, std::variant<DirHandle, Recurs
       "readdir_recursive callback must return OperationAction as "
       "callback(RingEngine&, Result<DirEntryOpt>, RecursiveDirHandle&)");
 
-  SharedValue<detail::RecursiveDirState> state;
-  bool begin_reading = false;
-  if (std::holds_alternative<DirHandle>(start)) {
-    state = SharedValue<detail::RecursiveDirState>::make_with_allocator(resource, options, resource);
-    state->frames_.push_back(detail::RecursiveDirState::Frame{std::pmr::string{resource}, resource, 0,
-                                                              std::move(std::get<DirHandle>(start))});
-    begin_reading = true;
-  } else {
-    state = detail::RecursiveDirAccess::take(std::move(std::get<RecursiveDirHandle>(start)));
-    enforce_precondition(state.get() != nullptr);
-  }
-
-  auto driver =
-      SharedValue<detail::RecursiveDriver<Callback>>::make_with_allocator(resource, state, std::move(callback));
-  if (begin_reading) {
-    return detail::readdir_recursive_collect(engine, driver);
-  }
-  return detail::readdir_recursive_advance(engine, driver);
+  // type-erase the callback so the walk implementation can live in the library
+  std::pmr::polymorphic_allocator<detail::RecursiveCallbackModel<Callback>> allocator{resource};
+  BoxPtr<detail::RecursiveCallbackModel<Callback>> model =
+      BoxPtr<detail::RecursiveCallbackModel<Callback>>::make_with_allocator(allocator, std::move(callback));
+  BoxPtr<detail::RecursiveCallbackBase> erased = std::move(model);
+  return detail::readdir_recursive_start(engine, std::move(start), options, resource, std::move(erased));
 }
 
 } // namespace dojio
