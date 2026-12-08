@@ -26,7 +26,15 @@ function(dojio_add_library target_name)
     target_link_libraries(${target_name} PUBLIC $<BUILD_INTERFACE:tl::expected> ${LIB_PUBLIC_LIBS} ${DOJIO_COMMON_LINK_FLAGS})
     target_link_libraries(${target_name} PRIVATE $<BUILD_INTERFACE:fmt::fmt> ${LIB_PRIVATE_LIBS})
 
-    target_compile_options(${target_name} PRIVATE ${DOJIO_COMMON_FLAGS})
+    # DOJIO_COMMON_FLAGS holds C++-only flags: GCC/Clang reject them on the .S
+    # context-switch files and warn on plain C files, so they are restricted with
+    # generator expressions; sanitizer flags also apply to C sources (so the C ABI
+    # test helper is instrumented cleanly)
+    target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${DOJIO_COMMON_FLAGS}>
+        $<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-fno-omit-frame-pointer>
+        $<$<COMPILE_LANGUAGE:C>:${DOJIO_SANITIZER_FLAGS}>
+    )
 
     # opt-in low-level syscall tracing (see src/dojio/debug.hpp); OFF by default
     if(DOJIO_SYS_DEBUGGING)
@@ -43,7 +51,13 @@ function(dojio_add_test target_name)
     add_executable(${target_name})
     target_sources(${target_name} PRIVATE ${TEST_SOURCES})
     target_link_libraries(${target_name} PUBLIC doctest ${TEST_LIBS} ${DOJIO_COMMON_LINK_FLAGS})
-    target_compile_options(${target_name} PRIVATE ${DOJIO_COMMON_FLAGS})
+    # same language-restricted flags as the library (the test target also compiles
+    # the plain C helper c_compat_helper.c)
+    target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${DOJIO_COMMON_FLAGS}>
+        $<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-fno-omit-frame-pointer>
+        $<$<COMPILE_LANGUAGE:C>:${DOJIO_SANITIZER_FLAGS}>
+    )
     target_compile_definitions(${target_name} PRIVATE ${TEST_DEFINITIONS})
     add_test(NAME ${target_name}_exe COMMAND ${target_name})
 endfunction()
@@ -89,6 +103,23 @@ else()
     list(APPEND DOJIO_PLATFORM_HEADERS "dojio/io_uring_stub.hpp")
 endif()
 
+# context-switch backend for the effect/fiber runtime (see effect_context.hpp):
+# hand-written assembly on Linux x86_64 / aarch64, ucontext fallback elsewhere
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(DOJIO_CONTEXT_SOURCE "dojio/context_x86_64.S")
+    set(DOJIO_CONTEXT_ASM ON)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(DOJIO_CONTEXT_SOURCE "dojio/context_aarch64.S")
+    set(DOJIO_CONTEXT_ASM ON)
+else()
+    set(DOJIO_CONTEXT_SOURCE "dojio/context_ucontext.cpp")
+    set(DOJIO_CONTEXT_ASM OFF)
+endif()
+
+# the effect/fiber runtime: stack pool + context switch + effect handlers + fiber
+# scheduler, part of libdojio.a
+set(DOJIO_EFFECT_SOURCES "dojio/stack_pool.cpp" ${DOJIO_CONTEXT_SOURCE} "dojio/effect.cpp" "dojio/fiber.cpp")
+
 # the CMake project version is baked into the private version header so
 # that dojio_version() reports the packaged version without any runtime lookup
 configure_file(
@@ -99,11 +130,14 @@ configure_file(
 
 dojio_add_library(dojio
     SOURCES "dojio/contracts.cpp" "dojio/ops.cpp" "dojio/result.cpp" "dojio/socket.cpp" "dojio/version.cpp"
-            ${DOJIO_PLATFORM_SOURCES}
+            ${DOJIO_PLATFORM_SOURCES} ${DOJIO_EFFECT_SOURCES}
     HEADERS ${DOJIO_PLATFORM_HEADERS}
     PUBLIC_LIBS Threads::Threads
 )
 target_include_directories(dojio PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+if(NOT DOJIO_CONTEXT_ASM)
+    target_compile_definitions(dojio PRIVATE DOJIO_CONTEXT_USE_UCONTEXT=1)
+endif()
 
 # unit tests (doctest) — public API only
 # the directory operations are Linux-only (getdents64), so their tests are too
@@ -119,9 +153,20 @@ dojio_add_test(dojio_unit_tests
             "tests/test_ring_engine.cpp" "tests/test_slot_table.cpp" "tests/test_ops_file.cpp" "tests/test_ops_socket.cpp"
             "tests/test_ops_pipe.cpp" "tests/test_socket.cpp" "tests/test_timer.cpp" "tests/test_version.cpp"
             "tests/test_mkdir_recursive.cpp" "tests/test_udp_sendto_recvfrom.cpp"
+            # effect/fiber runtime: C ABI helper (compiled as C) + context switch + effects
+            "tests/c_compat_helper.c" "tests/test_context.cpp" "tests/test_effect.cpp"
             ${DOJIO_DIR_TEST_SOURCES}
     LIBS dojio fmt::fmt
 )
+
+# fiber I/O and structured-concurrency tests need a working io_uring RingEngine
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    dojio_add_test(dojio_fiber_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_fiber_io.cpp" "tests/test_fiber_concurrency.cpp"
+                "tests/c_compat_helper.c"
+        LIBS dojio fmt::fmt
+    )
+endif()
 
 # the syscall-backed ops (bind/listen, ftruncate, pipe, mkdirat, unlinkat) are
 # dispatched to io_uring when the running kernel exposes their opcode and executed inline otherwise. On a recent
@@ -165,6 +210,10 @@ dojio_add_bench(nanobench_memory_pool
     SOURCES "benches/nanobench_memory_pool.cpp"
     LIBS dojio
 )
+dojio_add_bench(nanobench_effect
+    SOURCES "benches/nanobench_effect.cpp"
+    LIBS dojio
+)
 
 # demos
 dojio_add_demo(demo_udp_pingpong
@@ -187,6 +236,27 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
 endif()
 
+# fiber copies of the four demos (dojio::fiber / dojio::effect rewrites), Linux-only
+# because they need a working io_uring RingEngine
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    dojio_add_demo(demo_fiber_file_rw
+        SOURCES "demos/fiber_file_rw.cpp"
+        LIBS dojio fmt::fmt
+    )
+    dojio_add_demo(demo_fiber_udp_pingpong
+        SOURCES "demos/fiber_udp_pingpong.cpp"
+        LIBS dojio fmt::fmt
+    )
+    dojio_add_demo(demo_fiber_tcp_hello
+        SOURCES "demos/fiber_tcp_hello.cpp"
+        LIBS dojio fmt::fmt
+    )
+    dojio_add_demo(demo_fiber_find
+        SOURCES "demos/fiber_find.cpp"
+        LIBS dojio fmt::fmt
+    )
+endif()
+
 # the demos are end-to-end programs: running them through CTest exercises the whole
 # io_uring path. They require io_uring, so the tests are limited to Linux; a test
 # passes when the demo exits with status 0.
@@ -195,11 +265,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME demo_tcp_hello_test COMMAND demo_tcp_hello 2 500 42123)
     add_test(NAME demo_file_rw_test COMMAND demo_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME demo_find_test COMMAND demo_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
+    # fiber copies (distinct port for the fiber TCP demo)
+    add_test(NAME demo_fiber_udp_pingpong_test COMMAND demo_fiber_udp_pingpong 200 64)
+    add_test(NAME demo_fiber_tcp_hello_test COMMAND demo_fiber_tcp_hello 2 500 42124)
+    add_test(NAME demo_fiber_file_rw_test COMMAND demo_fiber_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
+    add_test(NAME demo_fiber_find_test COMMAND demo_fiber_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
 
     # the demos use fixed ports and write large files: keep them from running
     # concurrently with each other or with a parallel `ctest -j`
     set_tests_properties(
         demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test demo_find_test
+        demo_fiber_udp_pingpong_test demo_fiber_tcp_hello_test demo_fiber_file_rw_test demo_fiber_find_test
         PROPERTIES
             LABELS "demo"
             RUN_SERIAL TRUE

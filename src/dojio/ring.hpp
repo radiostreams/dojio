@@ -39,7 +39,6 @@
 #include <cstdint>
 #include <linux/io_uring.h>
 #include <memory>
-#include <memory_resource>
 #include <utility>
 
 #include <tl/expected.hpp>
@@ -114,11 +113,6 @@ public:
   /// completions into the CQ ring.
   [[nodiscard]] bool cq_overflow() const noexcept;
 
-  /// Pool owned by the ring and used by the RingEngine to allocate its Action
-  /// objects. Its largest_required_pool_block is max_size_action and its
-  /// max_blocks_per_chunk is the ring size (RingEngineOptions::entries).
-  [[nodiscard]] std::pmr::unsynchronized_pool_resource& action_pool() noexcept { return action_pool_; }
-
   /// Reserves a zeroed SQE slot and records it in the submission queue array,
   /// but does NOT publish it to the kernel yet: the SQ tail is only advanced by
   /// publish_sqes(). The slot must be fully written before publish_sqes() —
@@ -163,7 +157,7 @@ public:
   }
 
 private:
-  explicit IoUring(std::pmr::pool_options action_pool_options);
+  IoUring() = default;
 
   /// Fallible setup: fills the members from io_uring_setup(2) + mmap(2). On
   /// failure returns the error and leaves the object in a destructible partial
@@ -176,9 +170,6 @@ private:
   /// marked as supported and the syscall-backed operations fall back inline.
   void probe_opcodes();
 
-  // the action pool is declared first so it is destroyed last: the BoxPtrs of the
-  // RingEngine pending map may deallocate into it while the engine is torn down
-  std::pmr::unsynchronized_pool_resource action_pool_;
   std::int32_t fd_ = -1;
   io_uring_params params_{};
   void* sq_ring_ = nullptr;

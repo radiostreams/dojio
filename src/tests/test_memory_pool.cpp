@@ -6,11 +6,14 @@
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include <dojio/memory_pool.hpp>
@@ -334,4 +337,26 @@ TEST_CASE("Pool invariant: destroying the pool with an active buffer terminates"
   std::int32_t status = 0;
   REQUIRE(::waitpid(static_cast<pid_t>(pid), &status, 0) == pid);
   CHECK(WIFSIGNALED(status));
+}
+
+TEST_CASE("a second pool on the same ring fails with MemoryPoolRegisterBuffers (EBUSY) without crashing, and the first "
+          "pool keeps working") {
+  auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 16});
+  REQUIRE(ring_engine_result.has_value());
+  auto engine = std::move(ring_engine_result).value();
+  auto first = dojio::RegisteredMemoryPool::create(engine->ring(), 64, 2);
+  REQUIRE(first.has_value());
+  // the ring already has a fixed-buffer table: registering a second one fails with
+  // EBUSY. The failure must be reported as a MemoryPoolRegisterBuffers DojioError
+  // carrying the real kernel error (not crash in the destructor of a half-built pool)
+  auto second = dojio::RegisteredMemoryPool::create(engine->ring(), 64, 2);
+  REQUIRE_FALSE(second.has_value());
+  CHECK(second.error().opcode == dojio::ErrorOpcode::MemoryPoolRegisterBuffers);
+  const std::string ebusy = std::error_code(EBUSY, std::generic_category()).message();
+  CHECK(second.error().message.find(ebusy) != std::string::npos);
+  // the first pool is unaffected and still usable
+  dojio::RegisteredBuffer buf = borrow_or_fail(*first);
+  CHECK(first->active_count() == 1);
+  buf = dojio::RegisteredBuffer{};
+  CHECK(first->active_count() == 0);
 }

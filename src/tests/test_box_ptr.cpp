@@ -20,16 +20,20 @@ public:
   std::uint64_t allocations = 0;
   std::uint64_t deallocations = 0;
   std::size_t last_deallocation_size = 0;
+  void* last_allocation_ptr = nullptr;
+  void* last_deallocation_ptr = nullptr;
 
 private:
   void* do_allocate(std::size_t bytes, std::size_t alignment) override {
     ++allocations;
-    return upstream_->allocate(bytes, alignment);
+    last_allocation_ptr = upstream_->allocate(bytes, alignment);
+    return last_allocation_ptr;
   }
 
   void do_deallocate(void* p, std::size_t bytes, std::size_t alignment) override {
     ++deallocations;
     last_deallocation_size = bytes;
+    last_deallocation_ptr = p;
     upstream_->deallocate(p, bytes, alignment);
   }
 
@@ -222,4 +226,55 @@ TEST_CASE("BoxPtr converting move assignment deallocates the previous and concre
   base.reset();
   CHECK(resource.deallocations == 2);
   CHECK(resource.last_deallocation_size == sizeof(Derived));
+}
+
+namespace {
+
+// Bases without a virtual destructor: converting to them must not compile.
+struct NonVirtualBase {
+  std::int32_t v = 0;
+};
+struct NonVirtualDerived : NonVirtualBase {};
+
+// Multiple inheritance: the second base subobject does not sit at offset 0, so the
+// derived-to-second-base conversion adjusts the pointer.
+struct PolyBase1 {
+  virtual ~PolyBase1() = default;
+  std::int32_t a = 0;
+};
+struct PolyBase2 {
+  virtual ~PolyBase2() = default;
+  std::int32_t b = 0;
+};
+struct MultiDerived final : PolyBase1, PolyBase2 {
+  std::uint64_t payload[4]{};
+};
+
+} // namespace
+
+// a conversion to a base without a virtual destructor must not be available
+static_assert(!std::is_convertible_v<dojio::BoxPtr<NonVirtualDerived>, dojio::BoxPtr<NonVirtualBase>>);
+
+TEST_CASE("BoxPtr multiple-inheritance conversion deallocates the original allocation address and size") {
+  CountingResource resource;
+  std::pmr::polymorphic_allocator<MultiDerived> allocator{&resource};
+  {
+    auto derived = dojio::BoxPtr<MultiDerived>::make_with_allocator(allocator);
+    MultiDerived* raw = derived.get();
+    void* allocation = resource.last_allocation_ptr;
+    REQUIRE(allocation == static_cast<void*>(raw));
+
+    dojio::BoxPtr<PolyBase2> second{std::move(derived)};
+    CHECK_FALSE(static_cast<bool>(derived));
+    // the second base is reached through pointer adjustment: the stored pointer
+    // differs from the original allocation address
+    CHECK(static_cast<void*>(second.get()) == static_cast<void*>(static_cast<PolyBase2*>(raw)));
+    CHECK(static_cast<void*>(second.get()) != allocation);
+    CHECK(resource.deallocations == 0);
+  }
+  // the deallocation used the ORIGINAL allocation address and the derived size,
+  // not the adjusted base pointer
+  CHECK(resource.deallocations == 1);
+  CHECK(resource.last_deallocation_ptr == resource.last_allocation_ptr);
+  CHECK(resource.last_deallocation_size == sizeof(MultiDerived));
 }

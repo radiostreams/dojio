@@ -29,8 +29,8 @@
 
 #include <dojio/ring.hpp>
 
-#include <dojio/action.hpp>
 #include <dojio/contracts.hpp>
+#include <dojio/dojio_memory.hpp>
 
 #include <fmt/format.h>
 #include <sys/mman.h>
@@ -89,18 +89,11 @@ void* map_ring(std::int32_t fd, std::uint64_t size, std::uint64_t offset) {
 
 } // namespace
 
-IoUring::IoUring(std::pmr::pool_options action_pool_options) : action_pool_(action_pool_options) {}
-
 tl::expected<std::unique_ptr<IoUring>, DojioError> IoUring::create(std::uint32_t entries, std::uint32_t setup_flags,
                                                                    std::uint32_t sq_thread_idle_ms) {
   enforce_precondition(entries > 0);
   enforce_precondition(entries <= k_max_entries);
-  // the action pool is sized for max_size_action and for a chunk of at most one
-  // action per ring entry (RingEngineOptions::entries)
-  std::pmr::pool_options action_pool_options{};
-  action_pool_options.largest_required_pool_block = max_size_action;
-  action_pool_options.max_blocks_per_chunk = static_cast<std::size_t>(entries);
-  auto ring = std::unique_ptr<IoUring>(new IoUring(action_pool_options));
+  auto ring = std::unique_ptr<IoUring>(new IoUring());
   auto setup_result = ring->setup(entries, setup_flags, sq_thread_idle_ms);
   if (!setup_result.has_value()) {
     return tl::unexpected(std::move(setup_result).error());

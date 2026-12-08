@@ -44,6 +44,15 @@ namespace dojio {
 
 namespace {
 
+/// Pool options of the action pool (the stub never allocates actions, but the
+/// member must still be well-formed).
+std::pmr::pool_options action_pool_options(std::uint32_t entries) {
+  std::pmr::pool_options options{};
+  options.largest_required_pool_block = max_size_action;
+  options.max_blocks_per_chunk = static_cast<std::size_t>(entries);
+  return options;
+}
+
 DojioError not_supported_error(std::string_view what) {
   return DojioError{ErrorOpcode::NotSupported,
                     fmt::format("dojio: {} is not supported on this platform (io_uring requires Linux)", what)};
@@ -55,7 +64,10 @@ tl::expected<std::unique_ptr<RingEngine>, DojioError> RingEngine::create(RingEng
   return tl::unexpected(not_supported_error("RingEngine"));
 }
 
-RingEngine::RingEngine(std::unique_ptr<detail::IoUring> ring) : ring_(std::move(ring)) {}
+RingEngine::RingEngine(std::unique_ptr<detail::IoUring> ring, std::uint32_t entries)
+    : action_pool_(action_pool_options(entries)), pending_(entries * 2U) {
+  ring_ = std::move(ring);
+}
 
 RingEngine::~RingEngine() = default;
 

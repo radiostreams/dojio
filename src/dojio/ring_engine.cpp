@@ -45,6 +45,15 @@ namespace dojio {
 namespace {
 /// user_data reserved for the ASYNC_CANCEL requests issued by cancel().
 inline constexpr std::uint64_t k_cancel_user_data = ~static_cast<std::uint64_t>(0);
+
+/// Pool options of the action pool: sized for max_size_action, with a chunk of at
+/// most one action per ring entry (RingEngineOptions::entries).
+std::pmr::pool_options action_pool_options(std::uint32_t entries) {
+  std::pmr::pool_options options{};
+  options.largest_required_pool_block = max_size_action;
+  options.max_blocks_per_chunk = static_cast<std::size_t>(entries);
+  return options;
+}
 } // namespace
 
 tl::expected<std::unique_ptr<RingEngine>, DojioError> RingEngine::create(RingEngineOptions options) {
@@ -54,12 +63,15 @@ tl::expected<std::unique_ptr<RingEngine>, DojioError> RingEngine::create(RingEng
   if (!ring.has_value()) {
     return tl::unexpected(std::move(ring).error());
   }
-  return std::unique_ptr<RingEngine>(new RingEngine(std::move(ring).value()));
+  return std::unique_ptr<RingEngine>(new RingEngine(std::move(ring).value(), options.entries));
 }
 
-RingEngine::RingEngine(std::unique_ptr<detail::IoUring> ring)
-    : ring_(std::move(ring)), capabilities_(ring_->capabilities()), action_pool_(&ring_->action_pool()),
-      pending_(static_cast<std::uint32_t>(ring_->sq_entries()) * 2U) {
+RingEngine::RingEngine(std::unique_ptr<detail::IoUring> ring, std::uint32_t entries)
+    : action_pool_(action_pool_options(entries)), pending_(entries * 2U) {
+  // ring_ is declared last (destroyed first); it is initialized here in the body
+  // because the members declared before it must not depend on it
+  ring_ = std::move(ring);
+  capabilities_ = ring_->capabilities();
   // preallocate the deferred queue and completion-hook scratch buffer from the ring
   // size so process() never reallocates on the hot path
   unsubmitted_.reserve(ring_->sq_entries());

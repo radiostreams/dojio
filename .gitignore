@@ -4,3 +4,5 @@ build-agent/*
 
 result
 result-*
+build-asan/*
+build-ubsan/*

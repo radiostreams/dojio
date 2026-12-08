@@ -164,6 +164,17 @@ public:
   /// The wrapped directory descriptor.
   [[nodiscard]] FileDescriptor fd() const noexcept;
 
+  /// Parses the next entry from the unparsed tail of the last getdents64 bulk (no
+  /// syscall, no filtering). Returns std::nullopt when the tail is exhausted.
+  /// Used by fiber::DirStream to drain a buffered bulk without suspending.
+  [[nodiscard]] DirEntryOpt parse_next_pending() {
+    DirEntry entry{};
+    if (!detail::parse_dir_entry(filled_span(), cursor_, entry)) {
+      return std::nullopt;
+    }
+    return DirEntryOpt(entry);
+  }
+
 private:
   template <typename Callback> friend class detail::ReaddirAction;
 

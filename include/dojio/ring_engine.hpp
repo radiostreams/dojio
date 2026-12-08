@@ -207,17 +207,23 @@ public:
   [[nodiscard]] detail::IoUring& ring() { return *ring_; }
 
 private:
-  explicit RingEngine(std::unique_ptr<detail::IoUring> ring);
+  explicit RingEngine(std::unique_ptr<detail::IoUring> ring, std::uint32_t entries);
 
   template <OperationType Op, typename Callback> OperationId do_submit(Op op, Callback callback, bool timer) {
     using ActionType = Action<Op, Callback>;
     static_assert(sizeof(ActionType) <= max_size_action,
                   "Action exceeds max_size_action: shrink the callback / buffer or raise max_size_action");
+    if constexpr (std::is_same_v<std::remove_cvref_t<Op>, PipeOp>) {
+      // the kernel writes the two descriptors into op.fds: it must be large and
+      // aligned enough to hold them
+      enforce_precondition(op.fds.size() * sizeof(FileDescriptor) >= k_pipe_fd_count * sizeof(std::int32_t));
+      enforce_precondition((detail::uring_cast<std::uintptr_t>(op.fds.data()) % alignof(std::int32_t)) == 0);
+    }
     // reserve the id first so the Action can be constructed with it; release the
     // slot if the allocation / construction throws
     const OperationId id = pending_.reserve_id();
     try {
-      std::pmr::polymorphic_allocator<ActionType> allocator{action_pool_};
+      std::pmr::polymorphic_allocator<ActionType> allocator{&action_pool_};
       auto action = BoxPtr<ActionType>::make_with_allocator(allocator, id, std::move(op), std::move(callback), timer,
                                                             capabilities_);
       ActionBase& action_ref = *action;
@@ -246,7 +252,7 @@ private:
                   "Action exceeds max_size_action: shrink the callback / buffer or raise max_size_action");
     const OperationId id = pending_.reserve_id();
     try {
-      std::pmr::polymorphic_allocator<ActionType> allocator{action_pool_};
+      std::pmr::polymorphic_allocator<ActionType> allocator{&action_pool_};
       auto action = BoxPtr<ActionType>::make_with_allocator(allocator, id, std::forward<Args>(args)...);
       ActionBase& action_ref = *action;
       pending_.assign(id, std::move(action));
@@ -285,14 +291,14 @@ private:
   /// a no-op on non-SQPOLL rings.
   void wake_sqpoll_if_needed();
 
-  // pimpl: the io_uring ring lives in the library
-  std::unique_ptr<detail::IoUring> ring_;
+  // pool used to allocate the Action objects (actions are made with BoxPtr so the
+  // allocation size follows the concrete Action type). Declared first so it is
+  // destroyed last: the BoxPtrs held by pending_ / waiting_hook_ deallocate into
+  // it while the engine is torn down.
+  std::pmr::unsynchronized_pool_resource action_pool_;
   // opcodes the ring exposes, probed once at construction and passed to every
   // Action so compute_inline() stays a pure function of the operation
   OpCapabilities capabilities_{};
-  // pool owned by the ring, used to allocate the Action objects (actions are made
-  // with BoxPtr so the allocation size follows the concrete Action type)
-  std::pmr::unsynchronized_pool_resource* action_pool_ = nullptr;
   // pending operations, addressed by their OperationId (O(1) index + generation)
   detail::SlotTable<BoxPtr<ActionBase>> pending_;
   // FIFO queue of operation ids that could not be placed on the kernel ring at
@@ -311,6 +317,11 @@ private:
   std::uint64_t completed_ = 0;
   std::uint64_t failed_ = 0;
   bool stop_requested_ = false;
+  // pimpl: the io_uring ring lives in the library. Declared last so it is
+  // destroyed FIRST: ~IoUring() closes the ring fd (cancelling in-flight kernel
+  // operations) before pending_ / waiting_hook_ / action_pool_ free the actions
+  // and their buffers, so the kernel never writes into freed memory.
+  std::unique_ptr<detail::IoUring> ring_;
 };
 
 } // namespace dojio

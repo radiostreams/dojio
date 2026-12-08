@@ -38,8 +38,11 @@
 #include <dojio/contracts.hpp>
 #include <dojio/dir.hpp>
 #include <dojio/dojio_memory.hpp>
+#include <dojio/effect.hpp>
+#include <dojio/effect_context.hpp>
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
+#include <dojio/fiber.hpp>
 #include <dojio/limiter.hpp>
 #include <dojio/memory_pool.hpp>
 #include <dojio/mpmc_queue.hpp>

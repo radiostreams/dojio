@@ -7,7 +7,9 @@ if(NOT DOJIO_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "VERSION must contain a single x.y.z string")
 endif()
 
-project(dojio VERSION ${DOJIO_VERSION} LANGUAGES CXX)
+# C is needed to compile the C-ABI test helper (src/tests/c_compat_helper.c) with
+# the real C compiler, and ASM to assemble the context-switch .S files
+project(dojio VERSION ${DOJIO_VERSION} LANGUAGES C CXX ASM)
 
 set(DOJIO_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
 set(DOJIO_VERSION_MINOR ${PROJECT_VERSION_MINOR})
@@ -86,12 +88,26 @@ list(APPEND DOJIO_COMMON_FLAGS
 )
 endif()
 
+# sanitizer instrumentation flags, kept in a separate list so they can also be
+# passed to plain C sources (tests/c_compat_helper.c) without the C++-only flags
+# of DOJIO_COMMON_FLAGS
+set(DOJIO_SANITIZER_FLAGS)
+if(DOJIO_ANY_SANITIZER)
+list(APPEND DOJIO_SANITIZER_FLAGS
+    "-fno-sanitize-recover=all"
+)
+endif()
+
 # AddressSanitizer catches address and memory errors (out-of-bounds accesses,
 # use-after-free, double-free, ...) and, on Linux, comes with the LeakSanitizer
 # enabled by default so leaks are reported at exit as well. use-after-scope turns
 # on the stack lifetime tracking that is off by default for performance reasons.
 if(DOJIO_SANITIZER_ADDRESS)
 list(APPEND DOJIO_COMMON_FLAGS
+    "-fsanitize=address"
+    "-fsanitize-address-use-after-scope"
+)
+list(APPEND DOJIO_SANITIZER_FLAGS
     "-fsanitize=address"
     "-fsanitize-address-use-after-scope"
 )
@@ -109,6 +125,10 @@ list(APPEND DOJIO_COMMON_FLAGS
     "-fsanitize=memory"
     "-fsanitize-memory-track-origins=2"
 )
+list(APPEND DOJIO_SANITIZER_FLAGS
+    "-fsanitize=memory"
+    "-fsanitize-memory-track-origins=2"
+)
 list(APPEND DOJIO_COMMON_LINK_FLAGS
     "-fsanitize=memory"
 )
@@ -119,6 +139,9 @@ endif()
 # continuing past the offending operation.
 if(DOJIO_SANITIZER_UNDEFINED)
 list(APPEND DOJIO_COMMON_FLAGS
+    "-fsanitize=undefined"
+)
+list(APPEND DOJIO_SANITIZER_FLAGS
     "-fsanitize=undefined"
 )
 list(APPEND DOJIO_COMMON_LINK_FLAGS
@@ -152,6 +175,13 @@ install(TARGETS dojio
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+# the tl::expected header is installed alongside the dojio headers (it is a
+# header-only dependency of the public API); the build-tree target is not needed
+# by consumers
+install(DIRECTORY ${tl_expected_SOURCE_DIR}/include/tl
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
 
 # ship the license text alongside the installed headers and library
 install(FILES ${PROJECT_SOURCE_DIR}/LICENSE
