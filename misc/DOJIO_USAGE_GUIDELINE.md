@@ -4,13 +4,13 @@
 ## Best practices for Dojio usage
 
 
-### Rule #1: Do *NOT* pass reference captures in the lambda associated with Dojio callbacks.
-
+### Rule #1: Do *NOT* pass reference captures in the lambda associated with Dojio callbacks. Including 'this'
 
 *Reason*: Asynchronous programming is notoriously tricky and it is extremly easy to create footguns with use-after-free and dangling references in callbacks.
 
 *Solution*:
 - Dojio is constructed around the idea of value semantics
+- Do not even pass 'this' in the capture of a lambda, pass data element individually.
 - You should be able to do everything you want with Dojio using only Move and Copy semantics
 - If you need to pass complex value using Move semantics: 
   - Use the template `BoxPtr`
