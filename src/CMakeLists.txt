@@ -109,7 +109,7 @@ target_include_directories(dojio PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated"
 # the directory operations are Linux-only (getdents64), so their tests are too
 set(DOJIO_DIR_TEST_SOURCES)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(DOJIO_DIR_TEST_SOURCES "tests/test_dir.cpp" "tests/test_list_recursive.cpp")
+    set(DOJIO_DIR_TEST_SOURCES "tests/test_dir.cpp" "tests/test_readdir_recursive.cpp")
 endif()
 
 dojio_add_test(dojio_unit_tests
