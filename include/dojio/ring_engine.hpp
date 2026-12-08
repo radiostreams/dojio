@@ -161,7 +161,9 @@ public:
   /// Submits a readdir operation (defined in <dojio/dir.hpp>). Multi-produce: the
   /// callback is invoked once per directory entry and returns an OperationAction. One
   /// bulk is enumerated per completion; the next bulk is rescheduled by resubmitting
-  /// the operation, until the directory is exhausted.
+  /// the operation, until the directory is exhausted. Interrupting the callback (Stop,
+  /// or moving the handle out of the result) pauses the listing on the current entry;
+  /// resubmitting readdir with the moved handle re-delivers that entry.
   template <typename Callback> OperationId submit(ReadDirOp op, Callback callback);
 
   /// Processes operations according to mode, dispatching at most max_tasks

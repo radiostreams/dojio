@@ -316,14 +316,72 @@ TEST_CASE("readdir can pause mid-bulk by moving the handle out and resume later"
                  });
   engine->process(Mode::Batch);
   CHECK(saw_done);
+  // resuming restarts on the entry that was interrupted, not on the next one
+  REQUIRE(!rest.empty());
+  CHECK(rest.front() == first.back());
 
   std::vector<std::string> all = first;
-  all.insert(all.end(), rest.begin(), rest.end());
+  all.insert(all.end(), rest.begin() + 1, rest.end());
   std::sort(all.begin(), all.end());
   CHECK(all.size() == static_cast<std::size_t>(count));
   CHECK(std::adjacent_find(all.begin(), all.end()) == all.end());
   for (std::int32_t i = 0; i < count; i++) {
     CHECK(std::find(all.begin(), all.end(), fmt::format("entry_{:03d}.txt", i)) != all.end());
+  }
+}
+
+TEST_CASE("readdir resumes on the interrupted entry, not on the next one") {
+  TempDir dir("interrupt_entry");
+  constexpr std::int32_t count = 6;
+  for (std::int32_t i = 0; i < count; i++) {
+    dir.file(fmt::format("i{}.txt", i));
+  }
+  auto resource = std::pmr::new_delete_resource();
+  auto engine = make_engine();
+
+  // exercise the interruption both inside a bulk and on a bulk boundary (bulk_size
+  // 1 makes every entry its own bulk)
+  for (const std::uint64_t bulk : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{64}}) {
+    CAPTURE(bulk);
+    dojio::ReaddirOptions options;
+    options.bulk_size = bulk;
+
+    std::string interrupted;
+    dojio::DirHandle paused;
+    std::vector<std::string> before;
+    engine->submit(dojio::readdir(open_dir(*engine, dir.path(), resource), options, resource),
+                   [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
+                     REQUIRE(result.has_value());
+                     REQUIRE(result->item.has_value());
+                     interrupted = std::string(result->item->name);
+                     before.emplace_back(interrupted);
+                     if (before.size() == 3) {
+                       paused = std::move(result->handle);
+                       return dojio::OperationAction::Stop;
+                     }
+                     return dojio::OperationAction::Continue;
+                   });
+    engine->process(Mode::Batch);
+    REQUIRE(paused.valid());
+    REQUIRE(before.size() == 3);
+
+    std::vector<std::string> after;
+    engine->submit(dojio::readdir(std::move(paused), options, resource),
+                   [&](dojio::RingEngine&, dojio::ReadDirOp::result result) -> dojio::OperationAction {
+                     REQUIRE(result.has_value());
+                     if (!result->item.has_value()) {
+                       return dojio::OperationAction::Stop;
+                     }
+                     after.emplace_back(result->item->name);
+                     return dojio::OperationAction::Continue;
+                   });
+    engine->process(Mode::Batch);
+
+    // the interrupted entry is the first one delivered again, then the listing continues
+    REQUIRE(!after.empty());
+    CHECK(after.front() == interrupted);
+    CHECK(after.front() == before.back());
+    CHECK(after.size() == static_cast<std::size_t>(count) - before.size() + 1);
   }
 }
 
@@ -505,8 +563,11 @@ TEST_CASE("moving the handle out and returning Continue also pauses the listing"
                    return dojio::OperationAction::Continue;
                  });
   engine->process(Mode::Batch);
+  // the moved-out handle keeps the listing on the entry the callback returned from
+  REQUIRE(!rest.empty());
+  CHECK(rest.front() == first.back());
   std::vector<std::string> all = first;
-  all.insert(all.end(), rest.begin(), rest.end());
+  all.insert(all.end(), rest.begin() + 1, rest.end());
   std::sort(all.begin(), all.end());
   CHECK(all.size() == static_cast<std::size_t>(count));
   CHECK(std::adjacent_find(all.begin(), all.end()) == all.end());
@@ -629,8 +690,10 @@ TEST_CASE("readdir can be paused and resumed repeatedly") {
       break;
     }
   }
-  CHECK(all.size() == static_cast<std::size_t>(count));
   CHECK(pauses > 0);
+  // every pause re-delivers the interrupted entry, so the raw list may repeat;
+  // all entries must still have been reported exactly once overall
   std::sort(all.begin(), all.end());
-  CHECK(std::adjacent_find(all.begin(), all.end()) == all.end());
+  all.erase(std::unique(all.begin(), all.end()), all.end());
+  CHECK(all.size() == static_cast<std::size_t>(count));
 }
