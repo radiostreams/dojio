@@ -34,7 +34,6 @@
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
-#include <mutex>
 #include <type_traits>
 #include <utility>
 
@@ -44,35 +43,26 @@ namespace dojio {
 
 /// A thread-safe, reference-counted, shared owner of a value.
 ///
-/// AtomicSharedValue is the thread-safe counterpart of SharedValue plus a mutex: the
-/// reference count is atomic (so a handle can be copied and shared between threads) and
-/// the owned value is protected by a std::mutex.
+/// AtomicSharedValue is the thread-safe counterpart of SharedValue: the reference count
+/// is atomic, so a handle can be copied and shared between threads.
 ///
 /// Like SharedValue it uses the std::pmr allocation model. Two factories are provided:
 ///  - make(args...) allocates from std::pmr::new_delete_resource(),
 ///  - make_with_allocator(resource, args...) allocates from the given resource.
-/// The reference count, the mutex, the memory resource and the value live in one
-/// allocation, returned to the resource by the last reference.
+/// The reference count, the memory resource and the value live in one allocation,
+/// returned to the resource by the last reference.
 ///
-/// The owned value is never dereferenced through the handle: instead
-///  - guard() returns a Guard holding the mutex and a mutable reference to the value,
-///  - unprotected() returns the raw reference without taking any lock.
+/// The handle is pointer-like: operator* returns a mutable reference to the value and
+/// operator-> a pointer to it. Neither owns a reference nor synchronizes the access,
+/// so the caller is responsible for keeping a handle alive and for providing its own
+/// synchronization (for example a mutex stored in T itself).
 ///
-/// Like std::shared_ptr, the handle is pointer-like: a const handle still gives mutable
-/// access to the shared value through guard() / unprotected().
-///
-/// A Guard owns a reference: the control block cannot be destroyed while a guard is
-/// alive, even if the originating handle is moved from or destroyed. unprotected() is
-/// the only non-owning access and stays the caller's responsibility.
+/// Like std::shared_ptr, a const handle still gives mutable access to the shared value.
 ///
 /// Example:
 ///   std::pmr::monotonic_buffer_resource resource;
 ///   auto value = AtomicSharedValue<Widget>::make_with_allocator(&resource, 42);
-///   {
-///     auto guard = value.guard();
-///     guard.get().run();
-///   }
-///   auto shared = value; // atomic reference count, safe to hand to another thread
+///   value->run();
 template <typename T> class AtomicSharedValue {
   static_assert(!std::is_void_v<T>, "AtomicSharedValue requires a complete object type");
   static_assert(!std::is_array_v<T>, "AtomicSharedValue does not support array types");
@@ -82,67 +72,6 @@ template <typename T> class AtomicSharedValue {
   struct Control;
 
 public:
-  /// RAII lock over the shared value: holds the mutex, exposes the value as a mutable
-  /// reference, and keeps the control block alive. The lock and the reference are
-  /// released when the guard is destroyed.
-  class Guard {
-  public:
-    Guard() = default;
-    /// Move construction empties other: a moved-from guard is empty and must not be
-    /// dereferenced, since the lock and the reference were transferred.
-    Guard(Guard&& other) noexcept
-        : control_(std::exchange(other.control_, nullptr)), lock_(std::move(other.lock_)),
-          value_(std::exchange(other.value_, nullptr)) {}
-    Guard& operator=(Guard&& other) noexcept {
-      if (this != &other) {
-        release();
-        control_ = std::exchange(other.control_, nullptr);
-        lock_ = std::move(other.lock_);
-        value_ = std::exchange(other.value_, nullptr);
-      }
-      return *this;
-    }
-    Guard(const Guard&) = delete;
-    Guard& operator=(const Guard&) = delete;
-    ~Guard() { release(); }
-
-    /// Mutable reference to the value. Precondition: the guard is not empty.
-    [[nodiscard]] T& get() const noexcept { return *value_; }
-    /// Pointer to the value, nullptr when the guard is empty (moved-from).
-    [[nodiscard]] T* operator->() const noexcept { return value_; }
-    /// Mutable reference to the value. Precondition: the guard is not empty.
-    [[nodiscard]] T& operator*() const noexcept { return *value_; }
-    [[nodiscard]] explicit operator bool() const noexcept { return value_ != nullptr; }
-
-  private:
-    friend class AtomicSharedValue;
-
-    Guard(Control* control, std::unique_lock<std::mutex> lock, T* value) noexcept
-        : control_(control), lock_(std::move(lock)), value_(value) {
-      // the guard owns a reference, so the control block (and its mutex) survives the
-      // originating handle
-      control_->count.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    /// Unlocks before dropping the reference, since the last reference destroys the
-    /// control block including the mutex this guard is holding.
-    void release() noexcept {
-      if (control_ == nullptr) {
-        return;
-      }
-      if (lock_.owns_lock()) {
-        lock_.unlock();
-      }
-      AtomicSharedValue::release_control(control_);
-      control_ = nullptr;
-      value_ = nullptr;
-    }
-
-    Control* control_ = nullptr;
-    std::unique_lock<std::mutex> lock_;
-    T* value_ = nullptr;
-  };
-
   /// Default initialization: an empty handle owning nothing.
   AtomicSharedValue() noexcept = default;
 
@@ -180,11 +109,10 @@ public:
     return make_with_allocator(std::pmr::new_delete_resource(), std::forward<Args>(args)...);
   }
 
-  /// Creates the value in a single allocation holding the reference count, the mutex,
-  /// the memory resource and the value itself, constructed with the remaining
-  /// arguments. resource is the std::pmr memory resource the allocation is made from.
-  /// On construction failure the storage is returned to the resource and the
-  /// exception is propagated.
+  /// Creates the value in a single allocation holding the reference count, the memory
+  /// resource and the value itself, constructed with the remaining arguments. resource
+  /// is the std::pmr memory resource the allocation is made from. On construction
+  /// failure the storage is returned to the resource and the exception is propagated.
   template <typename... Args>
   [[nodiscard]] static AtomicSharedValue make_with_allocator(std::pmr::memory_resource* resource, Args&&... args) {
     enforce_precondition(resource != nullptr);
@@ -202,8 +130,7 @@ public:
   [[nodiscard]] bool empty() const noexcept { return control_ == nullptr; }
   [[nodiscard]] explicit operator bool() const noexcept { return control_ != nullptr; }
 
-  /// Number of references to the value (0 when empty). Counts the handles and the live
-  /// guards.
+  /// Number of references to the value (0 when empty).
   [[nodiscard]] std::uint64_t use_count() const noexcept {
     return control_ != nullptr ? control_->count.load(std::memory_order_relaxed) : 0;
   }
@@ -213,31 +140,31 @@ public:
     return control_ != nullptr ? control_->resource : nullptr;
   }
 
-  /// Takes the lock and returns a guard exposing the value. Precondition: the handle is
-  /// not empty.
-  [[nodiscard]] Guard guard() const {
-    enforce_precondition(control_ != nullptr);
-    return Guard{control_, std::unique_lock<std::mutex>{control_->mutex}, &control_->value};
-  }
-
-  /// Raw reference to the value, without taking any lock and without owning a
-  /// reference. The caller is responsible for the synchronization and for keeping a
-  /// handle alive. Precondition: the handle is not empty.
-  [[nodiscard]] T& unprotected() const {
+  /// Mutable reference to the value, without owning a reference and without any
+  /// synchronization. The caller is responsible for the synchronization and for keeping
+  /// a handle alive. Precondition: the handle is not empty.
+  [[nodiscard]] T& operator*() const {
     enforce_precondition(control_ != nullptr);
     return control_->value;
   }
 
+  /// Pointer to the value, without owning a reference and without any synchronization.
+  /// The caller is responsible for the synchronization and for keeping a handle alive.
+  /// Precondition: the handle is not empty.
+  [[nodiscard]] T* operator->() const {
+    enforce_precondition(control_ != nullptr);
+    return &control_->value;
+  }
+
 private:
-  /// Control block of a handle: the atomic reference count, the mutex, the memory
-  /// resource and the owned value, all in a single allocation.
+  /// Control block of a handle: the atomic reference count, the memory resource and the
+  /// owned value, all in a single allocation.
   struct Control {
     template <typename... Args>
     explicit Control(std::pmr::memory_resource* res, Args&&... args)
         : resource(res), value(std::forward<Args>(args)...) {}
 
     std::atomic<std::uint64_t> count{1};
-    mutable std::mutex mutex;
     std::pmr::memory_resource* resource = nullptr;
     T value;
   };
