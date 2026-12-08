@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory_resource>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -120,8 +121,9 @@ inline constexpr std::uint64_t k_eventfd_read_size = 8;
 /// Shared state of a MPMC queue: the items, the two eventfds and the waiter counters.
 ///
 /// The state is never exposed to the user: it is held inside an AtomicSharedValue,
-/// whose mutex protects every member and whose atomic reference count keeps it alive as
-/// long as a sender, a receiver or an armed ring continuation references it.
+/// whose atomic reference count keeps it alive as long as a sender, a receiver or an
+/// armed ring continuation references it. The state owns a mutex that the queue
+/// operations and the ring continuations lock around every member access.
 template <typename T> class MpmcQueueState {
 public:
   explicit MpmcQueueState(std::uint64_t max_items_value) : max_items(max_items_value) {
@@ -152,6 +154,9 @@ public:
     }
   }
 
+  /// Serializes the accesses to every member below. Locked by the queue operations and
+  /// by the ring continuations.
+  std::mutex mutex;
   /// Maximum number of items (the numerical limit of std::uint64_t when unbounded).
   std::uint64_t max_items = std::numeric_limits<std::uint64_t>::max();
   /// Set by close(); submissions are then refused.
@@ -237,8 +242,8 @@ template <typename T> void close_queue(AtomicSharedValue<MpmcQueueState<T>>& que
   std::int32_t space_fd = -1;
   std::int32_t item_fd = -1;
   {
-    auto guard = queue.guard();
-    MpmcQueueState<T>& state = guard.get();
+    MpmcQueueState<T>& state = *queue;
+    std::lock_guard<std::mutex> lock{state.mutex};
     if (state.closed) {
       return;
     }
@@ -313,8 +318,8 @@ template <typename T, typename Continuation> struct ReceiverContinuation {
 /// empty.
 template <typename Context, typename T>
 void rollback_waiter(SharedValue<Context> context, std::uint64_t MpmcQueueState<T>::*waiting_field) {
-  auto guard = context->queue_.guard();
-  MpmcQueueState<T>& state = guard.get();
+  MpmcQueueState<T>& state = *context->queue_;
+  std::lock_guard<std::mutex> lock{state.mutex};
   if (state.*waiting_field > 0) {
     state.*waiting_field -= 1;
   }
@@ -332,7 +337,7 @@ template <typename T, typename Continuation>
 template <typename T, typename Continuation>
 [[nodiscard]] OperationId submit_sender_trigger(RingEngine& engine,
                                                 SharedValue<SenderContinuation<T, Continuation>> context) {
-  const std::int32_t event_fd = context->queue_.unprotected().space_event;
+  const std::int32_t event_fd = context->queue_->space_event;
   try {
     return engine.submit(read(FileDescriptor{event_fd}, StaticBuffer<k_eventfd_read_size>{}),
                          [context](RingEngine& ring, auto result) mutable {
@@ -356,7 +361,7 @@ template <typename T, typename Continuation>
 template <typename T, typename Continuation>
 [[nodiscard]] OperationId submit_receiver_trigger(RingEngine& engine,
                                                   SharedValue<ReceiverContinuation<T, Continuation>> context) {
-  const std::int32_t event_fd = context->queue_.unprotected().item_event;
+  const std::int32_t event_fd = context->queue_->item_event;
   try {
     return engine.submit(read(FileDescriptor{event_fd}, StaticBuffer<k_eventfd_read_size>{}),
                          [context](RingEngine& ring, auto result) mutable {
@@ -384,8 +389,8 @@ template <typename T, typename Continuation>
   bool wait = false;
   std::int32_t notify_fd = -1;
   {
-    auto guard = context->queue_.guard();
-    MpmcQueueState<T>& state = guard.get();
+    MpmcQueueState<T>& state = *context->queue_;
+    std::lock_guard<std::mutex> lock{state.mutex};
     if (state.closed) {
       closed = true;
     } else if (queue_size(state) < state.max_items) {
@@ -426,8 +431,8 @@ template <typename T, typename Continuation>
     bool wait = false;
     std::int32_t notify_fd = -1;
     {
-      auto guard = context->queue_.guard();
-      MpmcQueueState<T>& state = guard.get();
+      MpmcQueueState<T>& state = *context->queue_;
+      std::lock_guard<std::mutex> lock{state.mutex};
       if (!queue_empty(state)) {
         item = pop_front(state);
         notify_fd = claim_space_notify_fd(state);
@@ -467,8 +472,8 @@ template <typename T, typename Continuation>
   bool closed = false;
   std::int32_t notify_fd = -1;
   {
-    auto guard = context.queue_.guard();
-    MpmcQueueState<T>& state = guard.get();
+    MpmcQueueState<T>& state = *context.queue_;
+    std::lock_guard<std::mutex> lock{state.mutex};
     if (state.closed) {
       closed = true;
     } else if (queue_size(state) < state.max_items) {
@@ -503,8 +508,8 @@ template <typename T, typename Continuation>
     bool closed = false;
     std::int32_t notify_fd = -1;
     {
-      auto guard = context.queue_.guard();
-      MpmcQueueState<T>& state = guard.get();
+      MpmcQueueState<T>& state = *context.queue_;
+      std::lock_guard<std::mutex> lock{state.mutex};
       if (!queue_empty(state)) {
         item = pop_front(state);
         notify_fd = claim_space_notify_fd(state);
@@ -563,8 +568,8 @@ public:
     }
     std::int32_t notify_fd = -1;
     {
-      auto guard = queue_.guard();
-      detail::MpmcQueueState<T>& state = guard.get();
+      detail::MpmcQueueState<T>& state = *queue_;
+      std::lock_guard<std::mutex> lock{state.mutex};
       if (state.closed) {
         return tl::unexpected(QueueError::Closed);
       }
@@ -590,8 +595,8 @@ public:
       bool wait = false;
       std::int32_t notify_fd = -1;
       {
-        auto guard = queue_.guard();
-        detail::MpmcQueueState<T>& state = guard.get();
+        detail::MpmcQueueState<T>& state = *queue_;
+        std::lock_guard<std::mutex> lock{state.mutex};
         if (state.closed) {
           return tl::unexpected(QueueError::Closed);
         }
@@ -609,9 +614,9 @@ public:
       if (!wait) {
         return {};
       }
-      if (!detail::wait_eventfd(queue_.unprotected().space_event)) {
-        auto guard = queue_.guard();
-        detail::MpmcQueueState<T>& state = guard.get();
+      if (!detail::wait_eventfd(queue_->space_event)) {
+        detail::MpmcQueueState<T>& state = *queue_;
+        std::lock_guard<std::mutex> lock{state.mutex};
         if (state.waiting_senders > 0) {
           state.waiting_senders -= 1;
         }
@@ -651,8 +656,9 @@ public:
     if (queue_.empty()) {
       return true;
     }
-    auto guard = queue_.guard();
-    return guard.get().closed;
+    detail::MpmcQueueState<T>& state = *queue_;
+    std::lock_guard<std::mutex> lock{state.mutex};
+    return state.closed;
   }
 
 private:
@@ -694,8 +700,8 @@ public:
     std::optional<T> item;
     std::int32_t notify_fd = -1;
     {
-      auto guard = queue_.guard();
-      detail::MpmcQueueState<T>& state = guard.get();
+      detail::MpmcQueueState<T>& state = *queue_;
+      std::lock_guard<std::mutex> lock{state.mutex};
       if (!detail::queue_empty(state)) {
         item = detail::pop_front(state);
         notify_fd = detail::claim_space_notify_fd(state);
@@ -720,8 +726,8 @@ public:
       bool wait = false;
       std::int32_t notify_fd = -1;
       {
-        auto guard = queue_.guard();
-        detail::MpmcQueueState<T>& state = guard.get();
+        detail::MpmcQueueState<T>& state = *queue_;
+        std::lock_guard<std::mutex> lock{state.mutex};
         if (!detail::queue_empty(state)) {
           item = detail::pop_front(state);
           notify_fd = detail::claim_space_notify_fd(state);
@@ -738,9 +744,9 @@ public:
       if (!wait) {
         return std::move(*item);
       }
-      if (!detail::wait_eventfd(queue_.unprotected().item_event)) {
-        auto guard = queue_.guard();
-        detail::MpmcQueueState<T>& state = guard.get();
+      if (!detail::wait_eventfd(queue_->item_event)) {
+        detail::MpmcQueueState<T>& state = *queue_;
+        std::lock_guard<std::mutex> lock{state.mutex};
         if (state.waiting_receivers > 0) {
           state.waiting_receivers -= 1;
         }
@@ -785,8 +791,9 @@ public:
     if (queue_.empty()) {
       return true;
     }
-    auto guard = queue_.guard();
-    return guard.get().closed;
+    detail::MpmcQueueState<T>& state = *queue_;
+    std::lock_guard<std::mutex> lock{state.mutex};
+    return state.closed;
   }
 
 private:
