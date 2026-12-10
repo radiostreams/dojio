@@ -52,6 +52,10 @@ namespace dojio {
 /// The reference count, the memory resource and the value live in one allocation,
 /// returned to the resource by the last reference.
 ///
+/// Both factories also accept a single T to move into the allocation: make(std::move(v))
+/// move constructs the value, and a braced initializer list works too (e.g.
+/// AtomicSharedValue<std::vector<std::int32_t>>::make({1, 2, 3})).
+///
 /// The handle is pointer-like: operator* returns a mutable reference to the value and
 /// operator-> a pointer to it. Neither owns a reference nor synchronizes the access,
 /// so the caller is responsible for keeping a handle alive and for providing its own
@@ -109,22 +113,26 @@ public:
     return make_with_allocator(std::pmr::new_delete_resource(), std::forward<Args>(args)...);
   }
 
+  /// Creates the value in a single allocation from std::pmr::new_delete_resource(),
+  /// move constructed from value. Unlike the variadic overload it also accepts a braced
+  /// initializer list.
+  [[nodiscard]] static AtomicSharedValue make(T&& value) {
+    return make_with_allocator(std::pmr::new_delete_resource(), std::move(value));
+  }
+
   /// Creates the value in a single allocation holding the reference count, the memory
   /// resource and the value itself, constructed with the remaining arguments. resource
   /// is the std::pmr memory resource the allocation is made from. On construction
   /// failure the storage is returned to the resource and the exception is propagated.
   template <typename... Args>
   [[nodiscard]] static AtomicSharedValue make_with_allocator(std::pmr::memory_resource* resource, Args&&... args) {
-    enforce_precondition(resource != nullptr);
-    void* block = resource->allocate(sizeof(Control), alignof(Control));
-    Control* control = nullptr;
-    try {
-      control = std::construct_at(static_cast<Control*>(block), resource, std::forward<Args>(args)...);
-    } catch (...) {
-      resource->deallocate(block, sizeof(Control), alignof(Control));
-      throw;
-    }
-    return AtomicSharedValue{control};
+    return build(resource, std::forward<Args>(args)...);
+  }
+
+  /// Same as the variadic make_with_allocator(), the value being move constructed from
+  /// value. Unlike the variadic overload it also accepts a braced initializer list.
+  [[nodiscard]] static AtomicSharedValue make_with_allocator(std::pmr::memory_resource* resource, T&& value) {
+    return build(resource, std::move(value));
   }
 
   [[nodiscard]] bool empty() const noexcept { return control_ == nullptr; }
@@ -168,6 +176,22 @@ private:
     std::pmr::memory_resource* resource = nullptr;
     T value;
   };
+
+  /// Allocates the control block (reference count, memory resource and value) and
+  /// constructs the value with the given arguments.
+  template <typename... Args>
+  [[nodiscard]] static AtomicSharedValue build(std::pmr::memory_resource* resource, Args&&... args) {
+    enforce_precondition(resource != nullptr);
+    void* block = resource->allocate(sizeof(Control), alignof(Control));
+    Control* control = nullptr;
+    try {
+      control = std::construct_at(static_cast<Control*>(block), resource, std::forward<Args>(args)...);
+    } catch (...) {
+      resource->deallocate(block, sizeof(Control), alignof(Control));
+      throw;
+    }
+    return AtomicSharedValue{control};
+  }
 
   explicit AtomicSharedValue(Control* control) noexcept : control_(control) {}
 

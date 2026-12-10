@@ -233,11 +233,16 @@ template <typename T> [[nodiscard]] constexpr std::size_t shared_object_offset()
 /// A move-only reference-counted owning pointer, the shared counterpart of BoxPtr.
 ///
 /// SharedValue uses the same allocation model as BoxPtr (created with the static
-/// factory make(), whose first argument is the std::pmr memory resource to allocate
-/// from and whose remaining arguments are forwarded to T's constructor), but it adds a
-/// non-atomic reference count. A single memory region is allocated for the reference
-/// count, the memory resource it came from and the boxed object itself; the object is
-/// constructed inside that region and destroyed with the last reference.
+/// factory make_with_allocator(), whose first argument is the std::pmr memory resource
+/// to allocate from and whose remaining arguments are forwarded to T's constructor),
+/// but it adds a non-atomic reference count. A single memory region is allocated for
+/// the reference count, the memory resource it came from and the boxed object itself;
+/// the object is constructed inside that region and destroyed with the last reference.
+///
+/// Besides the variadic make() / make_with_allocator() factories, which forward their
+/// arguments to a constructor of T, both accept a single T to move into the allocation:
+/// make(std::move(value)) move constructs the boxed object, and a braced initializer
+/// list works too (e.g. SharedValue<std::vector<std::int32_t>>::make({1, 2, 3})).
 ///
 /// Copying shares the boxed object: the copy constructor and the copy assignment
 /// increment the reference count without touching the object, and the last reference
@@ -326,6 +331,13 @@ public:
     return make_with_allocator(std::pmr::new_delete_resource(), std::forward<Args>(args)...);
   }
 
+  /// Creates an object in a single allocation from std::pmr::new_delete_resource(),
+  /// move constructed from value. Unlike the variadic overload it also accepts a braced
+  /// initializer list.
+  [[nodiscard]] static SharedValue make(T&& value) {
+    return make_with_allocator(std::pmr::new_delete_resource(), std::move(value));
+  }
+
   /// Creates an object in a single allocation holding the reference count, the memory
   /// resource and the object itself, constructed with the remaining arguments. resource
   /// is the std::pmr memory resource the single allocation is made from (e.g.
@@ -333,26 +345,14 @@ public:
   /// failure the storage is returned to the resource and the exception is propagated.
   template <typename... Args>
   [[nodiscard]] static SharedValue make_with_allocator(std::pmr::memory_resource* resource, Args&&... args) {
-    constexpr std::size_t offset = detail::shared_object_offset<T>();
-    constexpr std::size_t total = offset + sizeof(T);
-    constexpr std::size_t alignment =
-        alignof(T) > alignof(detail::SharedControl) ? alignof(T) : alignof(detail::SharedControl);
-    void* block = resource->allocate(total, alignment);
-    auto* control = std::construct_at(static_cast<detail::SharedControl*>(block));
-    control->count = 1;
-    control->resource = resource;
-    control->size = total;
-    control->alignment = alignment;
-    auto* object_memory = static_cast<std::byte*>(block) + offset;
-    T* object = nullptr;
-    try {
-      object = std::construct_at(reinterpret_cast<T*>(object_memory), std::forward<Args>(args)...);
-    } catch (...) {
-      std::destroy_at(control);
-      resource->deallocate(block, total, alignment);
-      throw;
-    }
-    return SharedValue{control, object};
+    return build(resource, std::forward<Args>(args)...);
+  }
+
+  /// Same as the variadic make_with_allocator(), the boxed object being move
+  /// constructed from value. Unlike the variadic overload it also accepts a braced
+  /// initializer list.
+  [[nodiscard]] static SharedValue make_with_allocator(std::pmr::memory_resource* resource, T&& value) {
+    return build(resource, std::move(value));
   }
 
   /// Pointer to the boxed object, nullptr when the box is empty (moved-from).
@@ -392,6 +392,32 @@ private:
     }
     control_ = nullptr;
     ptr_ = nullptr;
+  }
+
+  /// Allocates the single region holding the reference count, the memory resource and
+  /// the object, and constructs the object with the given arguments.
+  template <typename... Args>
+  [[nodiscard]] static SharedValue build(std::pmr::memory_resource* resource, Args&&... args) {
+    constexpr std::size_t offset = detail::shared_object_offset<T>();
+    constexpr std::size_t total = offset + sizeof(T);
+    constexpr std::size_t alignment =
+        alignof(T) > alignof(detail::SharedControl) ? alignof(T) : alignof(detail::SharedControl);
+    void* block = resource->allocate(total, alignment);
+    auto* control = std::construct_at(static_cast<detail::SharedControl*>(block));
+    control->count = 1;
+    control->resource = resource;
+    control->size = total;
+    control->alignment = alignment;
+    auto* object_memory = static_cast<std::byte*>(block) + offset;
+    T* object = nullptr;
+    try {
+      object = std::construct_at(reinterpret_cast<T*>(object_memory), std::forward<Args>(args)...);
+    } catch (...) {
+      std::destroy_at(control);
+      resource->deallocate(block, total, alignment);
+      throw;
+    }
+    return SharedValue{control, object};
   }
 
   SharedValue(detail::SharedControl* control, T* ptr) noexcept : control_(control), ptr_(ptr) {}

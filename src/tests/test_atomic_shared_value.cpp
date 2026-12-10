@@ -58,6 +58,23 @@ struct Widget {
   std::int32_t sum;
 };
 
+/// Move-only type recording its move constructions, to check that make() can move an
+/// already constructed value into the allocation.
+struct Movable {
+  static inline std::atomic<std::int32_t> moves{0};
+
+  explicit Movable(std::int32_t a) : sum(a) {}
+  Movable(Movable&& other) noexcept : sum(other.sum) {
+    other.sum = -1; // mark the source as moved-from
+    moves.fetch_add(1);
+  }
+  Movable(const Movable&) = delete;
+  Movable& operator=(const Movable&) = delete;
+  Movable& operator=(Movable&&) = delete;
+
+  std::int32_t sum;
+};
+
 /// Value type demonstrating the recommended pattern: since AtomicSharedValue no longer
 /// owns a mutex, the synchronization lives in the value itself.
 struct LockedCounter {
@@ -66,6 +83,7 @@ struct LockedCounter {
 };
 
 using Handle = dojio::AtomicSharedValue<Widget>;
+using MovableHandle = dojio::AtomicSharedValue<Movable>;
 
 static_assert(std::is_copy_constructible_v<Handle>);
 static_assert(std::is_copy_assignable_v<Handle>);
@@ -112,6 +130,39 @@ TEST_CASE("make allocates a single region from the resource and forwards the arg
   CHECK(Widget::alive.load() == 0);
   CHECK(resource.allocations == 1);
   CHECK(resource.deallocations == 1);
+}
+
+TEST_CASE("make moves an existing value into the allocation") {
+  CountingResource resource;
+  const std::int32_t moves_before = Movable::moves.load();
+
+  Movable source{42};
+  auto handle = MovableHandle::make_with_allocator(&resource, std::move(source));
+
+  // the value was move constructed inside the single allocation
+  CHECK(Movable::moves.load() == moves_before + 1);
+  CHECK(source.sum == -1);
+  CHECK(handle->sum == 42);
+  CHECK(handle.use_count() == 1);
+  CHECK(handle.resource() == &resource);
+  CHECK(resource.allocations == 1);
+}
+
+TEST_CASE("make moves an existing value with the default resource") {
+  Movable source{7};
+  auto handle = MovableHandle::make(std::move(source));
+
+  CHECK(source.sum == -1);
+  CHECK(handle->sum == 7);
+  CHECK(handle.resource() == std::pmr::new_delete_resource());
+}
+
+TEST_CASE("make accepts a braced initializer list") {
+  auto handle = dojio::AtomicSharedValue<std::vector<std::int32_t>>::make({1, 2, 3});
+
+  CHECK(handle->size() == 3U);
+  CHECK((*handle)[2] == 3);
+  CHECK(handle.resource() == std::pmr::new_delete_resource());
 }
 
 TEST_CASE("operator* and operator-> give access to the shared value") {
