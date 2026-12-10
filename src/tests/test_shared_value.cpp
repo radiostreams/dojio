@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <dojio/dojio_memory.hpp>
 
@@ -54,6 +55,35 @@ struct Widget {
   std::int32_t sum;
 };
 
+/// Copyable type recording its copies, to check that a single lvalue argument still goes
+/// through the variadic factory and copies the object.
+struct Copyable {
+  static inline std::int32_t copies = 0;
+
+  explicit Copyable(std::int32_t a) : sum(a) {}
+  Copyable(const Copyable& other) : sum(other.sum) { copies += 1; }
+  Copyable& operator=(const Copyable&) = default;
+
+  std::int32_t sum;
+};
+
+/// Move-only type recording its move constructions, to check that make() can move an
+/// already constructed object into the allocation.
+struct Movable {
+  static inline std::int32_t moves = 0;
+
+  explicit Movable(std::int32_t a) : sum(a) {}
+  Movable(Movable&& other) noexcept : sum(other.sum) {
+    other.sum = -1; // mark the source as moved-from
+    moves += 1;
+  }
+  Movable(const Movable&) = delete;
+  Movable& operator=(const Movable&) = delete;
+  Movable& operator=(Movable&&) = delete;
+
+  std::int32_t sum;
+};
+
 } // namespace
 
 static_assert(std::is_copy_constructible_v<dojio::SharedValue<Widget>>);
@@ -96,6 +126,50 @@ TEST_CASE("SharedValue::make works on the default resource") {
   auto box = dojio::SharedValue<Widget>::make(7);
   CHECK(static_cast<bool>(box));
   CHECK(box->sum == 7);
+  CHECK(box.resource() == std::pmr::new_delete_resource());
+}
+
+TEST_CASE("SharedValue::make moves an existing object into the allocation") {
+  CountingResource resource;
+  const std::int32_t moves_before = Movable::moves;
+
+  Movable source{42};
+  auto box = dojio::SharedValue<Movable>::make_with_allocator(&resource, std::move(source));
+
+  // the object was move constructed inside the single allocation
+  CHECK(Movable::moves == moves_before + 1);
+  CHECK(source.sum == -1);
+  CHECK(box->sum == 42);
+  CHECK(box.use_count() == 1);
+  CHECK(resource.allocations == 1);
+  CHECK(box.resource() == &resource);
+}
+
+TEST_CASE("SharedValue::make moves an existing object with the default resource") {
+  Movable source{7};
+  auto box = dojio::SharedValue<Movable>::make(std::move(source));
+
+  CHECK(source.sum == -1);
+  CHECK(box->sum == 7);
+  CHECK(box.resource() == std::pmr::new_delete_resource());
+}
+
+TEST_CASE("SharedValue::make copies an lvalue through the variadic overload") {
+  const std::int32_t copies_before = Copyable::copies;
+
+  Copyable source{3};
+  auto box = dojio::SharedValue<Copyable>::make(source);
+
+  // a single lvalue still goes through the variadic overload and copies the object
+  CHECK(Copyable::copies == copies_before + 1);
+  CHECK(box->sum == 3);
+}
+
+TEST_CASE("SharedValue::make accepts a braced initializer list") {
+  auto box = dojio::SharedValue<std::vector<std::int32_t>>::make({1, 2, 3});
+
+  CHECK(box->size() == 3U);
+  CHECK((*box)[2] == 3);
   CHECK(box.resource() == std::pmr::new_delete_resource());
 }
 
