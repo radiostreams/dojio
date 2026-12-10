@@ -15,7 +15,7 @@
   nanobench_source,
   cxxopts_source,
   # CMake options (CMakeLists.txt) exposed as build knobs
-  dojio_lto ? true,
+  dojio_lto ? false,
   dojio_sys_debugging ? false,
   dojio_static_build ? false,
   dojio_sanitizer_address ? false,

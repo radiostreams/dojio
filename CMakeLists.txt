@@ -22,7 +22,7 @@ option(DOJIO_COVERAGE "Enable Dojio code coverage" OFF)
 option(DOJIO_SANITIZER_ADDRESS "Enable AddressSanitizer for testing and debug" OFF)
 option(DOJIO_SANITIZER_MEMORY "Enable MemorySanitizer for testing and debug (clang + instrumented libc++)" OFF)
 option(DOJIO_SANITIZER_UNDEFINED "Enable UndefinedBehaviorSanitizer for testing and debug" OFF)
-option(DOJIO_LTO_OPT "Enable LTO optimization" ON)
+option(DOJIO_LTO_OPT "Enable LTO optimization" OFF)
 option(DOJIO_STATIC_BUILD "Produce static binaries" OFF)
 option(DOJIO_SYS_DEBUGGING "Enable low-level syscall debugging logs (detail::dojio_debug)" OFF)
 

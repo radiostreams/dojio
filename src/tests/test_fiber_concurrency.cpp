@@ -43,6 +43,22 @@ TEST_CASE("Switch::run waits for all 50 staggered children") {
   });
 }
 
+TEST_CASE("a completed nested Switch::run unlinks from its parent so a later cancel is safe") {
+  run_fiber([&] {
+    std::int32_t inner_done = 0;
+    bool outer_cancelled = false;
+    dojio::fiber::Switch::run([&](dojio::fiber::Switch& outer) {
+      // the nested scope completes and its stack frame goes away before the cancel
+      dojio::fiber::Switch::run([&](dojio::fiber::Switch& inner) { inner.fork([&] { inner_done += 1; }); });
+      CHECK(inner_done == 1);
+      outer.fork([&] { (void)dojio::fiber::yield(); });
+      outer.cancel(); // must not touch the destroyed inner scope (ASan stack-use-after-scope)
+      outer_cancelled = outer.is_cancelled();
+    });
+    CHECK(outer_cancelled);
+  });
+}
+
 TEST_CASE("Switch::cancel cancels a blocked recv and a long sleep with Cancelled, fast and leak-free") {
   run_fiber([&] {
     const auto start = std::chrono::steady_clock::now();

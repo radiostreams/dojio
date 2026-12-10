@@ -29,6 +29,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <cxxopts.hpp>
 
@@ -179,7 +180,15 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
 
   auto run_res = dojio::fiber::run(dojio::fiber::SchedulerOptions{.ring = {.entries = 256}}, [&] {
     // the traversal performs EmitEntryEffect, handled right here; the SubmitIoEffect
-    // underneath (opendir/readdir) bubbles to the FiberScheduler's handler
+    // underneath (opendir/readdir) bubbles to the FiberScheduler's handler.
+    //
+    // The clause must NOT resume() inline: resuming a deep continuation re-enters the
+    // drive loop on the C stack, so one nested frame chain would pile up per emitted
+    // entry until the fiber stack overflows (a large tree like nixpkgs dies after a
+    // few hundred entries). Instead the clause parks the continuation; try_with then
+    // returns and the driver loop below resumes the parked continuations one at a
+    // time, keeping the C stack depth constant however many entries the tree holds.
+    std::vector<dojio::effect::Continuation<void, void>> pending;
     dojio::effect::deep::try_with(
         [&] {
           dojio::effect::perform(EmitEntryEffect{root, type_of_path(root)});
@@ -188,17 +197,20 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
           }
         },
         dojio::effect::handlers(dojio::effect::on<EmitEntryEffect>([&](EmitEntryEffect eff, auto& k) {
-          if (type_filter.set && eff.type != type_filter.type) {
-            std::move(k).resume();
-            return;
+          const bool type_ok = !type_filter.set || eff.type == type_filter.type;
+          const bool name_ok =
+              !has_name_pattern || ::fnmatch(name_pattern.c_str(), basename_of(eff.path).c_str(), 0) == 0;
+          if (type_ok && name_ok) {
+            fmt::print("{}\n", eff.path);
           }
-          if (has_name_pattern && ::fnmatch(name_pattern.c_str(), basename_of(eff.path).c_str(), 0) != 0) {
-            std::move(k).resume();
-            return;
-          }
-          fmt::print("{}\n", eff.path);
-          std::move(k).resume();
+          // handled, but the rest of the traversal is resumed by the driver loop
+          pending.push_back(std::move(k));
         })));
+    while (!pending.empty()) {
+      dojio::effect::Continuation<void, void> k = std::move(pending.back());
+      pending.pop_back();
+      std::move(k).resume();
+    }
   });
   if (!run_res.has_value()) {
     fmt::print(stderr, "demo_find: fiber run failed\n");

@@ -168,6 +168,7 @@ struct FiberNode {
   effect::Continuation<bool, void> suspend_continuation{}; ///< parked on SuspendEffect
   OperationId pending_op = k_invalid_operation_id;
   Switch* owner_switch = nullptr;
+  Switch* current_switch = nullptr; ///< innermost Switch on this fiber's control stack (saved/restored on suspend)
   BoxPtr<FiberBodyBase> body{};
   std::uint64_t stack_size = 0; ///< 0 = scheduler default
   bool started = false;
@@ -227,6 +228,7 @@ public:
     node->id = FiberId{next_id_};
     next_id_ += 1;
     node->owner_switch = sw;
+    node->current_switch = sw;
     node->stack_size = opts.stack_size;
     node->body = BoxPtr<detail::FiberBody<std::decay_t<Fn>>>::make(std::forward<Fn>(fn));
     const FiberId id = node->id;
@@ -534,6 +536,12 @@ public:
   Switch(const Switch&) = delete;
   Switch& operator=(const Switch&) = delete;
 
+  /// Unlinks this scope from its parent's child list when the scope's stack frame
+  /// goes away. Without this, the parent keeps a dangling Switch* and a later
+  /// ancestor cancel() would dereference freed stack memory (Switch::run waits for
+  /// every child before returning, so all children are already finished here).
+  ~Switch() noexcept { unlink_from_parent(); }
+
   /// Runs fn(Switch&) inside a structured scope on the current fiber scheduler.
   template <typename Fn> static auto run(Fn&& fn) -> std::invoke_result_t<std::decay_t<Fn>&, Switch&> {
     using R = std::invoke_result_t<std::decay_t<Fn>&, Switch&>;
@@ -639,6 +647,20 @@ private:
       return;
     }
     sw->done_waiters_.push_back(waiter);
+  }
+
+  /// Removes this scope from parent_->child_switches_ (called once, from ~Switch).
+  void unlink_from_parent() noexcept {
+    if (parent_ == nullptr) {
+      return;
+    }
+    std::vector<Switch*>& siblings = parent_->child_switches_;
+    for (auto it = siblings.begin(); it != siblings.end(); ++it) {
+      if (*it == this) {
+        siblings.erase(it);
+        break;
+      }
+    }
   }
 
   FiberScheduler& sched_;

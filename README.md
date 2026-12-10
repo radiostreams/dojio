@@ -177,7 +177,7 @@ The default build type is `RelWithDebInfo`. Build artifacts:
 | `DOJIO_SANITIZER_ADDRESS`    | `OFF`   | Enable AddressSanitizer (address/memory errors and leaks).           |
 | `DOJIO_SANITIZER_MEMORY`     | `OFF`   | Enable MemorySanitizer (clang-only, needs an instrumented libc++).   |
 | `DOJIO_SANITIZER_UNDEFINED`  | `OFF`   | Enable UndefinedBehaviorSanitizer (aborts on undefined behavior).    |
-| `DOJIO_LTO_OPT`              | `ON`    | Enable link-time optimization (ignored with a sanitizer).            |
+| `DOJIO_LTO_OPT`              | `OFF`   | Enable link-time optimization (ignored with a sanitizer).            |
 | `DOJIO_STATIC_BUILD`         | `OFF`   | Produce fully static binaries.                                       |
 
 Examples:

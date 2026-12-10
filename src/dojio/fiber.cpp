@@ -127,7 +127,9 @@ void FiberScheduler::resume_fiber(FiberId fid) {
     return;
   }
   detail::FiberNode* prev_running = running_node_;
+  Switch* const prev_switch = current_switch_;
   running_node_ = node;
+  current_switch_ = node->current_switch;
   node->state = detail::FiberState::Running;
   if (!node->started) {
     node->started = true;
@@ -139,6 +141,10 @@ void FiberScheduler::resume_fiber(FiberId fid) {
     node->flags.reset(1);
     std::move(node->suspend_continuation).resume(cancelled);
   }
+  // remember the innermost Switch this fiber was in when it yielded, so a nested
+  // Switch::run on another fiber never reparents this one
+  node->current_switch = current_switch_;
+  current_switch_ = prev_switch;
   running_node_ = prev_running;
   if (node->state == detail::FiberState::Finished) {
     erase_node(fid);

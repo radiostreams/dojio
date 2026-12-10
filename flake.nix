@@ -41,7 +41,8 @@
           clang = all.llvmPackages.stdenv;
         in
         {
-          # the shipped package: default (GCC) toolchain, LTO enabled
+          # the shipped package: default (GCC) toolchain, LTO disabled by
+          # default (opt in with dojio_lto = true)
           dojio = base;
           default = base;
 
