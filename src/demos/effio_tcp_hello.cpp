@@ -1,8 +1,8 @@
-// Single-threaded TCP hello-world server with N multi-threaded clients, fiber edition.
+// Single-threaded TCP hello-world server with N multi-threaded clients, effio edition.
 //
 // One server thread owns a dojio::RingEngine, a single listening socket on
 // 127.0.0.1:<base_port> and a dojio::RegisteredMemoryPool of fixed buffers; inside
-// one dojio::fiber::FiberScheduler it accepts all N client connections and runs
+// one dojio::effio::FiberScheduler it accepts all N client connections and runs
 // `window` echo worker fibers per connection, each a plain `recv -> send` while loop.
 // N client threads each own a dojio::RingEngine, a small RegisteredMemoryPool, one
 // connection to the server and `window` ping worker fibers running `send -> recv`.
@@ -22,7 +22,7 @@
 // buffer memory is allocated on the I/O path and the layout is stable for the whole
 // run.
 //
-// usage: demo_fiber_tcp_hello [options]  (see --help; positional clients/messages/port are accepted)
+// usage: demo_effio_tcp_hello [options]  (see --help; positional clients/messages/port are accepted)
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -82,8 +82,8 @@ void enable_nodelay(std::int32_t fd) {
 } // namespace
 
 int main(int argc, char** argv) {
-  cxxopts::Options options("demo_fiber_tcp_hello",
-                           "Single-threaded fiber TCP hello-world server with N multi-threaded fiber clients.");
+  cxxopts::Options options("demo_effio_tcp_hello",
+                           "Single-threaded effio TCP hello-world server with N multi-threaded fiber clients.");
   // clang-format off
   options.add_options()
       ("c,clients", "Number of client threads", cxxopts::value<std::int32_t>()->default_value("4"), "N")
@@ -128,14 +128,14 @@ int main(int argc, char** argv) {
   const dojio::AddressFamily family = ipv6 ? dojio::AddressFamily::Inet6 : dojio::AddressFamily::Inet;
   const std::uint64_t batch_bytes = static_cast<std::uint64_t>(batch) * k_message_size;
   const dojio::RingEngineOptions engine_opts{.entries = entries, .sqpoll = sqpoll};
-  const dojio::fiber::SchedulerOptions sched_opts{.ring = {.entries = entries, .sqpoll = sqpoll}};
+  const dojio::effio::SchedulerOptions sched_opts{.ring = {.entries = entries, .sqpoll = sqpoll}};
   const auto bind_ep = [&](dojio::FileDescriptor fd) {
-    return ipv6 ? dojio::fiber::bind(fd, dojio::Ipv6Endpoint::loopback(base_port))
-                : dojio::fiber::bind(fd, dojio::Ipv4Endpoint::loopback(base_port));
+    return ipv6 ? dojio::effio::bind(fd, dojio::Ipv6Endpoint::loopback(base_port))
+                : dojio::effio::bind(fd, dojio::Ipv4Endpoint::loopback(base_port));
   };
   const auto connect_ep = [&](dojio::FileDescriptor fd) {
-    return ipv6 ? dojio::fiber::connect(fd, dojio::Ipv6Endpoint::loopback(base_port))
-                : dojio::fiber::connect(fd, dojio::Ipv4Endpoint::loopback(base_port));
+    return ipv6 ? dojio::effio::connect(fd, dojio::Ipv6Endpoint::loopback(base_port))
+                : dojio::effio::connect(fd, dojio::Ipv4Endpoint::loopback(base_port));
   };
 
   std::atomic<std::int32_t> ready{0};
@@ -163,18 +163,18 @@ int main(int argc, char** argv) {
     const std::int32_t one = 1;
     ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
-    dojio::fiber::run(
+    dojio::effio::run(
         *engine,
         [&] {
           dojio::result_or_fail(bind_ep(dojio::FileDescriptor{lfd}), "server: bind");
-          dojio::result_or_fail(dojio::fiber::listen(dojio::FileDescriptor{lfd}, 128), "server: listen");
+          dojio::result_or_fail(dojio::effio::listen(dojio::FileDescriptor{lfd}, 128), "server: listen");
           ready.fetch_add(1);
 
           const double cpu_start = thread_cpu_seconds();
-          dojio::fiber::Switch::run([&](dojio::fiber::Switch& sw) {
+          dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
             std::int32_t accepted = 0;
             while (accepted < num_clients) {
-              auto acc = dojio::fiber::accept(dojio::FileDescriptor{lfd});
+              auto acc = dojio::effio::accept(dojio::FileDescriptor{lfd});
               if (!acc.has_value()) {
                 continue; // keep waiting for clients
               }
@@ -191,12 +191,12 @@ int main(int argc, char** argv) {
                 sw.fork(
                     [&, conn_fd = acc->fd, recv_buf = std::move(recv_buf), send_buf = std::move(send_buf)]() mutable {
                       while (true) {
-                        auto recvd = dojio::fiber::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
+                        auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
                         if (!recvd.has_value() || recvd->size == 0) {
                           return; // client went away
                         }
                         recv_buf = std::move(recvd->buffer);
-                        auto sent = dojio::fiber::send(conn_fd, std::move(send_buf));
+                        auto sent = dojio::effio::send(conn_fd, std::move(send_buf));
                         if (!sent.has_value() || sent->size == 0) {
                           return;
                         }
@@ -235,11 +235,11 @@ int main(int argc, char** argv) {
       counters.total_batches = (messages + batch - 1) / batch;
 
       const auto start = std::chrono::steady_clock::now();
-      dojio::fiber::run(
+      dojio::effio::run(
           *engine,
           [&] {
             dojio::result_or_fail(connect_ep(dojio::FileDescriptor{fd}), "client: connect");
-            dojio::fiber::Switch::run([&](dojio::fiber::Switch& sw) {
+            dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
               const std::int32_t start_chains = std::min(window, counters.total_batches);
               for (std::int32_t c = 0; c < start_chains; ++c) {
                 auto send_buf = dojio::result_or_fail(pool.borrow(), fmt::format("client {}: borrow", i));
@@ -251,12 +251,12 @@ int main(int argc, char** argv) {
                          recv_buf = std::move(recv_buf)]() mutable {
                   while (counters.sent < counters.total_batches && counters.count < messages) {
                     counters.sent += 1;
-                    auto sent = dojio::fiber::send(conn_fd, std::move(send_buf));
+                    auto sent = dojio::effio::send(conn_fd, std::move(send_buf));
                     if (!sent.has_value() || sent->size == 0) {
                       return;
                     }
                     send_buf = std::move(sent->buffer);
-                    auto recvd = dojio::fiber::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
+                    auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
                     if (!recvd.has_value() || recvd->size == 0) {
                       return;
                     }
@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
   const double cpu = server_cpu.load();
   const double rt_per_s = wall > 0.0 ? static_cast<double>(total_msgs) / wall : 0.0;
   const double bytes_per_rt = static_cast<double>(k_request.size() + k_reply.size());
-  fmt::print("dojio fiber TCP hello-world: 1 server thread + {} client threads x {} messages\n", num_clients, messages);
+  fmt::print("dojio effio TCP hello-world: 1 server thread + {} client threads x {} messages\n", num_clients, messages);
   fmt::print("  sqpoll {} entries {} window {} batch {} ({} B buffers)\n", sqpoll ? "on" : "off", entries, window,
              batch, batch_bytes);
   fmt::print("  total round trips: {} in {:.3f} s\n", total_msgs, wall);

@@ -31,11 +31,11 @@
 
 // OCaml 5–style algebraic effect handlers on top of the stackful continuation
 // runtime (<dojio/effect_context.hpp>). Any ordinary function at arbitrary call
-// depth can suspend with effect::perform(...) without changing its signature.
+// depth can suspend with effio::perform(...) without changing its signature.
 // Handlers are installed dynamically:
-//  - effect::deep::match_with / try_with: the handler stays installed around every
+//  - effio::deep::match_with / try_with: the handler stays installed around every
 //    resume (OCaml Effect.Deep);
-//  - effect::shallow::fiber / continue_with: the handler handles a single effect
+//  - effio::shallow::fiber / continue_with: the handler handles a single effect
 //    step and is replaced on each resume (OCaml Effect.Shallow).
 // Unmatched effects delegate to the nearest enclosing handler (exact OCaml 5
 // semantics), and dropping an unresumed Continuation unwinds the suspended
@@ -56,7 +56,7 @@
 #include <dojio/dojio_memory.hpp>
 #include <dojio/effect_context.hpp>
 
-namespace dojio::effect {
+namespace dojio::effio {
 
 /// Concept of an effect: any struct declaring `using result_type = ...;`. The
 /// result_type is the type of the value later supplied to Continuation::resume().
@@ -251,7 +251,7 @@ inline void rethrow_if_unwind() {
 inline void check_pending_unwind() { detail::check_pending_unwind(); }
 
 /// Safe boundary for `extern "C"` callbacks invoked by C libraries (OpenSSL BIO,
-/// zlib, qsort, SQLite VFS, ...) that call effect::perform() or fiber I/O.
+/// zlib, qsort, SQLite VFS, ...) that call effio::perform() or fiber I/O.
 ///
 /// If a continuation is discontinued while suspended inside the C callback, throwing
 /// FiberUnwind across a C frame compiled without C++ unwind tables would call
@@ -747,8 +747,8 @@ auto try_with(BodyFn&& body, EffectClause<E, Fn> clause, StackOptions stack_opti
 
 namespace shallow {
 
-/// Alias for dojio::effect::detail (unqualified `detail` would resolve to shallow::detail).
-namespace effdetail = ::dojio::effect::detail;
+/// Alias for dojio::effio::detail (unqualified `detail` would resolve to shallow::detail).
+namespace effdetail = ::dojio::effio::detail;
 
 /// One-shot shallow continuation. Unlike deep::Continuation, resuming requires
 /// passing a handler for the NEXT single effect step (continue_with).
@@ -943,4 +943,4 @@ auto continue_with(ShallowContinuation<void, BodyRet> k, RetFn&& retc, HandlerSe
 
 } // namespace shallow
 
-} // namespace dojio::effect
+} // namespace dojio::effio

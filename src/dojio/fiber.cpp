@@ -31,7 +31,7 @@
 
 #include <dojio/contracts.hpp>
 
-namespace dojio::fiber {
+namespace dojio::effio {
 
 namespace detail {
 
@@ -49,7 +49,7 @@ void set_current_scheduler(FiberScheduler* sched) noexcept { current_scheduler_s
 FiberScheduler::FiberScheduler(RingEngine& engine, SchedulerOptions options) : engine_(engine), options_(options) {
   // scheduler-wide default stack size: fibers with FiberOptions::stack_size == 0
   // acquire pool-default stacks of this size
-  effect::set_default_stack_size(options_.stack_size);
+  effio::set_default_stack_size(options_.stack_size);
 }
 
 detail::FiberNode* FiberScheduler::find_node(FiberId id) noexcept {
@@ -78,7 +78,7 @@ void FiberScheduler::finish_fiber(detail::FiberNode* node) {
   }
 }
 
-void FiberScheduler::park_yield(effect::Continuation<void, void> k) {
+void FiberScheduler::park_yield(effio::Continuation<void, void> k) {
   detail::FiberNode* node = running_node_;
   enforce_precondition(node != nullptr);
   node->continuation = std::move(k);
@@ -86,7 +86,7 @@ void FiberScheduler::park_yield(effect::Continuation<void, void> k) {
   ready_queue_.push_back(node->id);
 }
 
-void FiberScheduler::park_io(SubmitIoEffect eff, effect::Continuation<void, void> k) {
+void FiberScheduler::park_io(SubmitIoEffect eff, effio::Continuation<void, void> k) {
   detail::FiberNode* node = running_node_;
   enforce_precondition(node != nullptr);
   node->continuation = std::move(k);
@@ -96,7 +96,7 @@ void FiberScheduler::park_io(SubmitIoEffect eff, effect::Continuation<void, void
   node->pending_op = eff.submit_fn(engine_, eff.op_ptr, eff.result_slot_ptr, &wake_io_trampoline, this, node->id);
 }
 
-void FiberScheduler::park_suspend(SuspendEffect eff, effect::Continuation<bool, void> k) {
+void FiberScheduler::park_suspend(SuspendEffect eff, effio::Continuation<bool, void> k) {
   detail::FiberNode* node = running_node_;
   enforce_precondition(node != nullptr);
   node->suspend_continuation = std::move(k);
@@ -108,16 +108,16 @@ void FiberScheduler::drive_fiber(detail::FiberNode* node) {
   detail::FiberNode* prev_running = running_node_;
   running_node_ = node;
   const std::uint64_t stack_size = node->stack_size; // 0 = scheduler default
-  effect::deep::try_with(
+  effio::deep::try_with(
       [this, node] {
         node->body->run();
         finish_fiber(node);
       },
-      effect::handlers(
-          effect::on<YieldEffect>([this](YieldEffect, auto& k) { park_yield(std::move(k)); }),
-          effect::on<SubmitIoEffect>([this](SubmitIoEffect eff, auto& k) { park_io(eff, std::move(k)); }),
-          effect::on<SuspendEffect>([this](SuspendEffect eff, auto& k) { park_suspend(eff, std::move(k)); })),
-      effect::StackOptions{.stack_size = stack_size});
+      effio::handlers(
+          effio::on<YieldEffect>([this](YieldEffect, auto& k) { park_yield(std::move(k)); }),
+          effio::on<SubmitIoEffect>([this](SubmitIoEffect eff, auto& k) { park_io(eff, std::move(k)); }),
+          effio::on<SuspendEffect>([this](SuspendEffect eff, auto& k) { park_suspend(eff, std::move(k)); })),
+      effio::StackOptions{.stack_size = stack_size});
   running_node_ = prev_running;
 }
 
@@ -281,4 +281,4 @@ void FiberScheduler::run_loop() {
   }
 }
 
-} // namespace dojio::fiber
+} // namespace dojio::effio

@@ -29,7 +29,7 @@
 
 #pragma once
 
-// Low-level stackful continuation runtime behind dojio::effect / dojio::fiber:
+// Low-level stackful continuation runtime behind dojio::effio:
 // a tiny assembly context switch (x86_64 SysV / aarch64 AAPCS64, with a
 // ucontext fallback elsewhere) plus a per-thread pool of mmap'd guard-paged
 // C-compatible stacks.

@@ -35,9 +35,9 @@ std::vector<std::byte> to_bytes(std::string_view s) {
 
 std::string to_string(const std::vector<std::byte>& b) { return {reinterpret_cast<const char*>(b.data()), b.size()}; }
 
-/// Runs fn inside fiber::run with a fresh RingEngine and returns fn's value.
+/// Runs fn inside effio::run with a fresh RingEngine and returns fn's value.
 template <typename Fn> auto run_fiber(Fn&& fn) {
-  return dojio::fiber::run(dojio::fiber::SchedulerOptions{.ring = {.entries = 256}}, std::forward<Fn>(fn));
+  return dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, std::forward<Fn>(fn));
 }
 
 } // namespace
@@ -45,51 +45,51 @@ template <typename Fn> auto run_fiber(Fn&& fn) {
 TEST_CASE("fiber file I/O: open_at, pwrite, fsync, pread, fstat, ftruncate, close, mkdir_at, unlink_at") {
   const std::string path = make_tmp_path("file_io");
   run_fiber([&] {
-    auto opened = dojio::fiber::open_at(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    auto opened = dojio::effio::open_at(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
     REQUIRE(opened.has_value());
     const dojio::FileDescriptor fd = opened->fd;
 
-    auto written = dojio::fiber::pwrite(fd, 0, to_bytes("hello fiber world"));
+    auto written = dojio::effio::pwrite(fd, 0, to_bytes("hello fiber world"));
     REQUIRE(written.has_value());
     CHECK(written->size == 17);
 
-    auto synced = dojio::fiber::fsync(fd);
+    auto synced = dojio::effio::fsync(fd);
     CHECK(synced.has_value());
 
-    auto stat = dojio::fiber::fstat(fd);
+    auto stat = dojio::effio::fstat(fd);
     REQUIRE(stat.has_value());
     CHECK(stat->st_size == 17);
 
-    auto truncated = dojio::fiber::ftruncate(fd, 10);
+    auto truncated = dojio::effio::ftruncate(fd, 10);
     CHECK(truncated.has_value());
-    auto stat2 = dojio::fiber::fstat(fd);
+    auto stat2 = dojio::effio::fstat(fd);
     REQUIRE(stat2.has_value());
     CHECK(stat2->st_size == 10);
 
-    auto read_back = dojio::fiber::pread(fd, 0, std::vector<std::byte>(10));
+    auto read_back = dojio::effio::pread(fd, 0, std::vector<std::byte>(10));
     REQUIRE(read_back.has_value());
     CHECK(read_back->size == 10);
     CHECK(to_string(read_back->buffer) == "hello fibe");
 
-    auto closed = dojio::fiber::close(fd);
+    auto closed = dojio::effio::close(fd);
     CHECK(closed.has_value());
 
     // mkdir_at / unlink_at on a temp directory entry
     const std::string dir = make_tmp_path("mkdir");
-    auto made = dojio::fiber::mkdir_at(dir, 0755);
+    auto made = dojio::effio::mkdir_at(dir, 0755);
     CHECK(made.has_value());
     CHECK(std::filesystem::is_directory(dir));
     const std::string file_in_dir = dir + "/entry.txt";
-    auto opened2 = dojio::fiber::open_at(file_in_dir, O_CREAT | O_WRONLY, 0644);
+    auto opened2 = dojio::effio::open_at(file_in_dir, O_CREAT | O_WRONLY, 0644);
     REQUIRE(opened2.has_value());
-    static_cast<void>(dojio::fiber::close(opened2->fd));
-    auto unlinked = dojio::fiber::unlink_at(file_in_dir);
+    static_cast<void>(dojio::effio::close(opened2->fd));
+    auto unlinked = dojio::effio::unlink_at(file_in_dir);
     CHECK(unlinked.has_value());
-    auto rmdir = dojio::fiber::rmdir_at(dir);
+    auto rmdir = dojio::effio::rmdir_at(dir);
     CHECK(rmdir.has_value());
     CHECK_FALSE(std::filesystem::exists(dir));
 
-    static_cast<void>(dojio::fiber::unlink_at(path));
+    static_cast<void>(dojio::effio::unlink_at(path));
   });
 }
 
@@ -97,27 +97,27 @@ TEST_CASE("fiber pipe round-trip across two fibers") {
   run_fiber([&] {
     // the fds live in the root body frame (alive while the children run); capturing
     // locals of the Switch::run callback by reference would dangle once it returns
-    auto piped = dojio::fiber::pipe(0);
+    auto piped = dojio::effio::pipe(0);
     REQUIRE(piped.has_value());
     const dojio::FileDescriptor read_fd = piped->fds[0];
     const dojio::FileDescriptor write_fd = piped->fds[1];
     std::string received;
-    dojio::fiber::Switch::run([&](dojio::fiber::Switch& sw) {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       sw.fork([&] {
-        auto r = dojio::fiber::read(read_fd, std::vector<std::byte>(64));
+        auto r = dojio::effio::read(read_fd, std::vector<std::byte>(64));
         REQUIRE(r.has_value());
         received = to_string(r->buffer);
       });
       sw.fork([&] {
-        auto s = dojio::fiber::write(write_fd, to_bytes("pong"));
+        auto s = dojio::effio::write(write_fd, to_bytes("pong"));
         REQUIRE(s.has_value());
         CHECK(s->size == 4);
       });
       // both children are awaited by Switch::run
       CHECK(received == "");
     });
-    static_cast<void>(dojio::fiber::close(read_fd));
-    static_cast<void>(dojio::fiber::close(write_fd));
+    static_cast<void>(dojio::effio::close(read_fd));
+    static_cast<void>(dojio::effio::close(write_fd));
     // after Switch::run returns, the reader fiber has completed
     CHECK(received == "pong");
   });
@@ -137,9 +137,9 @@ TEST_CASE("fiber TCP loopback echo with std::vector and RegisteredBuffer") {
                                      dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
     REQUIRE(sock.has_value());
     const dojio::FileDescriptor lfd = *sock;
-    auto bound = dojio::fiber::bind(lfd, dojio::Ipv4Endpoint::loopback(0));
+    auto bound = dojio::effio::bind(lfd, dojio::Ipv4Endpoint::loopback(0));
     REQUIRE(bound.has_value());
-    auto listened = dojio::fiber::listen(lfd, 16);
+    auto listened = dojio::effio::listen(lfd, 16);
     REQUIRE(listened.has_value());
 
     // discover the bound port via fstat-free getsockname through the C API
@@ -151,18 +151,18 @@ TEST_CASE("fiber TCP loopback echo with std::vector and RegisteredBuffer") {
     std::string echoed;
     std::uint64_t client_sent = 0;
 
-    dojio::fiber::Switch::run([&](dojio::fiber::Switch& sw) {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       // server: accept one connection and echo one message (vector buffer)
       sw.fork([&] {
-        auto accepted = dojio::fiber::accept(lfd);
+        auto accepted = dojio::effio::accept(lfd);
         REQUIRE(accepted.has_value());
         const dojio::FileDescriptor conn = accepted->fd;
-        auto r = dojio::fiber::recv(conn, std::vector<std::byte>(64));
+        auto r = dojio::effio::recv(conn, std::vector<std::byte>(64));
         REQUIRE(r.has_value());
         echoed = to_string(r->buffer);
-        auto s = dojio::fiber::send(conn, std::move(r->buffer));
+        auto s = dojio::effio::send(conn, std::move(r->buffer));
         REQUIRE(s.has_value());
-        static_cast<void>(dojio::fiber::close(conn));
+        static_cast<void>(dojio::effio::close(conn));
       });
 
       // client: connect and ping-pong one message (RegisteredBuffer)
@@ -171,25 +171,25 @@ TEST_CASE("fiber TCP loopback echo with std::vector and RegisteredBuffer") {
             dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
                                  dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
         REQUIRE(csock.has_value());
-        auto connected = dojio::fiber::connect(*csock, dojio::Ipv4Endpoint::loopback(port));
+        auto connected = dojio::effio::connect(*csock, dojio::Ipv4Endpoint::loopback(port));
         REQUIRE(connected.has_value());
         auto buf = pool->borrow();
         REQUIRE(buf.has_value());
         buf->append("ping");
-        auto s = dojio::fiber::send(*csock, std::move(*buf));
+        auto s = dojio::effio::send(*csock, std::move(*buf));
         REQUIRE(s.has_value());
         client_sent = s->size;
         auto buf2 = pool->borrow();
         REQUIRE(buf2.has_value());
-        auto r = dojio::fiber::recv(*csock, std::move(*buf2));
+        auto r = dojio::effio::recv(*csock, std::move(*buf2));
         REQUIRE(r.has_value());
         CHECK(r->size == 4);
-        static_cast<void>(dojio::fiber::close(*csock));
+        static_cast<void>(dojio::effio::close(*csock));
       });
 
       CHECK(echoed == "");
     });
-    static_cast<void>(dojio::fiber::close(lfd));
+    static_cast<void>(dojio::effio::close(lfd));
     CHECK(echoed == "ping");
     CHECK(client_sent == 4);
   });
@@ -204,47 +204,47 @@ TEST_CASE("fiber UDP loopback send_to/recv_from") {
                                    dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
     REQUIRE(rx.has_value());
     REQUIRE(tx.has_value());
-    REQUIRE(dojio::fiber::bind(*rx, dojio::Ipv4Endpoint::loopback(0)).has_value());
+    REQUIRE(dojio::effio::bind(*rx, dojio::Ipv4Endpoint::loopback(0)).has_value());
     struct sockaddr_in sa {};
     socklen_t len = sizeof(sa);
     REQUIRE(::getsockname(rx->value(), reinterpret_cast<struct sockaddr*>(&sa), &len) == 0);
     const auto peer = dojio::Ipv4Endpoint{0x7F000001u, __builtin_bswap16(sa.sin_port)};
 
     std::string got;
-    dojio::fiber::Switch::run([&](dojio::fiber::Switch& sw) {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       sw.fork([&] {
-        auto r = dojio::fiber::recv_from(*rx, std::vector<std::byte>(64));
+        auto r = dojio::effio::recv_from(*rx, std::vector<std::byte>(64));
         REQUIRE(r.has_value());
         got = to_string(r->buffer);
         CHECK(std::holds_alternative<dojio::Ipv4Endpoint>(r->peer));
       });
       sw.fork([&] {
-        auto s = dojio::fiber::send_to(*tx, to_bytes("udp-ping"), peer);
+        auto s = dojio::effio::send_to(*tx, to_bytes("udp-ping"), peer);
         REQUIRE(s.has_value());
         CHECK(s->size == 8);
       });
       CHECK(got == "");
     });
-    static_cast<void>(dojio::fiber::close(*rx));
-    static_cast<void>(dojio::fiber::close(*tx));
+    static_cast<void>(dojio::effio::close(*rx));
+    static_cast<void>(dojio::effio::close(*tx));
     CHECK(got == "udp-ping");
   });
 }
 
-TEST_CASE("fiber::sleep verifies elapsed time and concurrent progress of other fibers") {
+TEST_CASE("effio::sleep verifies elapsed time and concurrent progress of other fibers") {
   run_fiber([&] {
     const auto start = std::chrono::steady_clock::now();
     std::int32_t finished = 0; // root body frame: alive while the children run
-    dojio::fiber::Switch::run([&](dojio::fiber::Switch& sw) {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       sw.fork([&] {
-        auto r = dojio::fiber::sleep(std::chrono::milliseconds(50));
+        auto r = dojio::effio::sleep(std::chrono::milliseconds(50));
         CHECK(r.has_value());
         finished += 1;
       });
       sw.fork([&] {
         // three short sleeps complete while the 50 ms one is still pending
         for (std::int32_t i = 0; i < 3; ++i) {
-          static_cast<void>(dojio::fiber::sleep(std::chrono::milliseconds(5)));
+          static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds(5)));
           finished += 1;
         }
       });
@@ -269,9 +269,9 @@ TEST_CASE("fiber directory listing: open_dir + DirStream matches std::filesystem
     ::close(fd2);
   }
   run_fiber([&] {
-    auto opened = dojio::fiber::open_dir(root);
+    auto opened = dojio::effio::open_dir(root);
     REQUIRE(opened.has_value());
-    dojio::fiber::DirStream stream{std::move(*opened)};
+    dojio::effio::DirStream stream{std::move(*opened)};
     std::vector<std::string> names;
     for (;;) {
       auto entry = stream.next();
@@ -288,7 +288,7 @@ TEST_CASE("fiber directory listing: open_dir + DirStream matches std::filesystem
   std::filesystem::remove_all(root);
 }
 
-TEST_CASE("nested custom effect handler inside fiber::run composes with fiber I/O") {
+TEST_CASE("nested custom effect handler inside effio::run composes with fiber I/O") {
   struct LogEffect {
     std::string message;
     using result_type = void;
@@ -302,25 +302,25 @@ TEST_CASE("nested custom effect handler inside fiber::run composes with fiber I/
   }
   run_fiber([&] {
     std::vector<std::string> log;
-    auto opened = dojio::fiber::open_at(path, O_RDONLY);
+    auto opened = dojio::effio::open_at(path, O_RDONLY);
     REQUIRE(opened.has_value());
     // wrap part of the fiber in a custom deep handler: LogEffect is handled
-    // locally, while fiber::pread delegates to the scheduler's SubmitIoEffect handler
-    dojio::effect::deep::try_with(
+    // locally, while effio::pread delegates to the scheduler's SubmitIoEffect handler
+    dojio::effio::deep::try_with(
         [&] {
-          dojio::effect::perform(LogEffect{"before read"});
-          auto r = dojio::fiber::pread(opened->fd, 0, std::vector<std::byte>(9));
+          dojio::effio::perform(LogEffect{"before read"});
+          auto r = dojio::effio::pread(opened->fd, 0, std::vector<std::byte>(9));
           REQUIRE(r.has_value());
           CHECK(to_string(r->buffer) == "effect+io");
-          dojio::effect::perform(LogEffect{"after read"});
+          dojio::effio::perform(LogEffect{"after read"});
         },
-        dojio::effect::handlers(dojio::effect::on<LogEffect>([&](LogEffect e, auto& k) {
+        dojio::effio::handlers(dojio::effio::on<LogEffect>([&](LogEffect e, auto& k) {
           log.push_back(e.message);
           std::move(k).resume();
         })));
     CHECK(log == std::vector<std::string>({"before read", "after read"}));
-    static_cast<void>(dojio::fiber::close(opened->fd));
-    static_cast<void>(dojio::fiber::unlink_at(path));
+    static_cast<void>(dojio::effio::close(opened->fd));
+    static_cast<void>(dojio::effio::unlink_at(path));
   });
 }
 
@@ -334,9 +334,9 @@ struct PipeReadCtx {
 extern "C" int pipe_read_cb(void* vctx, int step) {
   auto* ctx = static_cast<PipeReadCtx*>(vctx);
   // real fiber I/O performed from inside a C library callback frame
-  return dojio::effect::c_callback_boundary(
+  return dojio::effio::c_callback_boundary(
       [&]() -> int {
-        auto r = dojio::fiber::read(ctx->fd, std::vector<std::byte>(16));
+        auto r = dojio::effio::read(ctx->fd, std::vector<std::byte>(16));
         if (!r.has_value()) {
           return -1;
         }
@@ -351,15 +351,15 @@ extern "C" int pipe_read_cb(void* vctx, int step) {
 TEST_CASE("C library callback performing real fiber I/O suspends and resumes inside the C frame") {
   run_fiber([&] {
     // hoisted to the root body frame so the forked children's captures stay valid
-    auto piped = dojio::fiber::pipe(0);
+    auto piped = dojio::effio::pipe(0);
     REQUIRE(piped.has_value());
     PipeReadCtx ctx{.fd = piped->fds[0]};
 
-    dojio::fiber::Switch::run([&](dojio::fiber::Switch& sw) {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       sw.fork([&] {
         for (std::int32_t i = 0; i < 4; ++i) {
           const std::string chunk = fmt::format("chunk{}", i);
-          auto s = dojio::fiber::write(piped->fds[1], to_bytes(chunk));
+          auto s = dojio::effio::write(piped->fds[1], to_bytes(chunk));
           REQUIRE(s.has_value());
         }
       });
@@ -371,8 +371,8 @@ TEST_CASE("C library callback performing real fiber I/O suspends and resumes ins
       });
       CHECK(ctx.chunks.empty());
     });
-    static_cast<void>(dojio::fiber::close(piped->fds[0]));
-    static_cast<void>(dojio::fiber::close(piped->fds[1]));
+    static_cast<void>(dojio::effio::close(piped->fds[0]));
+    static_cast<void>(dojio::effio::close(piped->fds[1]));
     CHECK(ctx.chunks == std::vector<std::string>({"chunk0", "chunk1", "chunk2", "chunk3"}));
   });
 }

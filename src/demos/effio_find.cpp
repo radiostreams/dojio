@@ -1,6 +1,6 @@
-// demo_find, fiber + algebraic-effects edition: a recursive directory listing driven
-// by a dojio::fiber::FiberScheduler (opendir + readdir through DirStream) wrapped in a
-// dojio::effect::deep::try_with handler.
+// demo_find, effio + algebraic-effects edition: a recursive directory listing driven
+// by a dojio::effio::FiberScheduler (opendir + readdir through DirStream) wrapped in a
+// dojio::effio::deep::try_with handler.
 //
 // Lists every entry under a root directory, depth-first and in order, like find(1).
 // The traversal is plain recursive direct-style code: it performs a custom
@@ -11,7 +11,7 @@
 // That is OCaml 5-style composable effects: the I/O effect and the user effect share
 // one fiber stack.
 //
-// usage: demo_fiber_find [OPTIONS] [PATH]
+// usage: demo_effio_find [OPTIONS] [PATH]
 //   -L, --follow         follow symbolic links that point to directories
 //   --maxdepth N         descend at most N levels (0 lists PATH only)
 //   --type f|d|l         only report regular files (f), directories (d) or symlinks (l)
@@ -96,15 +96,15 @@ dojio::DirEntryType type_of_path(const std::string& path) {
 /// Direct-style recursive traversal of the directory at `dir_path` (which sits at
 /// `depth`). Every discovered entry is emitted through EmitEntryEffect; subdirectories
 /// are recursed into while depth + 1 < max_depth. All I/O goes through the enclosing
-/// FiberScheduler via dojio::fiber::open_dir / DirStream.
+/// FiberScheduler via dojio::effio::open_dir / DirStream.
 void traverse_dir(const std::string& dir_path, std::uint64_t depth, const Options& opts, bool& had_error) {
-  auto opened = dojio::fiber::open_dir(dir_path);
+  auto opened = dojio::effio::open_dir(dir_path);
   if (!opened.has_value()) {
     fmt::print(stderr, "demo_find: {}: {}\n", dir_path, dojio::detail::describe(opened.error()));
     had_error = true;
     return;
   }
-  dojio::fiber::DirStream stream{std::move(*opened), opts.readdir};
+  dojio::effio::DirStream stream{std::move(*opened), opts.readdir};
   for (;;) {
     auto entry = stream.next();
     if (!entry.has_value()) {
@@ -117,7 +117,7 @@ void traverse_dir(const std::string& dir_path, std::uint64_t depth, const Option
     }
     const dojio::DirEntry& e = entry->value();
     std::string full_path = dir_path + "/" + std::string(e.name.data(), e.name.size());
-    dojio::effect::perform(EmitEntryEffect{full_path, e.type});
+    dojio::effio::perform(EmitEntryEffect{full_path, e.type});
     bool descend = (e.type == dojio::DirEntryType::Directory);
     if (!descend && opts.follow && e.type == dojio::DirEntryType::Symlink &&
         type_of_path(full_path) == dojio::DirEntryType::Directory) {
@@ -132,7 +132,7 @@ void traverse_dir(const std::string& dir_path, std::uint64_t depth, const Option
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
-  cxxopts::Options options("demo_fiber_find",
+  cxxopts::Options options("demo_effio_find",
                            "List a directory tree depth-first on a FiberScheduler with a custom algebraic effect.");
   // clang-format off
   options.add_options()
@@ -178,7 +178,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const std::string root = args["path"].as<std::string>();
   bool had_error = false;
 
-  auto run_res = dojio::fiber::run(dojio::fiber::SchedulerOptions{.ring = {.entries = 256}}, [&] {
+  auto run_res = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [&] {
     // the traversal performs EmitEntryEffect, handled right here; the SubmitIoEffect
     // underneath (opendir/readdir) bubbles to the FiberScheduler's handler.
     //
@@ -188,15 +188,15 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
     // few hundred entries). Instead the clause parks the continuation; try_with then
     // returns and the driver loop below resumes the parked continuations one at a
     // time, keeping the C stack depth constant however many entries the tree holds.
-    std::vector<dojio::effect::Continuation<void, void>> pending;
-    dojio::effect::deep::try_with(
+    std::vector<dojio::effio::Continuation<void, void>> pending;
+    dojio::effio::deep::try_with(
         [&] {
-          dojio::effect::perform(EmitEntryEffect{root, type_of_path(root)});
+          dojio::effio::perform(EmitEntryEffect{root, type_of_path(root)});
           if (opts.max_depth > 0) {
             traverse_dir(root, 0, opts, had_error);
           }
         },
-        dojio::effect::handlers(dojio::effect::on<EmitEntryEffect>([&](EmitEntryEffect eff, auto& k) {
+        dojio::effio::handlers(dojio::effio::on<EmitEntryEffect>([&](EmitEntryEffect eff, auto& k) {
           const bool type_ok = !type_filter.set || eff.type == type_filter.type;
           const bool name_ok =
               !has_name_pattern || ::fnmatch(name_pattern.c_str(), basename_of(eff.path).c_str(), 0) == 0;
@@ -207,13 +207,13 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
           pending.push_back(std::move(k));
         })));
     while (!pending.empty()) {
-      dojio::effect::Continuation<void, void> k = std::move(pending.back());
+      dojio::effio::Continuation<void, void> k = std::move(pending.back());
       pending.pop_back();
       std::move(k).resume();
     }
   });
   if (!run_res.has_value()) {
-    fmt::print(stderr, "demo_find: fiber run failed\n");
+    fmt::print(stderr, "demo_find: effio run failed\n");
     return 1;
   }
   return had_error ? 1 : 0;

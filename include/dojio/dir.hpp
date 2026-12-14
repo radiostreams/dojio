@@ -166,7 +166,7 @@ public:
 
   /// Parses the next entry from the unparsed tail of the last getdents64 bulk (no
   /// syscall, no filtering). Returns std::nullopt when the tail is exhausted.
-  /// Used by fiber::DirStream to drain a buffered bulk without suspending.
+  /// Used by effio::DirStream to drain a buffered bulk without suspending.
   [[nodiscard]] DirEntryOpt parse_next_pending() {
     DirEntry entry{};
     if (!detail::parse_dir_entry(filled_span(), cursor_, entry)) {

@@ -31,7 +31,7 @@
 
 #include <dojio/contracts.hpp>
 
-namespace dojio::effect {
+namespace dojio::effio {
 
 namespace detail {
 
@@ -153,4 +153,4 @@ void set_default_stack_size(std::uint64_t bytes) noexcept {
 
 std::uint64_t default_stack_size() noexcept { return detail::context::thread_stack_pool().stack_size(); }
 
-} // namespace dojio::effect
+} // namespace dojio::effio

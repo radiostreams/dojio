@@ -1,16 +1,16 @@
-// Serial vs concurrent file-write demo, fiber edition.
+// Serial vs concurrent file-write demo, effio edition.
 //
 // Creates <base>/test_demo_file_rw/serial/ with 40 files of 16 MiB using classical
 // blocking POSIX open/write/fsync/close, one file after another. Then creates
 // <base>/test_demo_file_rw/async/ with the same 40 files from 40 fibers running on
-// one dojio::fiber::FiberScheduler: every fiber is plain sequential code
+// one dojio::effio::FiberScheduler: every fiber is plain sequential code
 // (open_at -> pwrite -> fsync -> close), suspended transparently on the RingEngine
 // while its operation is in flight — no nested callbacks. Every file is written from
 // its own 16 MiB buffer, the 40 buffers being pre-filled with a deterministic
 // Mersenne twister. The demo reports the wall-clock time of both runs and removes
 // the test directory afterwards.
 //
-// usage: demo_fiber_file_rw [options]  (see --help; positional base_directory is accepted)
+// usage: demo_effio_file_rw [options]  (see --help; positional base_directory is accepted)
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -123,12 +123,12 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
   const auto mode = static_cast<std::uint32_t>(0644);
 
   const auto start = std::chrono::steady_clock::now();
-  auto run_res = dojio::fiber::run(dojio::fiber::SchedulerOptions{.ring = {.entries = 256}}, [&] {
-    dojio::fiber::Switch::run([&](dojio::fiber::Switch& sw) {
+  auto run_res = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       for (std::int32_t i = 0; i < k_file_count; ++i) {
         const std::string path = (directory / file_name(i)).string();
         sw.fork([&, i, path, payload = std::move(buffers[static_cast<std::size_t>(i)])]() mutable {
-          auto opened = dojio::fiber::open_at(path, flags, mode);
+          auto opened = dojio::effio::open_at(path, flags, mode);
           if (!opened.has_value()) {
             counters.failed += 1;
             fmt::print(stderr, "async: open file {}: {}\n", i, std::get<dojio::IoError>(opened.error()).message());
@@ -136,23 +136,23 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
           }
           const dojio::FileDescriptor fd = opened->fd;
 
-          auto written = dojio::fiber::pwrite(fd, 0, std::move(payload));
+          auto written = dojio::effio::pwrite(fd, 0, std::move(payload));
           if (!written.has_value() || written->size != k_file_size) {
             counters.failed += 1;
             fmt::print(stderr, "async: write file {}\n", i);
-            static_cast<void>(dojio::fiber::close(fd));
+            static_cast<void>(dojio::effio::close(fd));
             return;
           }
 
-          auto synced = dojio::fiber::fsync(fd);
+          auto synced = dojio::effio::fsync(fd);
           if (!synced.has_value()) {
             counters.failed += 1;
             fmt::print(stderr, "async: fsync file {}\n", i);
-            static_cast<void>(dojio::fiber::close(fd));
+            static_cast<void>(dojio::effio::close(fd));
             return;
           }
 
-          auto closed = dojio::fiber::close(fd);
+          auto closed = dojio::effio::close(fd);
           if (!closed.has_value()) {
             counters.failed += 1;
             return;
@@ -174,7 +174,7 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
-  cxxopts::Options options("demo_fiber_file_rw",
+  cxxopts::Options options("demo_effio_file_rw",
                            "Blocking POSIX file writes versus concurrent fiber writes of 40 files.");
   // clang-format off
   options.add_options()
@@ -215,7 +215,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
     fill_random(buffer, rng);
   }
 
-  fmt::print("dojio file write demo (fiber)\n");
+  fmt::print("dojio file write demo (effio)\n");
   fmt::print("  base directory: {}\n", root.string());
   fmt::print("  payload: {} files x {} MiB from {} random buffers\n", k_file_count, k_file_size / (1024ULL * 1024ULL),
              k_file_count);

@@ -236,23 +236,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     )
 endif()
 
-# fiber copies of the four demos (dojio::fiber / dojio::effect rewrites), Linux-only
+# effio copies of the four demos (dojio::effio rewrites), Linux-only
 # because they need a working io_uring RingEngine
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    dojio_add_demo(demo_fiber_file_rw
-        SOURCES "demos/fiber_file_rw.cpp"
+    dojio_add_demo(demo_effio_file_rw
+        SOURCES "demos/effio_file_rw.cpp"
         LIBS dojio fmt::fmt
     )
-    dojio_add_demo(demo_fiber_udp_pingpong
-        SOURCES "demos/fiber_udp_pingpong.cpp"
+    dojio_add_demo(demo_effio_udp_pingpong
+        SOURCES "demos/effio_udp_pingpong.cpp"
         LIBS dojio fmt::fmt
     )
-    dojio_add_demo(demo_fiber_tcp_hello
-        SOURCES "demos/fiber_tcp_hello.cpp"
+    dojio_add_demo(demo_effio_tcp_hello
+        SOURCES "demos/effio_tcp_hello.cpp"
         LIBS dojio fmt::fmt
     )
-    dojio_add_demo(demo_fiber_find
-        SOURCES "demos/fiber_find.cpp"
+    dojio_add_demo(demo_effio_find
+        SOURCES "demos/effio_find.cpp"
         LIBS dojio fmt::fmt
     )
 endif()
@@ -265,17 +265,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME demo_tcp_hello_test COMMAND demo_tcp_hello 2 500 42123)
     add_test(NAME demo_file_rw_test COMMAND demo_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME demo_find_test COMMAND demo_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
-    # fiber copies (distinct port for the fiber TCP demo)
-    add_test(NAME demo_fiber_udp_pingpong_test COMMAND demo_fiber_udp_pingpong 200 64)
-    add_test(NAME demo_fiber_tcp_hello_test COMMAND demo_fiber_tcp_hello 2 500 42124)
-    add_test(NAME demo_fiber_file_rw_test COMMAND demo_fiber_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
-    add_test(NAME demo_fiber_find_test COMMAND demo_fiber_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
+    # effio copies (distinct port for the effio TCP demo)
+    add_test(NAME demo_effio_udp_pingpong_test COMMAND demo_effio_udp_pingpong 200 64)
+    add_test(NAME demo_effio_tcp_hello_test COMMAND demo_effio_tcp_hello 2 500 42124)
+    add_test(NAME demo_effio_file_rw_test COMMAND demo_effio_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
+    add_test(NAME demo_effio_find_test COMMAND demo_effio_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
 
     # the demos use fixed ports and write large files: keep them from running
     # concurrently with each other or with a parallel `ctest -j`
     set_tests_properties(
         demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test demo_find_test
-        demo_fiber_udp_pingpong_test demo_fiber_tcp_hello_test demo_fiber_file_rw_test demo_fiber_find_test
+        demo_effio_udp_pingpong_test demo_effio_tcp_hello_test demo_effio_file_rw_test demo_effio_find_test
         PROPERTIES
             LABELS "demo"
             RUN_SERIAL TRUE

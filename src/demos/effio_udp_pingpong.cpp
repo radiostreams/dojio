@@ -1,5 +1,5 @@
-// UDP ping-pong demo, fiber edition: two UDP sockets on 127.0.0.1 exchange datagrams
-// through a single dojio::fiber::FiberScheduler. Each datagram goes client -> server
+// UDP ping-pong demo, effio edition: two UDP sockets on 127.0.0.1 exchange datagrams
+// through a single dojio::effio::FiberScheduler. Each datagram goes client -> server
 // -> client; the demo reports the round-trip latency distribution.
 //
 // `window` datagrams are kept in flight per side so the round-trip latency is
@@ -12,7 +12,7 @@
 // frontier. Once all `iterations` replies are recorded, the root fiber cancels the
 // switch, which cancels the idle echo fibers' pending recv operations cleanly.
 //
-// usage: demo_fiber_udp_pingpong [options]  (see --help; positional iterations/payload_size are accepted)
+// usage: demo_effio_udp_pingpong [options]  (see --help; positional iterations/payload_size are accepted)
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -60,7 +60,7 @@ struct BoundAddress {
 };
 
 /// Creates a UDP socket and binds it on an ephemeral loopback port through the
-/// scheduler (fiber::bind); fills bound with the endpoint the kernel assigned.
+/// scheduler (effio::bind); fills bound with the endpoint the kernel assigned.
 std::int32_t make_udp_socket(dojio::AddressFamily family, bool ipv6, BoundAddress& bound) {
   const std::int32_t fd =
       dojio::result_or_fail(dojio::create_socket(family, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
@@ -68,8 +68,8 @@ std::int32_t make_udp_socket(dojio::AddressFamily family, bool ipv6, BoundAddres
                             "socket")
           .value();
   const dojio::FileDescriptor dfd{fd};
-  auto bound_res = ipv6 ? dojio::fiber::bind(dfd, dojio::Ipv6Endpoint::loopback(0))
-                        : dojio::fiber::bind(dfd, dojio::Ipv4Endpoint::loopback(0));
+  auto bound_res = ipv6 ? dojio::effio::bind(dfd, dojio::Ipv6Endpoint::loopback(0))
+                        : dojio::effio::bind(dfd, dojio::Ipv4Endpoint::loopback(0));
   dojio::result_or_fail(std::move(bound_res), "bind");
   bound.length = sizeof(bound.storage);
   if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound.storage), &bound.length) != 0) {
@@ -82,7 +82,7 @@ std::int32_t make_udp_socket(dojio::AddressFamily family, bool ipv6, BoundAddres
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
-  cxxopts::Options options("demo_fiber_udp_pingpong",
+  cxxopts::Options options("demo_effio_udp_pingpong",
                            "Two UDP sockets on the loopback interface exchange datagrams through one FiberScheduler.");
   // clang-format off
   options.add_options()
@@ -128,7 +128,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   std::int32_t a = -1;
   std::int32_t b = -1;
   const auto t_start = std::chrono::steady_clock::now();
-  auto run_res = dojio::fiber::run(dojio::fiber::SchedulerOptions{.ring = {.entries = 1024, .sqpoll = sqpoll}}, [&] {
+  auto run_res = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 1024, .sqpoll = sqpoll}}, [&] {
     BoundAddress addr_a{};
     BoundAddress addr_b{};
     a = make_udp_socket(family, ipv6, addr_a);
@@ -140,13 +140,13 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
       std::exit(1);
     }
 
-    dojio::fiber::Switch::run([&](dojio::fiber::Switch& sw) {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
       // echo side: `window` fibers looping recv -> send on b until cancelled
       for (std::int32_t i = 0; i < window; ++i) {
         sw.fork([&, fd = dojio::FileDescriptor{b}] {
           Bytes buf(static_cast<std::size_t>(payload_size));
           while (!sw.is_cancelled()) {
-            auto recvd = dojio::fiber::recv(fd, std::move(buf));
+            auto recvd = dojio::effio::recv(fd, std::move(buf));
             if (!recvd.has_value() || recvd->size != payload_size) {
               if (!sw.is_cancelled()) {
                 counters.failed += 1;
@@ -154,7 +154,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
               return;
             }
             buf = std::move(recvd->buffer);
-            auto sent = dojio::fiber::send(fd, std::move(buf));
+            auto sent = dojio::effio::send(fd, std::move(buf));
             if (!sent.has_value() || sent->size != payload_size) {
               if (!sw.is_cancelled()) {
                 counters.failed += 1;
@@ -176,13 +176,13 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
             counters.started += 1;
             counters.send_times[static_cast<std::size_t>(seq)] = std::chrono::steady_clock::now();
             std::memcpy(buf.data(), &seq, sizeof(seq));
-            auto sent = dojio::fiber::send(fd, std::move(buf));
+            auto sent = dojio::effio::send(fd, std::move(buf));
             if (!sent.has_value() || sent->size != payload_size) {
               counters.failed += 1;
               return;
             }
             buf = std::move(sent->buffer);
-            auto recvd = dojio::fiber::recv(fd, std::move(buf));
+            auto recvd = dojio::effio::recv(fd, std::move(buf));
             if (!recvd.has_value() || recvd->size != payload_size) {
               counters.failed += 1;
               return;
@@ -201,7 +201,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
       }
       // root fiber: wait until every reply arrived, then cancel the idle echo fibers
       while (counters.completed < iterations && counters.failed == 0) {
-        dojio::fiber::yield();
+        dojio::effio::yield();
       }
       sw.cancel();
     });
@@ -231,7 +231,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const double avg = static_cast<double>(std::accumulate(latencies_ns.begin(), latencies_ns.end(), std::int64_t{0})) /
                      static_cast<double>(lat_count);
 
-  fmt::print("dojio fiber UDP ping-pong: {} round trips, payload {} bytes, window {} (sqpoll {})\n", counters.completed,
+  fmt::print("dojio effio UDP ping-pong: {} round trips, payload {} bytes, window {} (sqpoll {})\n", counters.completed,
              payload_size, window, sqpoll ? "on" : "off");
   fmt::print("  round-trip latency (us): min {:.3f}  avg {:.3f}  p50 {:.3f}  p99 {:.3f}  max {:.3f}\n",
              static_cast<double>(min) / 1e3, avg / 1e3, static_cast<double>(p50) / 1e3, static_cast<double>(p99) / 1e3,

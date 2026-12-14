@@ -96,15 +96,15 @@ int main() {
   });
 
   // benchmark 2: perform(YieldEffect) + resume() round-trip through a deep handler
-  bench.run("effect::perform + Continuation::resume round-trip", [&] {
+  bench.run("effio::perform + Continuation::resume round-trip", [&] {
     std::uint64_t sum = 0;
     for (std::uint64_t i = 0; i < 10000; ++i) {
-      dojio::effect::deep::try_with(
+      dojio::effio::deep::try_with(
           [&] {
-            dojio::effect::perform(YieldEffect{});
+            dojio::effio::perform(YieldEffect{});
             sum += 1;
           },
-          dojio::effect::handlers(dojio::effect::on<YieldEffect>([](YieldEffect, auto& k) { std::move(k).resume(); })));
+          dojio::effio::handlers(dojio::effio::on<YieldEffect>([](YieldEffect, auto& k) { std::move(k).resume(); })));
     }
     ankerl::nanobench::doNotOptimizeAway(sum);
   });

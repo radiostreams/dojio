@@ -30,8 +30,8 @@
 #pragma once
 
 // Structured concurrency & direct-style I/O on top of dojio::RingEngine and
-// dojio::effect (OCaml Eio-style). Write sequential C++ code inside a fiber:
-// fiber::pread / fiber::recv / fiber::sleep ... suspend the fiber transparently
+// dojio::effio (OCaml Eio-style). Write sequential C++ code inside a fiber:
+// effio::pread / effio::recv / effio::sleep ... suspend the fiber transparently
 // onto the RingEngine and resume it when the CQE arrives — no callback nesting.
 
 #include <sys/stat.h> // struct stat, used by fstat/ReadDirOp results below
@@ -65,7 +65,7 @@
 #include <dojio/socket.hpp>
 #include <dojio/timer.hpp>
 
-namespace dojio::fiber {
+namespace dojio::effio {
 
 /// Generational identifier of a live fiber inside a FiberScheduler.
 struct FiberId {
@@ -136,7 +136,7 @@ class FiberScheduler;
 
 namespace detail {
 
-/// The fiber scheduler currently driving this thread (set by fiber::run).
+/// The fiber scheduler currently driving this thread (set by effio::run).
 [[nodiscard]] FiberScheduler* current_scheduler() noexcept;
 void set_current_scheduler(FiberScheduler* sched) noexcept;
 
@@ -164,8 +164,8 @@ template <typename Fn> struct FiberBody final : FiberBodyBase {
 struct FiberNode {
   FiberId id{};
   FiberState state = FiberState::Ready;
-  effect::Continuation<void, void> continuation{};         ///< parked on Yield / SubmitIo
-  effect::Continuation<bool, void> suspend_continuation{}; ///< parked on SuspendEffect
+  effio::Continuation<void, void> continuation{};         ///< parked on Yield / SubmitIo
+  effio::Continuation<bool, void> suspend_continuation{}; ///< parked on SuspendEffect
   OperationId pending_op = k_invalid_operation_id;
   Switch* owner_switch = nullptr;
   Switch* current_switch = nullptr; ///< innermost Switch on this fiber's control stack (saved/restored on suspend)
@@ -197,7 +197,7 @@ public:
   template <typename Fn> auto run_root(Fn&& fn) -> std::invoke_result_t<std::decay_t<Fn>&> {
     using R = std::invoke_result_t<std::decay_t<Fn>&>;
     detail::set_current_scheduler(this);
-    effect::detail::OptionalSlot<R> result;
+    effio::detail::OptionalSlot<R> result;
     auto wrapped = [&result, fn = std::forward<Fn>(fn)]() mutable {
       if constexpr (std::is_void_v<R>) {
         std::invoke(fn);
@@ -267,9 +267,9 @@ private:
   void erase_node(FiberId id) noexcept;
 
   // effect handler clauses (installed around every fiber body)
-  void park_yield(effect::Continuation<void, void> k);
-  void park_io(SubmitIoEffect eff, effect::Continuation<void, void> k);
-  void park_suspend(SuspendEffect eff, effect::Continuation<bool, void> k);
+  void park_yield(effio::Continuation<void, void> k);
+  void park_io(SubmitIoEffect eff, effio::Continuation<void, void> k);
+  void park_suspend(SuspendEffect eff, effio::Continuation<bool, void> k);
 
   static void wake_io_trampoline(void* sched, FiberId fid) noexcept {
     static_cast<FiberScheduler*>(sched)->wake_io(fid);
@@ -339,7 +339,7 @@ template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::resu
     });
   };
 
-  effect::perform(SubmitIoEffect{submit_fn, &op, &result_slot});
+  effio::perform(SubmitIoEffect{submit_fn, &op, &result_slot});
   enforce_invariant(result_slot.has_value());
   return std::move(*result_slot);
 }
@@ -364,13 +364,13 @@ template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::resu
       wake_fn(sched, fid);
     });
   };
-  effect::perform(SubmitIoEffect{submit_fn, &timer, &result_slot});
+  effio::perform(SubmitIoEffect{submit_fn, &timer, &result_slot});
   enforce_invariant(result_slot.has_value());
   return std::move(*result_slot);
 }
 
 /// Cooperatively yields execution to the back of the ready queue.
-inline void yield() { effect::perform(YieldEffect{}); }
+inline void yield() { effio::perform(YieldEffect{}); }
 
 // --- Direct-style wrappers for all Dojio operations ---
 
@@ -471,7 +471,7 @@ public:
       DirStreamFetch fetch{this, std::nullopt};
       ReadDirOp op = dojio::readdir(std::move(handle_), options_, resource_);
       handle_ = DirHandle{};
-      effect::perform(SubmitIoEffect{k_dir_submit_fn, &op, &fetch});
+      effio::perform(SubmitIoEffect{k_dir_submit_fn, &op, &fetch});
       enforce_invariant(fetch.out.has_value());
       Result<DirEntryOpt>& out = *fetch.out;
       if (!out.has_value()) {
@@ -553,7 +553,7 @@ public:
     if (prev != nullptr) {
       prev->child_switches_.push_back(&sw);
     }
-    effect::detail::OptionalSlot<R> result;
+    effio::detail::OptionalSlot<R> result;
     std::exception_ptr err;
     try {
       if constexpr (std::is_void_v<R>) {
@@ -636,7 +636,7 @@ private:
   /// Parks the current fiber until every child finished.
   void wait_children() {
     while (active_children_ > 0) {
-      static_cast<void>(effect::perform(SuspendEffect{&register_done_waiter, this}));
+      static_cast<void>(effio::perform(SuspendEffect{&register_done_waiter, this}));
     }
   }
 
@@ -711,7 +711,7 @@ public:
     if (resolved_) {
       return value_;
     }
-    const bool cancelled = effect::perform(SuspendEffect{&register_waiter, this});
+    const bool cancelled = effio::perform(SuspendEffect{&register_waiter, this});
     if (cancelled) {
       return tl::unexpected(Cancelled{});
     }
@@ -755,7 +755,7 @@ public:
     if (resolved_) {
       return {};
     }
-    const bool cancelled = effect::perform(SuspendEffect{&register_waiter, this});
+    const bool cancelled = effio::perform(SuspendEffect{&register_waiter, this});
     if (cancelled) {
       return tl::unexpected(Cancelled{});
     }
@@ -791,7 +791,7 @@ public:
         wake_one(recv_waiters_);
         return {};
       }
-      const bool cancelled = effect::perform(SuspendEffect{&register_send, this});
+      const bool cancelled = effio::perform(SuspendEffect{&register_send, this});
       if (cancelled) {
         return tl::unexpected(Cancelled{});
       }
@@ -808,7 +808,7 @@ public:
         wake_one(send_waiters_);
         return value;
       }
-      const bool cancelled = effect::perform(SuspendEffect{&register_recv, this});
+      const bool cancelled = effio::perform(SuspendEffect{&register_recv, this});
       if (cancelled) {
         return tl::unexpected(Cancelled{});
       }
@@ -860,7 +860,7 @@ public:
 
   Result<void> acquire() {
     while (count_ == 0) {
-      const bool cancelled = effect::perform(SuspendEffect{&register_waiter, this});
+      const bool cancelled = effio::perform(SuspendEffect{&register_waiter, this});
       if (cancelled) {
         return tl::unexpected(Cancelled{});
       }
@@ -952,8 +952,8 @@ auto both(FnA&& fn_a,
   using RB = std::invoke_result_t<std::decay_t<FnB>&>;
   // the result slots live in this frame (alive until Switch::run returns, i.e. after
   // wait_children); locals of the Switch::run callback would dangle in the children
-  effect::detail::OptionalSlot<RA> ra;
-  effect::detail::OptionalSlot<RB> rb;
+  effio::detail::OptionalSlot<RA> ra;
+  effio::detail::OptionalSlot<RB> rb;
   Switch::run([&](Switch& sw) {
     sw.fork([&] {
       if constexpr (!std::is_void_v<RA>) {
@@ -1016,4 +1016,4 @@ auto with_timeout(Timer::Duration duration, Fn&& fn) -> Result<std::invoke_resul
   return std::move(*r);
 }
 
-} // namespace dojio::fiber
+} // namespace dojio::effio
