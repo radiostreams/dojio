@@ -107,6 +107,8 @@ using DirEntryOpt = std::optional<DirEntry>;
 /// std::nullopt once the walk is complete.
 using DirRecursiveEntryOpt = std::optional<DirEntry>;
 
+class DirHandle;
+
 namespace detail {
 
 // Defined below: the multi-shot action backing readdir. Forward declared so DirHandle
@@ -117,6 +119,13 @@ template <typename Callback> class ReaddirAction;
 /// header does not expose the directory descriptor, the getdents64(2) scratch buffer or
 /// the parse position.
 struct DirHandleImpl;
+
+/// Fills the directory handle buffer with one blocking getdents64(2) bulk, sizing it
+/// for up to `entries` records (a bulk already pending is kept and returned as is).
+/// Returns the number of bytes held by the bulk (0 at end of directory) or a negated
+/// errno. Implemented in the library (src/dojio/dir.cpp); shared by the asynchronous
+/// ReaddirAction and the synchronous dojio::blocking::readdir path.
+std::int32_t fetch_dir_bulk(DirHandle& handle, std::uint64_t entries, std::pmr::memory_resource* resource);
 
 /// getdents64(2) wrapper, implemented in the library (src/dojio/dir.cpp). Returns
 /// the number of bytes read (positive), 0 at end of directory, or a negated errno.
@@ -163,20 +172,27 @@ public:
   [[nodiscard]] bool valid() const noexcept;
   /// The wrapped directory descriptor.
   [[nodiscard]] FileDescriptor fd() const noexcept;
+  /// True when the last bulk still holds entries that have not been yielded (the entry
+  /// at the parse cursor included, so a paused listing reports true).
+  [[nodiscard]] bool has_pending_entries() const noexcept;
 
   /// Parses the next entry from the unparsed tail of the last getdents64 bulk (no
   /// syscall, no filtering). Returns std::nullopt when the tail is exhausted.
   /// Used by effio::DirStream to drain a buffered bulk without suspending.
   [[nodiscard]] DirEntryOpt parse_next_pending() {
     DirEntry entry{};
-    if (!detail::parse_dir_entry(filled_span(), cursor_, entry)) {
+    std::uint64_t cursor = this->cursor();
+    if (!detail::parse_dir_entry(filled_span(), cursor, entry)) {
       return std::nullopt;
     }
+    set_cursor(cursor);
     return DirEntryOpt(entry);
   }
 
 private:
   template <typename Callback> friend class detail::ReaddirAction;
+  friend std::int32_t detail::fetch_dir_bulk(DirHandle& handle, std::uint64_t entries,
+                                             std::pmr::memory_resource* resource);
 
   /// Allocates (or reuses) the getdents64 buffer for a bulk of up to `entries`
   /// records. Keeps the pending tail when one is present, so a paused listing
@@ -319,7 +335,9 @@ public:
 
   [[nodiscard]] bool is_inline() const override { return true; }
 
-  std::int32_t execute_inline() override { return op_.handle.execute_readdir(); }
+  std::int32_t execute_inline() override {
+    return detail::fetch_dir_bulk(op_.handle, op_.options.bulk_size, op_.resource);
+  }
 
   void fill(Sqe&) override { unreachable(); }
 

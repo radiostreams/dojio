@@ -503,8 +503,17 @@ private:
     return engine.submit(std::move(*op),
                          [fetch, wake_fn, sched, fid](RingEngine&, ReadDirOp::result r) -> OperationAction {
                            if (r.has_value()) {
+                             const bool delivered_entry = r->item.has_value();
                              fetch->stream->handle_ = std::move(r->handle);
                              fetch->out.emplace(Result<DirEntryOpt>(std::move(r->item)));
+                             if (delivered_entry) {
+                               // The async readdir action stops on the entry it just delivered
+                               // and leaves the handle's cursor on it (the paused/resumed
+                               // re-delivery semantics). Consume that entry here so the next
+                               // drain resumes on the following one instead of yielding it
+                               // a second time.
+                               static_cast<void>(fetch->stream->handle_.parse_next_pending());
+                             }
                            } else {
                              fetch->out.emplace(Result<DirEntryOpt>(tl::unexpected(r.error())));
                            }

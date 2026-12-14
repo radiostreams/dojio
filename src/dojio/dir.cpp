@@ -98,6 +98,8 @@ bool DirHandle::valid() const noexcept { return static_cast<bool>(impl_); }
 
 FileDescriptor DirHandle::fd() const noexcept { return impl_ ? impl_->fd : FileDescriptor{}; }
 
+bool DirHandle::has_pending_entries() const noexcept { return impl_ && impl_->cursor < impl_->filled; }
+
 void DirHandle::reserve_buffer(std::uint64_t entries, std::pmr::memory_resource* resource) {
   if (!impl_ || impl_->cursor < impl_->filled) {
     return;
@@ -150,6 +152,14 @@ std::span<const std::byte> DirHandle::filled_span() const noexcept {
 }
 
 namespace detail {
+
+std::int32_t fetch_dir_bulk(DirHandle& handle, std::uint64_t entries, std::pmr::memory_resource* resource) {
+  // reserve_buffer keeps a bulk already pending (and otherwise sizes the scratch buffer
+  // for `entries` records); execute_readdir then hands the pending bytes back without a
+  // syscall, or runs getdents64(2) into the freshly reserved buffer.
+  handle.reserve_buffer(entries, resource);
+  return handle.execute_readdir();
+}
 
 namespace {
 

@@ -33,6 +33,7 @@
 
 #include <dojio/action.hpp>
 #include <dojio/atomic_shared_value.hpp>
+#include <dojio/blocking.hpp>
 #include <dojio/buffer.hpp>
 #include <dojio/composite_operations.hpp>
 #include <dojio/contracts.hpp>
