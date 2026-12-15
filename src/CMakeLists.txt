@@ -283,7 +283,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME demo_tcp_hello_test COMMAND demo_tcp_hello 2 500 42123)
     add_test(NAME demo_file_rw_test COMMAND demo_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME demo_find_test COMMAND demo_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
-    add_test(NAME demo_sha256_test COMMAND demo_sha256 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    # Cap the worker count and the registered chunk pool explicitly: the demo otherwise
+    # sizes both from the detected core count, which asks for hundreds of MiB of pinned
+    # fixed buffers on a many-core CI runner and can fail the pool allocation.
+    add_test(NAME demo_sha256_test COMMAND demo_sha256 --jobs 2 --pool-size 4 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     # effio copies (distinct port for the effio TCP demo)
     add_test(NAME demo_effio_udp_pingpong_test COMMAND demo_effio_udp_pingpong 200 64)
     add_test(NAME demo_effio_tcp_hello_test COMMAND demo_effio_tcp_hello 2 500 42124)

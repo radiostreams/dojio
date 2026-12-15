@@ -27,8 +27,9 @@
 // the final performance report go to stderr, so stdout stays machine-readable.
 //
 // usage: demo_sha256 [OPTIONS] [PATH]
-//   -j, --jobs N    maximum number of checksum worker threads (default: all cores)
-//   -h, --help      print this help and exit
+//   -j, --jobs N       maximum number of checksum worker threads (default: all cores)
+//   -p, --pool-size N  registered chunk pool capacity in MiB (default: scaled to jobs)
+//   -h, --help         print this help and exit
 
 #include "sha256.hpp"
 
@@ -544,6 +545,18 @@ void resume_traversal_if_paused(dojio::RingEngine& engine, DemoStateValue state)
   return static_cast<std::uint32_t>(capped);
 }
 
+/// Parses a registered pool capacity (chunk count). Clamped to a minimum of two chunks
+/// (the double buffering the pipeline relies on) and to the io_uring fixed-buffer index
+/// range, so that an explicit --pool-size can never trip a precondition.
+[[nodiscard]] std::uint32_t parse_pool_size(std::uint64_t value) {
+  constexpr std::uint64_t k_min_pool_chunks = 2;
+  constexpr std::uint64_t k_max_pool_chunks = std::numeric_limits<std::uint16_t>::max();
+  if (value < k_min_pool_chunks) {
+    return static_cast<std::uint32_t>(k_min_pool_chunks);
+  }
+  return static_cast<std::uint32_t>(value > k_max_pool_chunks ? k_max_pool_chunks : value);
+}
+
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
@@ -552,6 +565,8 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   // clang-format off
   options.add_options()
       ("j,jobs", "Maximum number of checksum worker threads (default: all cores)", cxxopts::value<std::uint64_t>(), "N")
+      ("p,pool-size", "Registered chunk pool capacity in MiB (default: scaled to jobs)",
+       cxxopts::value<std::uint64_t>(), "N")
       ("path", "Root directory to checksum", cxxopts::value<std::string>()->default_value("."), "PATH")
       ("h,help", "Print this help and exit");
   // clang-format on
@@ -577,9 +592,13 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const std::uint32_t jobs = args.count("jobs") != 0 ? parse_jobs(args["jobs"].as<std::uint64_t>(), cores) : cores;
   // Scale open-file concurrency with worker count, and size the registered chunk pool so
   // every active file can double-buffer I/O against hashing while lone large files
-  // saturate read-ahead up to k_max_file_readahead.
+  // saturate read-ahead up to k_max_file_readahead. An explicit --pool-size overrides the
+  // job-scaled default, which lets constrained environments (CI, low memlock) bound the
+  // pool independently of the worker count.
   const std::uint32_t max_in_flight = jobs * 2U;
-  const std::uint32_t pool_capacity = std::max<std::uint32_t>(max_in_flight * 2U, k_max_file_readahead * 2U);
+  const std::uint32_t pool_capacity = args.count("pool-size") != 0
+                                          ? parse_pool_size(args["pool-size"].as<std::uint64_t>())
+                                          : std::max<std::uint32_t>(max_in_flight * 2U, k_max_file_readahead * 2U);
 
   const std::string root = args["path"].as<std::string>();
 
