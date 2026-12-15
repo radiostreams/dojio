@@ -288,6 +288,44 @@ TEST_CASE("fiber directory listing: open_dir + DirStream matches std::filesystem
   std::filesystem::remove_all(root);
 }
 
+TEST_CASE("fiber directory listing: opendir_generator matches std::filesystem") {
+  const std::string root = make_tmp_path("opendir_generator");
+  REQUIRE(std::filesystem::create_directories(root + "/sub"));
+  {
+    const std::int32_t fd = ::open((root + "/a.txt").c_str(), O_CREAT | O_WRONLY, 0644);
+    REQUIRE(fd >= 0);
+    ::close(fd);
+    const std::int32_t fd2 = ::open((root + "/sub/b.txt").c_str(), O_CREAT | O_WRONLY, 0644);
+    REQUIRE(fd2 >= 0);
+    ::close(fd2);
+  }
+  run_fiber([&] {
+    auto opened = dojio::effio::opendir_generator(root);
+    REQUIRE(opened.has_value());
+    std::vector<std::string> names;
+    for (const dojio::effio::DirEntryItem& item : *opened) {
+      REQUIRE(item.entry.has_value());
+      names.emplace_back(item.entry->name.data(), item.entry->name.size());
+    }
+    std::sort(names.begin(), names.end());
+    CHECK(names == std::vector<std::string>({"a.txt", "sub"}));
+
+    auto missing = dojio::effio::opendir_generator(root + "/does-not-exist");
+    CHECK_FALSE(missing.has_value());
+
+    auto early = dojio::effio::opendir_generator(root);
+    REQUIRE(early.has_value());
+    std::int32_t count = 0;
+    for (const dojio::effio::DirEntryItem& item : *early) {
+      REQUIRE(item.entry.has_value());
+      count += 1;
+      break;
+    }
+    CHECK(count == 1);
+  });
+  std::filesystem::remove_all(root);
+}
+
 TEST_CASE("nested custom effect handler inside effio::run composes with fiber I/O") {
   struct LogEffect {
     std::string message;

@@ -59,6 +59,7 @@
 #include <dojio/effect.hpp>
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
+#include <dojio/generator.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
@@ -538,6 +539,63 @@ private:
   std::pmr::memory_resource* resource_ = std::pmr::new_delete_resource();
   bool end_of_dir_ = false;
 };
+
+/// Effect payload yielded by effio::opendir_generator: either one directory entry
+/// or the ErrorCode that stopped the listing. As with DirEntry, entry->name is a view
+/// into the directory buffer and is valid only until the generator is advanced.
+struct DirEntryItem {
+  Result<DirEntry> entry;
+  using result_type = void;
+};
+
+/// Single-pass generator over the entries of one directory.
+using DirEntryGenerator = Generator<DirEntryItem>;
+
+namespace detail {
+
+inline DirEntryGenerator make_opendir_generator(DirHandle handle, ReaddirOptions options,
+                                                std::pmr::memory_resource* resource) {
+  return DirEntryGenerator([handle = std::move(handle), options, resource]() mutable {
+    DirStream stream{std::move(handle), options, resource};
+    for (;;) {
+      Result<DirEntryOpt> next = stream.next();
+      if (!next.has_value()) {
+        effio::perform(DirEntryItem{Result<DirEntry>(tl::unexpected(next.error()))});
+        return;
+      }
+      if (!next->has_value()) {
+        return;
+      }
+      effio::perform(DirEntryItem{Result<DirEntry>(next->value())});
+    }
+  });
+}
+
+} // namespace detail
+
+/// Opens a directory and returns a lazy generator over its entries. Open errors are
+/// returned directly in the Result; readdir errors are emitted as a final generated
+/// item whose Result is unexpected. The action is started lazily on begin().
+inline Result<DirEntryGenerator>
+opendir_generator(std::string_view path, ReaddirOptions options = {},
+                  std::pmr::memory_resource* resource = std::pmr::new_delete_resource()) {
+  Result<DirHandle> opened = open_dir(path);
+  if (!opened.has_value()) {
+    return tl::unexpected(opened.error());
+  }
+  return detail::make_opendir_generator(std::move(*opened), options, resource);
+}
+
+/// Descriptor-relative overload of opendir_generator (openat(2) semantics).
+inline Result<DirEntryGenerator>
+opendir_generator(FileDescriptor parent, std::string_view path, ReaddirOptions options = {},
+                  std::pmr::memory_resource* resource = std::pmr::new_delete_resource()) {
+  Result<DirHandle> opened = open_dir(parent, path);
+  if (!opened.has_value()) {
+    return tl::unexpected(opened.error());
+  }
+  return detail::make_opendir_generator(std::move(*opened), options, resource);
+}
 #endif // defined(__linux__)
 
 // --- Structured concurrency (Phase 4) ---
