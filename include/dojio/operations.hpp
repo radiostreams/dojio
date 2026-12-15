@@ -155,6 +155,12 @@ inline constexpr std::uint64_t k_pipe_fd_count = 2;
 /// read end, index 1 the write end.
 using PipeBuffer = std::array<FileDescriptor, k_pipe_fd_count>;
 
+// the kernel writes raw C ints into the pipe buffer: FileDescriptor must be layout
+// compatible with std::int32_t
+static_assert(sizeof(FileDescriptor) == sizeof(std::int32_t));
+static_assert(alignof(FileDescriptor) == alignof(std::int32_t));
+static_assert(std::is_trivially_copyable_v<FileDescriptor>);
+
 /// Result value of a PipeOp: the two descriptors of the pipe.
 struct PipeResult {
   PipeBuffer fds;

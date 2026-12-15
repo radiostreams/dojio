@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <optional>
@@ -11,7 +13,7 @@
 #include <utility>
 #include <vector>
 
-#include <dojio/mpmc_queue.hpp>
+#include <dojio/multi_mailbox.hpp>
 
 namespace {
 
@@ -19,15 +21,19 @@ using EnqueueResult = tl::expected<void, dojio::QueueError>;
 using ItemResult = tl::expected<std::uint64_t, dojio::QueueError>;
 using TryItemResult = tl::expected<std::optional<std::uint64_t>, dojio::QueueError>;
 
-/// Creates the queue ends and returns them once, caller-owned.
+/// Keeps the mailbox handle and its two views alive for the duration of a test.
 struct QueueEnds {
-  dojio::MpmcSender<std::uint64_t> sender;
-  dojio::MpmcReceiver<std::uint64_t> receiver;
+  dojio::MultiMailBox<std::uint64_t> mailbox;
+  dojio::MultiMailBoxSender<std::uint64_t> sender;
+  dojio::MultiMailBoxReceiver<std::uint64_t> receiver;
 };
 
 QueueEnds make_queue(std::uint64_t max_items) {
-  auto ends = dojio::make_mpmc_queue<std::uint64_t>(dojio::MpmcQueueOptions{.max_items = max_items});
-  return QueueEnds{ends.first, ends.second};
+  dojio::MultiMailBox<std::uint64_t> mailbox =
+      dojio::make_multi_mailbox<std::uint64_t>(dojio::MultiMailBoxOptions{.max_items = max_items});
+  dojio::MultiMailBoxSender<std::uint64_t> sender = mailbox.sender_mailbox();
+  dojio::MultiMailBoxReceiver<std::uint64_t> receiver = mailbox.receiver_mailbox();
+  return QueueEnds{std::move(mailbox), std::move(sender), std::move(receiver)};
 }
 
 /// Polls the engine until the predicate holds or the timeout expires; returns whether
@@ -52,7 +58,7 @@ std::unique_ptr<dojio::RingEngine> make_engine() {
 }
 
 /// Pops the next item, expecting it to be present.
-std::uint64_t require_pop(dojio::MpmcReceiver<std::uint64_t>& receiver) {
+std::uint64_t require_pop(dojio::MultiMailBoxReceiver<std::uint64_t>& receiver) {
   TryItemResult result = receiver.try_dequeue();
   REQUIRE(result.has_value());
   REQUIRE(result->has_value());
@@ -62,7 +68,7 @@ std::uint64_t require_pop(dojio::MpmcReceiver<std::uint64_t>& receiver) {
 /// Re-arming ring producer used by the stress test: enqueues 0..total-1 through
 /// enqueue_with_continuation and closes the queue when done.
 struct RingProducer {
-  dojio::MpmcSender<std::uint64_t> sender;
+  dojio::MultiMailBoxSender<std::uint64_t> sender;
   dojio::RingEngine* engine = nullptr;
   std::uint64_t total = 0;
   std::uint64_t next = 0;
@@ -94,7 +100,7 @@ struct RingProducer {
 
 } // namespace
 
-TEST_CASE("make_mpmc_queue builds a FIFO queue") {
+TEST_CASE("make_multi_mailbox builds a FIFO queue") {
   QueueEnds ends = make_queue(8);
   CHECK_FALSE(ends.sender.closed());
   CHECK_FALSE(ends.receiver.closed());
@@ -115,14 +121,14 @@ TEST_CASE("make_mpmc_queue builds a FIFO queue") {
 }
 
 TEST_CASE("the default options build an unbounded queue") {
-  auto ends = dojio::make_mpmc_queue<std::uint64_t>();
+  QueueEnds ends = make_queue(std::numeric_limits<std::uint64_t>::max());
   for (std::uint64_t index = 0; index < 1000; ++index) {
-    auto result = ends.first.try_enqueue(index);
+    auto result = ends.sender.try_enqueue(index);
     REQUIRE(result.has_value());
     REQUIRE(*result);
   }
   for (std::uint64_t index = 0; index < 1000; ++index) {
-    CHECK(require_pop(ends.second) == index);
+    CHECK(require_pop(ends.receiver) == index);
   }
 }
 
@@ -277,17 +283,20 @@ TEST_CASE("a single recycled slot keeps FIFO order") {
 }
 
 TEST_CASE("a queue of zero capacity is rejected") {
-  CHECK_THROWS_AS(dojio::make_mpmc_queue<std::uint64_t>(dojio::MpmcQueueOptions{.max_items = 0}), std::logic_error);
+  CHECK_THROWS_AS(dojio::make_multi_mailbox<std::uint64_t>(dojio::MultiMailBoxOptions{.max_items = 0}),
+                  std::logic_error);
 }
 
 TEST_CASE("a queue of move-only items transfers their ownership") {
-  auto ends = dojio::make_mpmc_queue<std::unique_ptr<std::uint64_t>>(dojio::MpmcQueueOptions{.max_items = 4});
+  auto mailbox = dojio::make_multi_mailbox<std::unique_ptr<std::uint64_t>>(dojio::MultiMailBoxOptions{.max_items = 4});
+  auto sender = mailbox.sender_mailbox();
+  auto receiver = mailbox.receiver_mailbox();
 
-  auto enqueued = ends.first.try_enqueue(std::make_unique<std::uint64_t>(7));
+  auto enqueued = sender.try_enqueue(std::make_unique<std::uint64_t>(7));
   REQUIRE(enqueued.has_value());
   CHECK(*enqueued);
 
-  auto item = ends.second.try_dequeue();
+  auto item = receiver.try_dequeue();
   REQUIRE(item.has_value());
   REQUIRE(item->has_value());
   REQUIRE((*item).value() != nullptr);
@@ -334,10 +343,13 @@ TEST_CASE("one close wakes several ring waiters") {
 
 TEST_CASE("the queue state is allocated from the provided memory resource") {
   std::pmr::monotonic_buffer_resource resource;
-  auto ends = dojio::make_mpmc_queue<std::uint64_t>(dojio::MpmcQueueOptions{.max_items = 4}, &resource);
+  dojio::MultiMailBox<std::uint64_t> mailbox =
+      dojio::make_multi_mailbox<std::uint64_t>(dojio::MultiMailBoxOptions{.max_items = 4}, &resource);
+  auto sender = mailbox.sender_mailbox();
+  auto receiver = mailbox.receiver_mailbox();
 
-  REQUIRE(ends.first.try_enqueue(std::uint64_t{1}).value());
-  CHECK(require_pop(ends.second) == 1);
+  REQUIRE(sender.try_enqueue(std::uint64_t{1}).value());
+  CHECK(require_pop(receiver) == 1);
 }
 
 TEST_CASE("enqueue_with_continuation waits for a free slot through the ring") {
@@ -468,15 +480,15 @@ TEST_CASE("a sender continuation on a closed queue fails immediately") {
   CHECK_FALSE(success);
 }
 
-TEST_CASE("a moved-from end behaves like a closed queue") {
+TEST_CASE("a moved-from view behaves like a closed queue") {
   QueueEnds ends = make_queue(4);
-  dojio::MpmcSender<std::uint64_t> sender = std::move(ends.sender);
-  dojio::MpmcReceiver<std::uint64_t> receiver = std::move(ends.receiver);
+  dojio::MultiMailBoxSender<std::uint64_t> sender = ends.sender;
+  dojio::MultiMailBoxReceiver<std::uint64_t> receiver = ends.receiver;
 
   CHECK_FALSE(sender.closed());
   CHECK_FALSE(receiver.closed());
 
-  dojio::MpmcSender<std::uint64_t> moved_sender = std::move(sender);
+  dojio::MultiMailBoxSender<std::uint64_t> moved_sender = std::move(sender);
   CHECK(sender.closed());
   auto pushed = sender.try_enqueue(std::uint64_t{1});
   REQUIRE_FALSE(pushed.has_value());
@@ -484,13 +496,13 @@ TEST_CASE("a moved-from end behaves like a closed queue") {
   sender.close(); // no-op on a moved-from handle
   CHECK(sender.closed());
 
-  dojio::MpmcReceiver<std::uint64_t> moved_receiver = std::move(receiver);
+  dojio::MultiMailBoxReceiver<std::uint64_t> moved_receiver = std::move(receiver);
   CHECK(receiver.closed());
   auto popped = receiver.try_dequeue();
   REQUIRE_FALSE(popped.has_value());
   CHECK(popped.error() == dojio::QueueError::Closed);
 
-  // the moved-to handles still use the same queue
+  // the moved-to handles still use the same mailbox
   REQUIRE(moved_sender.try_enqueue(std::uint64_t{2}).value());
   auto item = moved_receiver.try_dequeue();
   REQUIRE(item.has_value());
@@ -582,4 +594,122 @@ TEST_CASE("a ring producer and a blocking consumer exchange every item") {
   CHECK_FALSE(producer.failed);
   CHECK(received.load() == k_total);
   CHECK(checksum.load() == k_total * (k_total - 1) / 2);
+}
+
+namespace {
+
+/// Memory resource counting the upstream allocations, to prove the node pool reaches a
+/// high-water mark and stops allocating.
+class CountingResource final : public std::pmr::memory_resource {
+public:
+  explicit CountingResource(std::pmr::memory_resource* upstream)
+      : upstream_(upstream == nullptr ? std::pmr::new_delete_resource() : upstream) {}
+
+  [[nodiscard]] std::uint64_t allocations() const noexcept { return allocations_.load(); }
+
+private:
+  void* do_allocate(std::size_t bytes, std::size_t alignment) override {
+    allocations_.fetch_add(1);
+    return upstream_->allocate(bytes, alignment);
+  }
+  void do_deallocate(void* pointer, std::size_t bytes, std::size_t alignment) override {
+    upstream_->deallocate(pointer, bytes, alignment);
+  }
+  [[nodiscard]] bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override {
+    return this == &other;
+  }
+
+  std::pmr::memory_resource* upstream_;
+  std::atomic<std::uint64_t> allocations_{0};
+};
+
+} // namespace
+
+TEST_CASE("MultiMailBox starts with a one item capacity and grows on demand") {
+  QueueEnds ends = make_queue(1);
+  CHECK(ends.sender.try_enqueue(std::uint64_t{1}).value());
+  auto full = ends.sender.try_enqueue(std::uint64_t{2});
+  REQUIRE(full.has_value());
+  CHECK_FALSE(*full);
+  CHECK(require_pop(ends.receiver) == 1);
+
+  QueueEnds growing = make_queue(std::numeric_limits<std::uint64_t>::max());
+  constexpr std::uint64_t k_total = 4096;
+  for (std::uint64_t value = 0; value < k_total; ++value) {
+    REQUIRE(growing.sender.try_enqueue(value).value());
+  }
+  CHECK(growing.sender.pending_items() == k_total);
+  for (std::uint64_t value = 0; value < k_total; ++value) {
+    CHECK(require_pop(growing.receiver) == value);
+  }
+  CHECK(growing.sender.pending_items() == 0);
+}
+
+TEST_CASE("dequeue_for waits for an item, times out, and reports Closed") {
+  QueueEnds ends = make_queue(4);
+
+  const auto begin = std::chrono::steady_clock::now();
+  auto timeout = ends.receiver.dequeue_for(std::chrono::milliseconds{20});
+  REQUIRE(timeout.has_value());
+  CHECK_FALSE(timeout->has_value());
+  CHECK(std::chrono::steady_clock::now() - begin >= std::chrono::milliseconds{15});
+
+  std::thread producer([sender = ends.sender]() mutable {
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    static_cast<void>(sender.try_enqueue(std::uint64_t{42}));
+  });
+  auto item = ends.receiver.dequeue_for(std::chrono::seconds{5});
+  REQUIRE(item.has_value());
+  REQUIRE(item->has_value());
+  CHECK(**item == 42);
+  producer.join();
+
+  ends.sender.close();
+  auto closed = ends.receiver.dequeue_for(std::chrono::seconds{1});
+  REQUIRE_FALSE(closed.has_value());
+  CHECK(closed.error() == dojio::QueueError::Closed);
+}
+
+TEST_CASE("the MultiMailBox node pool reuses its storage after warm-up") {
+  CountingResource resource{std::pmr::new_delete_resource()};
+  dojio::MultiMailBox<std::uint64_t> mailbox =
+      dojio::make_multi_mailbox<std::uint64_t>(dojio::MultiMailBoxOptions{}, &resource);
+  auto sender = mailbox.sender_mailbox();
+  auto receiver = mailbox.receiver_mailbox();
+
+  constexpr std::uint64_t k_total = 4096;
+  for (std::uint64_t value = 0; value < k_total; ++value) {
+    REQUIRE(sender.try_enqueue(value).value());
+    CHECK(require_pop(receiver) == value);
+  }
+  const std::uint64_t warmed_up = resource.allocations();
+  for (std::uint64_t value = 0; value < k_total; ++value) {
+    REQUIRE(sender.try_enqueue(value).value());
+    CHECK(require_pop(receiver) == value);
+  }
+  CHECK(resource.allocations() == warmed_up);
+}
+
+TEST_CASE("a burst of pushes wakes several armed ring receivers") {
+  std::unique_ptr<dojio::RingEngine> engine = make_engine();
+  QueueEnds ends = make_queue(8);
+  constexpr std::int32_t k_waiters = 3;
+  std::atomic<std::int32_t> delivered{0};
+
+  for (std::int32_t index = 0; index < k_waiters; ++index) {
+    const dojio::OperationId id =
+        ends.receiver.dequeue_with_continuation(*engine, [&delivered](dojio::RingEngine&, ItemResult result) {
+          if (result.has_value()) {
+            delivered.fetch_add(1);
+          }
+        });
+    CHECK(id != dojio::k_invalid_operation_id);
+  }
+
+  REQUIRE(ends.sender.try_enqueue(std::uint64_t{1}).value());
+  REQUIRE(ends.sender.try_enqueue(std::uint64_t{2}).value());
+  REQUIRE(ends.sender.try_enqueue(std::uint64_t{3}).value());
+
+  REQUIRE(poll_until(*engine, [&delivered] { return delivered.load() == k_waiters; }, std::chrono::seconds{5}));
+  ends.sender.close();
 }

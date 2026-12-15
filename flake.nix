@@ -41,7 +41,8 @@
           clang = all.llvmPackages.stdenv;
         in
         {
-          # the shipped package: default (GCC) toolchain, LTO enabled
+          # the shipped package: default (GCC) toolchain, LTO disabled by
+          # default (opt in with dojio_lto = true)
           dojio = base;
           default = base;
 
@@ -110,6 +111,7 @@
               pkgs.llvmPackages_18.clang-tools
               pkgs.git
               pkgs.go-task
+              pkgs.pkg-config
             ];
             env = {
               FETCHCONTENT_SOURCE_DIR_FMT = toString fetch_content_sources.fmt_source;

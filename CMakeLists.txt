@@ -7,20 +7,31 @@ if(NOT DOJIO_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "VERSION must contain a single x.y.z string")
 endif()
 
-project(dojio VERSION ${DOJIO_VERSION} LANGUAGES CXX)
+# C is needed to compile the C-ABI test helper (src/tests/c_compat_helper.c) with
+# the real C compiler, and ASM to assemble the context-switch .S files
+project(dojio VERSION ${DOJIO_VERSION} LANGUAGES C CXX ASM)
 
 set(DOJIO_VERSION_MAJOR ${PROJECT_VERSION_MAJOR})
 set(DOJIO_VERSION_MINOR ${PROJECT_VERSION_MINOR})
 set(DOJIO_VERSION_PATCH ${PROJECT_VERSION_PATCH})
 
 include(CTest)
+
+# GNUInstallDirs derives the library directory from the host distribution and
+# falls back to lib64 on 64-bit Linux systems it does not recognize as Debian
+# (this is what the nix CMake used by the CI does). The generated dojio.pc and
+# the install smoke test assume the conventional <prefix>/lib layout, so pin the
+# default to lib; an explicit -DCMAKE_INSTALL_LIBDIR=... still takes precedence.
+if(NOT DEFINED CMAKE_INSTALL_LIBDIR)
+    set(CMAKE_INSTALL_LIBDIR "lib" CACHE PATH "Object code libraries")
+endif()
 include(GNUInstallDirs)
 
 option(DOJIO_COVERAGE "Enable Dojio code coverage" OFF)
 option(DOJIO_SANITIZER_ADDRESS "Enable AddressSanitizer for testing and debug" OFF)
 option(DOJIO_SANITIZER_MEMORY "Enable MemorySanitizer for testing and debug (clang + instrumented libc++)" OFF)
 option(DOJIO_SANITIZER_UNDEFINED "Enable UndefinedBehaviorSanitizer for testing and debug" OFF)
-option(DOJIO_LTO_OPT "Enable LTO optimization" ON)
+option(DOJIO_LTO_OPT "Enable LTO optimization" OFF)
 option(DOJIO_STATIC_BUILD "Produce static binaries" OFF)
 option(DOJIO_SYS_DEBUGGING "Enable low-level syscall debugging logs (detail::dojio_debug)" OFF)
 
@@ -86,12 +97,26 @@ list(APPEND DOJIO_COMMON_FLAGS
 )
 endif()
 
+# sanitizer instrumentation flags, kept in a separate list so they can also be
+# passed to plain C sources (tests/c_compat_helper.c) without the C++-only flags
+# of DOJIO_COMMON_FLAGS
+set(DOJIO_SANITIZER_FLAGS)
+if(DOJIO_ANY_SANITIZER)
+list(APPEND DOJIO_SANITIZER_FLAGS
+    "-fno-sanitize-recover=all"
+)
+endif()
+
 # AddressSanitizer catches address and memory errors (out-of-bounds accesses,
 # use-after-free, double-free, ...) and, on Linux, comes with the LeakSanitizer
 # enabled by default so leaks are reported at exit as well. use-after-scope turns
 # on the stack lifetime tracking that is off by default for performance reasons.
 if(DOJIO_SANITIZER_ADDRESS)
 list(APPEND DOJIO_COMMON_FLAGS
+    "-fsanitize=address"
+    "-fsanitize-address-use-after-scope"
+)
+list(APPEND DOJIO_SANITIZER_FLAGS
     "-fsanitize=address"
     "-fsanitize-address-use-after-scope"
 )
@@ -109,6 +134,10 @@ list(APPEND DOJIO_COMMON_FLAGS
     "-fsanitize=memory"
     "-fsanitize-memory-track-origins=2"
 )
+list(APPEND DOJIO_SANITIZER_FLAGS
+    "-fsanitize=memory"
+    "-fsanitize-memory-track-origins=2"
+)
 list(APPEND DOJIO_COMMON_LINK_FLAGS
     "-fsanitize=memory"
 )
@@ -119,6 +148,9 @@ endif()
 # continuing past the offending operation.
 if(DOJIO_SANITIZER_UNDEFINED)
 list(APPEND DOJIO_COMMON_FLAGS
+    "-fsanitize=undefined"
+)
+list(APPEND DOJIO_SANITIZER_FLAGS
     "-fsanitize=undefined"
 )
 list(APPEND DOJIO_COMMON_LINK_FLAGS
@@ -152,6 +184,13 @@ install(TARGETS dojio
     INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+# the tl::expected header is installed alongside the dojio headers (it is a
+# header-only dependency of the public API); the build-tree target is not needed
+# by consumers
+install(DIRECTORY ${tl_expected_SOURCE_DIR}/include/tl
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
 
 # ship the license text alongside the installed headers and library
 install(FILES ${PROJECT_SOURCE_DIR}/LICENSE

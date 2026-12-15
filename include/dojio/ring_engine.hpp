@@ -150,6 +150,23 @@ public:
     return do_submit(timeout(timer.duration()), std::move(callback), true);
   }
 
+  /// Registers a mailbox on the engine: the mailbox drains its items on this engine
+  /// thread, each item being handed to callback as callback(RingEngine&, Result<T>),
+  /// and the registration returns the mailbox sender. The mailbox type must expose
+  /// register_with_engine(RingEngine&, Callback&&) (the single-consumer MailBox does;
+  /// the multi-consumer MultiMailBox has no engine registration and is consumed with
+  /// its dequeue continuations instead).
+  ///
+  /// The mailbox type is duck-typed: it must expose
+  /// register_with_engine(RingEngine&, Callback&&). Mailbox registration therefore does
+  /// not make this header depend on <dojio/mailbox.hpp> (which itself depends on the
+  /// RingEngine for its continuations). Registration must be requested from the thread
+  /// that owns this engine.
+  template <typename MailBoxType, typename Callback>
+  [[nodiscard]] decltype(auto) register_mailbox(MailBoxType& mailbox, Callback&& callback) {
+    return mailbox.register_with_engine(*this, std::forward<Callback>(callback));
+  }
+
   /// Cancels a pending operation. The operation completes with the Cancelled error
   /// code (counted as a failure). Returns false when the id is unknown.
   bool cancel(OperationId id);
@@ -207,17 +224,23 @@ public:
   [[nodiscard]] detail::IoUring& ring() { return *ring_; }
 
 private:
-  explicit RingEngine(std::unique_ptr<detail::IoUring> ring);
+  explicit RingEngine(std::unique_ptr<detail::IoUring> ring, std::uint32_t entries);
 
   template <OperationType Op, typename Callback> OperationId do_submit(Op op, Callback callback, bool timer) {
     using ActionType = Action<Op, Callback>;
     static_assert(sizeof(ActionType) <= max_size_action,
                   "Action exceeds max_size_action: shrink the callback / buffer or raise max_size_action");
+    if constexpr (std::is_same_v<std::remove_cvref_t<Op>, PipeOp>) {
+      // the kernel writes the two descriptors into op.fds: it must be large and
+      // aligned enough to hold them
+      enforce_precondition(op.fds.size() * sizeof(FileDescriptor) >= k_pipe_fd_count * sizeof(std::int32_t));
+      enforce_precondition((detail::uring_cast<std::uintptr_t>(op.fds.data()) % alignof(std::int32_t)) == 0);
+    }
     // reserve the id first so the Action can be constructed with it; release the
     // slot if the allocation / construction throws
     const OperationId id = pending_.reserve_id();
     try {
-      std::pmr::polymorphic_allocator<ActionType> allocator{action_pool_};
+      std::pmr::polymorphic_allocator<ActionType> allocator{&action_pool_};
       auto action = BoxPtr<ActionType>::make_with_allocator(allocator, id, std::move(op), std::move(callback), timer,
                                                             capabilities_);
       ActionBase& action_ref = *action;
@@ -246,7 +269,7 @@ private:
                   "Action exceeds max_size_action: shrink the callback / buffer or raise max_size_action");
     const OperationId id = pending_.reserve_id();
     try {
-      std::pmr::polymorphic_allocator<ActionType> allocator{action_pool_};
+      std::pmr::polymorphic_allocator<ActionType> allocator{&action_pool_};
       auto action = BoxPtr<ActionType>::make_with_allocator(allocator, id, std::forward<Args>(args)...);
       ActionBase& action_ref = *action;
       pending_.assign(id, std::move(action));
@@ -285,14 +308,14 @@ private:
   /// a no-op on non-SQPOLL rings.
   void wake_sqpoll_if_needed();
 
-  // pimpl: the io_uring ring lives in the library
-  std::unique_ptr<detail::IoUring> ring_;
+  // pool used to allocate the Action objects (actions are made with BoxPtr so the
+  // allocation size follows the concrete Action type). Declared first so it is
+  // destroyed last: the BoxPtrs held by pending_ / waiting_hook_ deallocate into
+  // it while the engine is torn down.
+  std::pmr::unsynchronized_pool_resource action_pool_;
   // opcodes the ring exposes, probed once at construction and passed to every
   // Action so compute_inline() stays a pure function of the operation
   OpCapabilities capabilities_{};
-  // pool owned by the ring, used to allocate the Action objects (actions are made
-  // with BoxPtr so the allocation size follows the concrete Action type)
-  std::pmr::unsynchronized_pool_resource* action_pool_ = nullptr;
   // pending operations, addressed by their OperationId (O(1) index + generation)
   detail::SlotTable<BoxPtr<ActionBase>> pending_;
   // FIFO queue of operation ids that could not be placed on the kernel ring at
@@ -311,6 +334,72 @@ private:
   std::uint64_t completed_ = 0;
   std::uint64_t failed_ = 0;
   bool stop_requested_ = false;
+  // pimpl: the io_uring ring lives in the library. Declared last so it is
+  // destroyed FIRST: ~IoUring() closes the ring fd (cancelling in-flight kernel
+  // operations) before pending_ / waiting_hook_ / action_pool_ free the actions
+  // and their buffers, so the kernel never writes into freed memory.
+  std::unique_ptr<detail::IoUring> ring_;
 };
+
+#if defined(__linux__)
+
+template <typename Callback>
+OperationId RegisteredMemoryPool::submit_borrow_waiter(RingEngine& engine, std::int32_t event_fd, WaiterGuard guard,
+                                                       Callback callback) {
+  constexpr std::uint64_t k_eventfd_read_size = 8U;
+  return engine.submit(
+      read(FileDescriptor{event_fd}, StaticBuffer<k_eventfd_read_size>{}),
+      [guard = std::move(guard), callback = std::move(callback)](RingEngine& ring, auto read_result) mutable {
+        if (!read_result.has_value()) {
+          guard.abandon();
+          callback(ring, Result<RegisteredBuffer>{tl::unexpected(read_result.error())});
+          return;
+        }
+        Impl* pool_impl = guard.impl();
+        RegisteredBuffer buffer;
+        if (try_borrow_impl(*pool_impl, buffer)) {
+          guard.finish();
+          callback(ring, Result<RegisteredBuffer>{std::move(buffer)});
+          return;
+        }
+        const ParkResult park = register_waiter_or_borrow(*pool_impl, true, buffer);
+        if (park.status == ParkStatus::Acquired) {
+          guard.disarm();
+          callback(ring, Result<RegisteredBuffer>{std::move(buffer)});
+          return;
+        }
+        if (park.status == ParkStatus::Error) {
+          guard.disarm();
+          callback(ring, Result<RegisteredBuffer>{tl::unexpected(ErrorCode{IoError{-park.error_errno}})});
+          return;
+        }
+        static_cast<void>(submit_borrow_waiter(ring, park.event_fd, std::move(guard), std::move(callback)));
+      });
+}
+
+template <typename Callback>
+OperationId RegisteredMemoryPool::borrow_with_continuation(RingEngine& engine, Callback&& callback) {
+  using CallbackType = std::remove_cvref_t<Callback>;
+  static_assert(std::is_invocable_v<CallbackType&, RingEngine&, Result<RegisteredBuffer>>,
+                "callback must be invocable as callback(RingEngine&, Result<RegisteredBuffer>)");
+  Impl& pool = impl();
+  RegisteredBuffer buffer;
+  if (try_borrow_impl(pool, buffer)) {
+    callback(engine, Result<RegisteredBuffer>{std::move(buffer)});
+    return k_invalid_operation_id;
+  }
+  const ParkResult park = register_waiter_or_borrow(pool, false, buffer);
+  if (park.status == ParkStatus::Acquired) {
+    callback(engine, Result<RegisteredBuffer>{std::move(buffer)});
+    return k_invalid_operation_id;
+  }
+  if (park.status == ParkStatus::Error) {
+    callback(engine, Result<RegisteredBuffer>{tl::unexpected(ErrorCode{IoError{-park.error_errno}})});
+    return k_invalid_operation_id;
+  }
+  return submit_borrow_waiter(engine, park.event_fd, WaiterGuard{&pool}, std::forward<Callback>(callback));
+}
+
+#endif // defined(__linux__)
 
 } // namespace dojio

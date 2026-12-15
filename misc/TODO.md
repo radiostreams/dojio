@@ -8,7 +8,7 @@
 ## Medium
 - **M-01** Full support for unix domain socket
 - **M-02** Full testing for IPv6
-- **M-03** Add MPSC channel for inter ring communication
+- [x] **M-03** Add MPSC channel for inter ring communication
 - **M-04** Doc: recommended usage and guideline for the API
 - **M-05** Doc: Limitations
 - **M-06** Add ring-less portability fallback

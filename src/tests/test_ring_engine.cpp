@@ -7,6 +7,8 @@
 #include <variant>
 #include <vector>
 
+#include <cstddef>
+
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
 
@@ -457,4 +459,33 @@ TEST_CASE("process() and poll() respect the max_tasks cap") {
     CHECK(engine->count_operations(State::Pending) == 0);
     CHECK(engine->count_operations(State::Completed) == static_cast<std::uint64_t>(k_total));
   }
+}
+
+TEST_CASE("destroying the RingEngine with in-flight operations is safe (ring fd closed before actions are freed)") {
+  auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64});
+  REQUIRE(ring_engine_result.has_value());
+  {
+    auto engine = std::move(ring_engine_result).value();
+    // a long timer stays in-flight for the whole scope
+    engine->submit(dojio::Timer{std::chrono::seconds(30)},
+                   [](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult>) {});
+    // a read on an empty pipe never completes: its action (and the moved-in buffer)
+    // must not be freed while the kernel may still write into the buffer
+    dojio::PipeBuffer fds{};
+    engine->submit(dojio::pipe(0), [&](dojio::RingEngine&, dojio::Result<dojio::PipeResult> r) {
+      REQUIRE(r.has_value());
+      fds = r->fds;
+    });
+    engine->process(dojio::RingEngine::ProcessMode::NonBlocking);
+    REQUIRE(fds[0].value() >= 0);
+    std::vector<std::byte> buffer(4096);
+    engine->submit(dojio::read(fds[0], std::move(buffer)),
+                   [](dojio::RingEngine&, dojio::Result<dojio::ReadResult<std::vector<std::byte>>>) {});
+    CHECK(engine->count_operations(dojio::RingEngine::OperationState::Pending) >= 2);
+    // destroy the engine with the timer and the pipe read still in-flight: the ring
+    // member is destroyed first, so closing the ring fd cancels the in-flight kernel
+    // operations before pending_ frees the actions and their buffers
+  }
+  // reaching here without a sanitizer report means the teardown order is safe
+  CHECK(true);
 }

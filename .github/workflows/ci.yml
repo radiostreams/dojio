@@ -72,3 +72,30 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - name: Build and test with UndefinedBehaviorSanitizer via nix
         run: nix build -L .#dojio-undefined-sanitizer
+
+  # (6) install smoke test: install the package into a scratch prefix and
+  # compile a minimal consumer program including <dojio/dojio.hpp> against it
+  install-smoke:
+    name: install smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - name: Build and install dojio, then compile a consumer against the install prefix
+        run: |
+          nix develop --command sh -c '
+            set -e
+            prefix="$PWD/install-smoke"
+            cmake -S . -B build-smoke -G Ninja -DCMAKE_INSTALL_PREFIX="$prefix"
+            cmake --build build-smoke --target dojio
+            cmake --install build-smoke
+            printf "#include <dojio/dojio.hpp>\nint main() { auto [major, minor, patch] = dojio::dojio_version(); return (major == 0 && minor == 0 && patch == 0) ? 1 : 0; }\n" > consumer.cpp
+            # resolve the library and its include path through the installed
+            # pkg-config metadata, as a downstream consumer would
+            export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+            pkg-config --modversion dojio
+            echo "cflags: $(pkg-config --cflags dojio)"
+            echo "libs:   $(pkg-config --libs dojio)"
+            c++ -std=c++20 $(pkg-config --cflags dojio) consumer.cpp $(pkg-config --libs dojio) -o consumer
+            ./consumer
+          '

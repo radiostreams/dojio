@@ -27,13 +27,16 @@
  *
  */
 
-#include <dojio/mpmc_queue.hpp>
+#include <dojio/multi_mailbox.hpp>
 
 #if defined(__linux__)
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
+#include <limits>
 
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -72,6 +75,32 @@ bool wait_eventfd(std::int32_t fd) {
       continue;
     }
     return false;
+  }
+}
+
+bool wait_eventfd_for(std::int32_t fd, std::chrono::milliseconds timeout) {
+  pollfd descriptor{};
+  descriptor.fd = static_cast<int>(fd);
+  descriptor.events = POLLIN;
+  // one absolute deadline: an EINTR retry must not restart the full budget
+  const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const std::int64_t remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const std::int64_t capped = remaining > static_cast<std::int64_t>(std::numeric_limits<int>::max())
+                                    ? static_cast<std::int64_t>(std::numeric_limits<int>::max())
+                                    : remaining;
+    const int ready = ::poll(&descriptor, 1, static_cast<int>(capped));
+    if (ready < 0 && errno == EINTR) {
+      continue;
+    }
+    if (ready <= 0) {
+      return false;
+    }
+    return wait_eventfd(fd);
   }
 }
 

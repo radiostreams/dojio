@@ -26,7 +26,15 @@ function(dojio_add_library target_name)
     target_link_libraries(${target_name} PUBLIC $<BUILD_INTERFACE:tl::expected> ${LIB_PUBLIC_LIBS} ${DOJIO_COMMON_LINK_FLAGS})
     target_link_libraries(${target_name} PRIVATE $<BUILD_INTERFACE:fmt::fmt> ${LIB_PRIVATE_LIBS})
 
-    target_compile_options(${target_name} PRIVATE ${DOJIO_COMMON_FLAGS})
+    # DOJIO_COMMON_FLAGS holds C++-only flags: GCC/Clang reject them on the .S
+    # context-switch files and warn on plain C files, so they are restricted with
+    # generator expressions; sanitizer flags also apply to C sources (so the C ABI
+    # test helper is instrumented cleanly)
+    target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${DOJIO_COMMON_FLAGS}>
+        $<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-fno-omit-frame-pointer>
+        $<$<COMPILE_LANGUAGE:C>:${DOJIO_SANITIZER_FLAGS}>
+    )
 
     # opt-in low-level syscall tracing (see src/dojio/debug.hpp); OFF by default
     if(DOJIO_SYS_DEBUGGING)
@@ -43,7 +51,13 @@ function(dojio_add_test target_name)
     add_executable(${target_name})
     target_sources(${target_name} PRIVATE ${TEST_SOURCES})
     target_link_libraries(${target_name} PUBLIC doctest ${TEST_LIBS} ${DOJIO_COMMON_LINK_FLAGS})
-    target_compile_options(${target_name} PRIVATE ${DOJIO_COMMON_FLAGS})
+    # same language-restricted flags as the library (the test target also compiles
+    # the plain C helper c_compat_helper.c)
+    target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:${DOJIO_COMMON_FLAGS}>
+        $<$<COMPILE_LANGUAGE:C>:-Wall;-Wextra;-fno-omit-frame-pointer>
+        $<$<COMPILE_LANGUAGE:C>:${DOJIO_SANITIZER_FLAGS}>
+    )
     target_compile_definitions(${target_name} PRIVATE ${TEST_DEFINITIONS})
     add_test(NAME ${target_name}_exe COMMAND ${target_name})
 endfunction()
@@ -81,13 +95,30 @@ endfunction()
 set(DOJIO_PLATFORM_SOURCES "dojio/memory_pool.cpp")
 set(DOJIO_PLATFORM_HEADERS)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp" "dojio/dir.cpp" "dojio/mpmc_queue.cpp"
+    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp" "dojio/dir.cpp" "dojio/multi_mailbox.cpp"
                                          "dojio/limiter.cpp")
     list(APPEND DOJIO_PLATFORM_HEADERS "dojio/ring.hpp")
 else()
     list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring_engine_stub.cpp")
     list(APPEND DOJIO_PLATFORM_HEADERS "dojio/io_uring_stub.hpp")
 endif()
+
+# context-switch backend for the effect/fiber runtime (see effect_context.hpp):
+# hand-written assembly on Linux x86_64 / aarch64, ucontext fallback elsewhere
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(DOJIO_CONTEXT_SOURCE "dojio/context_x86_64.S")
+    set(DOJIO_CONTEXT_ASM ON)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(DOJIO_CONTEXT_SOURCE "dojio/context_aarch64.S")
+    set(DOJIO_CONTEXT_ASM ON)
+else()
+    set(DOJIO_CONTEXT_SOURCE "dojio/context_ucontext.cpp")
+    set(DOJIO_CONTEXT_ASM OFF)
+endif()
+
+# the effect/fiber runtime: stack pool + context switch + effect handlers + fiber
+# scheduler, part of libdojio.a
+set(DOJIO_EFFECT_SOURCES "dojio/stack_pool.cpp" ${DOJIO_CONTEXT_SOURCE} "dojio/effect.cpp" "dojio/fiber.cpp")
 
 # the CMake project version is baked into the private version header so
 # that dojio_version() reports the packaged version without any runtime lookup
@@ -99,11 +130,15 @@ configure_file(
 
 dojio_add_library(dojio
     SOURCES "dojio/contracts.cpp" "dojio/ops.cpp" "dojio/result.cpp" "dojio/socket.cpp" "dojio/version.cpp"
-            ${DOJIO_PLATFORM_SOURCES}
+            "dojio/blocking.cpp"
+            ${DOJIO_PLATFORM_SOURCES} ${DOJIO_EFFECT_SOURCES}
     HEADERS ${DOJIO_PLATFORM_HEADERS}
     PUBLIC_LIBS Threads::Threads
 )
 target_include_directories(dojio PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+if(NOT DOJIO_CONTEXT_ASM)
+    target_compile_definitions(dojio PRIVATE DOJIO_CONTEXT_USE_UCONTEXT=1)
+endif()
 
 # unit tests (doctest) — public API only
 # the directory operations are Linux-only (getdents64), so their tests are too
@@ -118,10 +153,21 @@ dojio_add_test(dojio_unit_tests
             "tests/test_fd_timer.cpp" "tests/test_memory_pool.cpp" "tests/test_operations.cpp"
             "tests/test_ring_engine.cpp" "tests/test_slot_table.cpp" "tests/test_ops_file.cpp" "tests/test_ops_socket.cpp"
             "tests/test_ops_pipe.cpp" "tests/test_socket.cpp" "tests/test_timer.cpp" "tests/test_version.cpp"
-            "tests/test_mkdir_recursive.cpp" "tests/test_udp_sendto_recvfrom.cpp"
+            "tests/test_mkdir_recursive.cpp" "tests/test_udp_sendto_recvfrom.cpp" "tests/test_blocking.cpp"
+            # effect/fiber runtime: C ABI helper (compiled as C) + context switch + effects
+            "tests/c_compat_helper.c" "tests/test_context.cpp" "tests/test_effect.cpp"
             ${DOJIO_DIR_TEST_SOURCES}
     LIBS dojio fmt::fmt
 )
+
+# fiber I/O and structured-concurrency tests need a working io_uring RingEngine
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    dojio_add_test(dojio_fiber_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_fiber_io.cpp" "tests/test_fiber_concurrency.cpp"
+                "tests/c_compat_helper.c"
+        LIBS dojio fmt::fmt
+    )
+endif()
 
 # the syscall-backed ops (bind/listen, ftruncate, pipe, mkdirat, unlinkat) are
 # dispatched to io_uring when the running kernel exposes their opcode and executed inline otherwise. On a recent
@@ -135,10 +181,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         DEFINITIONS DOJIO_FORCE_LINUX_OLD_KERNEL
     )
 
-    # the MPMC queue is built on eventfd and on the ring engine, so its tests are
+    # the mailboxes are built on eventfd and on the ring engine, so their tests are
     # Linux-only
-    dojio_add_test(dojio_mpmc_queue_tests
-        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_mpmc_queue.cpp"
+    dojio_add_test(dojio_multi_mailbox_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_multi_mailbox.cpp"
         LIBS dojio fmt::fmt Threads::Threads
     )
 
@@ -149,11 +195,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         LIBS dojio fmt::fmt Threads::Threads
     )
 
-    # MPMC queue transfer benchmark (plain main: it measures a threaded end-to-end run,
-    # so it does not use nanobench)
-    add_executable(bench_mpmc_queue "benches/bench_mpmc_queue.cpp")
-    target_link_libraries(bench_mpmc_queue PRIVATE dojio fmt::fmt Threads::Threads ${DOJIO_COMMON_LINK_FLAGS})
-    target_compile_options(bench_mpmc_queue PRIVATE ${DOJIO_COMMON_FLAGS})
+    # MailBox (MPSC) and MultiActor exercise the mailbox drain through register_mailbox
+    # and the worker team, so they need a working eventfd and ring engine too
+    dojio_add_test(dojio_mailbox_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_mailbox.cpp"
+        LIBS dojio fmt::fmt Threads::Threads
+    )
+
+    dojio_add_test(dojio_multi_actor_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_multi_actor.cpp"
+        LIBS dojio fmt::fmt Threads::Threads
+    )
+
+    # multi mailbox transfer benchmark (plain main: it measures a threaded end-to-end
+    # run, so it does not use nanobench)
+    add_executable(bench_multi_mailbox "benches/bench_multi_mailbox.cpp")
+    target_link_libraries(bench_multi_mailbox PRIVATE dojio fmt::fmt Threads::Threads ${DOJIO_COMMON_LINK_FLAGS})
+    target_compile_options(bench_multi_mailbox PRIVATE ${DOJIO_COMMON_FLAGS})
 endif()
 
 # benches (nanobench)
@@ -163,6 +221,10 @@ dojio_add_bench(nanobench_ring_engine
 )
 dojio_add_bench(nanobench_memory_pool
     SOURCES "benches/nanobench_memory_pool.cpp"
+    LIBS dojio
+)
+dojio_add_bench(nanobench_effect
+    SOURCES "benches/nanobench_effect.cpp"
     LIBS dojio
 )
 
@@ -185,6 +247,32 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         SOURCES "demos/demo_find.cpp"
         LIBS dojio fmt::fmt
     )
+    # asynchronous recursive SHA-256: RingEngine streaming + MultiActor checksum pool
+    dojio_add_demo(demo_sha256
+        SOURCES "demos/demo_sha256.cpp"
+        LIBS dojio fmt::fmt
+    )
+endif()
+
+# effio copies of the four demos (dojio::effio rewrites), Linux-only
+# because they need a working io_uring RingEngine
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    dojio_add_demo(demo_effio_file_rw
+        SOURCES "demos/effio_file_rw.cpp"
+        LIBS dojio fmt::fmt
+    )
+    dojio_add_demo(demo_effio_udp_pingpong
+        SOURCES "demos/effio_udp_pingpong.cpp"
+        LIBS dojio fmt::fmt
+    )
+    dojio_add_demo(demo_effio_tcp_hello
+        SOURCES "demos/effio_tcp_hello.cpp"
+        LIBS dojio fmt::fmt
+    )
+    dojio_add_demo(demo_effio_find
+        SOURCES "demos/effio_find.cpp"
+        LIBS dojio fmt::fmt
+    )
 endif()
 
 # the demos are end-to-end programs: running them through CTest exercises the whole
@@ -195,11 +283,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME demo_tcp_hello_test COMMAND demo_tcp_hello 2 500 42123)
     add_test(NAME demo_file_rw_test COMMAND demo_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME demo_find_test COMMAND demo_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
+    # Cap the worker count and the registered chunk pool explicitly: the demo otherwise
+    # sizes both from the detected core count, which asks for hundreds of MiB of pinned
+    # fixed buffers on a many-core CI runner and can fail the pool allocation.
+    add_test(NAME demo_sha256_test COMMAND demo_sha256 --jobs 2 --pool-size 4 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    # effio copies (distinct port for the effio TCP demo)
+    add_test(NAME demo_effio_udp_pingpong_test COMMAND demo_effio_udp_pingpong 200 64)
+    add_test(NAME demo_effio_tcp_hello_test COMMAND demo_effio_tcp_hello 2 500 42124)
+    add_test(NAME demo_effio_file_rw_test COMMAND demo_effio_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
+    add_test(NAME demo_effio_find_test COMMAND demo_effio_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
 
     # the demos use fixed ports and write large files: keep them from running
     # concurrently with each other or with a parallel `ctest -j`
     set_tests_properties(
-        demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test demo_find_test
+        demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test demo_find_test demo_sha256_test
+        demo_effio_udp_pingpong_test demo_effio_tcp_hello_test demo_effio_file_rw_test demo_effio_find_test
         PROPERTIES
             LABELS "demo"
             RUN_SERIAL TRUE

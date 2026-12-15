@@ -33,16 +33,22 @@
 
 #include <dojio/action.hpp>
 #include <dojio/atomic_shared_value.hpp>
+#include <dojio/blocking.hpp>
 #include <dojio/buffer.hpp>
 #include <dojio/composite_operations.hpp>
 #include <dojio/contracts.hpp>
 #include <dojio/dir.hpp>
 #include <dojio/dojio_memory.hpp>
+#include <dojio/effect.hpp>
+#include <dojio/effect_context.hpp>
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
+#include <dojio/fiber.hpp>
 #include <dojio/limiter.hpp>
+#include <dojio/mailbox.hpp>
 #include <dojio/memory_pool.hpp>
-#include <dojio/mpmc_queue.hpp>
+#include <dojio/multi_actor.hpp>
+#include <dojio/multi_mailbox.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/result.hpp>

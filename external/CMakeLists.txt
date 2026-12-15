@@ -60,6 +60,10 @@ FetchContent_Declare(
 # single header (tl/expected.hpp) into include/, which the public dojio headers need
 FetchContent_MakeAvailable(doctest nanobench tl_expected fmt cxxopts)
 
+# FetchContent sets <name>_SOURCE_DIR in this subdirectory's scope only; the root
+# CMakeLists.txt installs ${tl_expected_SOURCE_DIR}/include/tl, so lift it up
+set(tl_expected_SOURCE_DIR "${tl_expected_SOURCE_DIR}" PARENT_SCOPE)
+
 # dojio uses fmt in header-only mode: the installed static library is then
 # self-contained and consumers do not need libfmt
 target_compile_definitions(fmt INTERFACE FMT_HEADER_ONLY)

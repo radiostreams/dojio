@@ -93,16 +93,20 @@ public:
   BoxPtr() noexcept = default;
 
   BoxPtr(BoxPtr&& other) noexcept
-      : allocator_(other.allocator_), ptr_(std::exchange(other.ptr_, nullptr)), size_(std::exchange(other.size_, 0)),
+      : allocator_(other.allocator_), ptr_(std::exchange(other.ptr_, nullptr)),
+        raw_ptr_(std::exchange(other.raw_ptr_, nullptr)), size_(std::exchange(other.size_, 0)),
         alignment_(std::exchange(other.alignment_, 0)) {}
 
   /// Converting move construction (e.g. BoxPtr<Derived> to BoxPtr<Base>): the
-  /// boxed pointer and the recorded allocation size / alignment are transferred.
+  /// boxed pointer and the recorded allocation address / size / alignment are
+  /// transferred. The base class must have a virtual destructor so the conversion
+  /// destroys the right object.
   template <typename U>
-    requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T>)
+    requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T> && std::has_virtual_destructor_v<T>)
   BoxPtr(BoxPtr<U>&& other) noexcept
       : allocator_(other.allocator_.resource()), ptr_(std::exchange(other.ptr_, nullptr)),
-        size_(std::exchange(other.size_, 0)), alignment_(std::exchange(other.alignment_, 0)) {}
+        raw_ptr_(std::exchange(other.raw_ptr_, nullptr)), size_(std::exchange(other.size_, 0)),
+        alignment_(std::exchange(other.alignment_, 0)) {}
 
   /// Move assignment: the current object is destroyed and deallocated with the
   /// currently stored allocator, then the allocator and pointer of other are taken.
@@ -120,7 +124,7 @@ public:
 
   /// Converting move assignment (e.g. BoxPtr<Derived> to BoxPtr<Base>).
   template <typename U>
-    requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T>)
+    requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T> && std::has_virtual_destructor_v<T>)
   BoxPtr& operator=(BoxPtr<U>&& other) noexcept {
     reset();
     std::destroy_at(&allocator_);
@@ -153,7 +157,7 @@ public:
       allocator.deallocate(ptr, 1);
       throw;
     }
-    return BoxPtr{allocator, ptr, sizeof(T), alignof(T)};
+    return BoxPtr{allocator, ptr, ptr, sizeof(T), alignof(T)};
   }
 
   /// Pointer to the boxed object, nullptr when the box is empty (moved-from).
@@ -171,10 +175,13 @@ public:
   void reset() noexcept {
     if (ptr_ != nullptr) {
       std::destroy_at(ptr_);
-      // deallocate the storage with the size / alignment recorded by make(): after
-      // a derived-to-base conversion they differ from sizeof(T) / alignof(T)
-      allocator_.resource()->deallocate(ptr_, size_, alignment_);
+      // deallocate the ORIGINAL allocation address with the size / alignment
+      // recorded by make(): after a derived-to-base conversion (e.g. multiple
+      // inheritance, where the base subobject is not at offset 0) ptr_ is adjusted
+      // and must not be passed to deallocate
+      allocator_.resource()->deallocate(raw_ptr_, size_, alignment_);
       ptr_ = nullptr;
+      raw_ptr_ = nullptr;
     }
   }
 
@@ -182,12 +189,14 @@ public:
   [[nodiscard]] std::pmr::polymorphic_allocator<T> get_allocator() const noexcept { return allocator_; }
 
 private:
-  BoxPtr(std::pmr::polymorphic_allocator<T> allocator, T* ptr, std::size_t size, std::size_t alignment) noexcept
-      : allocator_(allocator), ptr_(ptr), size_(size), alignment_(alignment) {}
+  BoxPtr(std::pmr::polymorphic_allocator<T> allocator, T* ptr, void* raw_ptr, std::size_t size,
+         std::size_t alignment) noexcept
+      : allocator_(allocator), ptr_(ptr), raw_ptr_(raw_ptr), size_(size), alignment_(alignment) {}
 
   /// Steals the boxed pointer and its allocation metadata from other.
   template <typename U> void take(BoxPtr<U>& other) noexcept {
     ptr_ = std::exchange(other.ptr_, nullptr);
+    raw_ptr_ = std::exchange(other.raw_ptr_, nullptr);
     size_ = std::exchange(other.size_, 0);
     alignment_ = std::exchange(other.alignment_, 0);
   }
@@ -196,6 +205,7 @@ private:
 
   std::pmr::polymorphic_allocator<T> allocator_{};
   T* ptr_ = nullptr;
+  void* raw_ptr_ = nullptr;   // original allocation address recorded by make()
   std::size_t size_ = 0;      // allocation size recorded by make()
   std::size_t alignment_ = 0; // allocation alignment recorded by make()
 };
