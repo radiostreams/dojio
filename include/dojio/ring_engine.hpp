@@ -150,6 +150,23 @@ public:
     return do_submit(timeout(timer.duration()), std::move(callback), true);
   }
 
+  /// Registers a mailbox on the engine: the mailbox drains its items on this engine
+  /// thread, each item being handed to callback as callback(RingEngine&, Result<T>),
+  /// and the registration returns the mailbox sender. The mailbox type must expose
+  /// register_with_engine(RingEngine&, Callback&&) (the single-consumer MailBox does;
+  /// the multi-consumer MultiMailBox has no engine registration and is consumed with
+  /// its dequeue continuations instead).
+  ///
+  /// The mailbox type is duck-typed: it must expose
+  /// register_with_engine(RingEngine&, Callback&&). Mailbox registration therefore does
+  /// not make this header depend on <dojio/mailbox.hpp> (which itself depends on the
+  /// RingEngine for its continuations). Registration must be requested from the thread
+  /// that owns this engine.
+  template <typename MailBoxType, typename Callback>
+  [[nodiscard]] decltype(auto) register_mailbox(MailBoxType& mailbox, Callback&& callback) {
+    return mailbox.register_with_engine(*this, std::forward<Callback>(callback));
+  }
+
   /// Cancels a pending operation. The operation completes with the Cancelled error
   /// code (counted as a failure). Returns false when the id is unknown.
   bool cancel(OperationId id);

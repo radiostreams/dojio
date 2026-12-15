@@ -27,7 +27,7 @@
  *
  */
 
-// MPMC queue transfer benchmark.
+// MultiMailBox transfer benchmark.
 //
 // Two scenarios, each exchanging `total` items between a single producer thread and a
 // single consumer thread:
@@ -41,10 +41,10 @@
 // The continuation states are held by SharedValue and captured by value, never by
 // reference, as required by misc/DOJIO_USAGE_GUIDELINE.md rule #1.
 //
-// usage: bench_mpmc_queue [total=2000000] [max_items=1024]
+// usage: bench_multi_mailbox [total=2000000] [max_items=1024]
 
 #include <dojio/dojio_memory.hpp>
-#include <dojio/mpmc_queue.hpp>
+#include <dojio/multi_mailbox.hpp>
 #include <dojio/ring_engine.hpp>
 
 #include <fmt/core.h>
@@ -112,11 +112,11 @@ struct Measurement {
 }
 
 struct ProducerState {
-  ProducerState(dojio::MpmcSender<std::uint64_t> sender_value, dojio::RingEngine* engine_value,
+  ProducerState(dojio::MultiMailBoxSender<std::uint64_t> sender_value, dojio::RingEngine* engine_value,
                 std::uint64_t total_value, std::atomic<std::int32_t>* status_value)
       : sender(std::move(sender_value)), engine(engine_value), total(total_value), status(status_value) {}
 
-  dojio::MpmcSender<std::uint64_t> sender;
+  dojio::MultiMailBoxSender<std::uint64_t> sender;
   dojio::RingEngine* engine = nullptr;
   std::uint64_t total = 0;
   std::uint64_t next = 0;
@@ -158,11 +158,11 @@ void produce_more(dojio::SharedValue<ProducerState> state) {
 }
 
 struct ConsumerState {
-  ConsumerState(dojio::MpmcReceiver<std::uint64_t> receiver_value, dojio::RingEngine* engine_value,
+  ConsumerState(dojio::MultiMailBoxReceiver<std::uint64_t> receiver_value, dojio::RingEngine* engine_value,
                 std::uint64_t expected_value, std::atomic<std::int32_t>* status_value)
       : receiver(std::move(receiver_value)), engine(engine_value), expected(expected_value), status(status_value) {}
 
-  dojio::MpmcReceiver<std::uint64_t> receiver;
+  dojio::MultiMailBoxReceiver<std::uint64_t> receiver;
   dojio::RingEngine* engine = nullptr;
   std::uint64_t expected = 0;
   std::uint64_t received = 0;
@@ -193,20 +193,23 @@ void consume(dojio::SharedValue<ConsumerState> state) {
 
 /// Exchanges total items between two blocking threads (no ring).
 Measurement run_blocking(std::uint64_t total, std::uint64_t max_items) {
-  auto ends = dojio::make_mpmc_queue<std::uint64_t>(dojio::MpmcQueueOptions{.max_items = max_items});
+  dojio::MultiMailBox<std::uint64_t> mailbox =
+      dojio::make_multi_mailbox<std::uint64_t>(dojio::MultiMailBoxOptions{.max_items = max_items});
+  auto sender = mailbox.sender_mailbox();
+  auto receiver = mailbox.receiver_mailbox();
   std::atomic<std::int32_t> status{k_ok};
   std::latch start{1};
 
   std::thread producer([&]() {
     start.wait();
     for (std::uint64_t value = 0; value < total; ++value) {
-      EnqueueResult result = ends.first.enqueue(value);
+      EnqueueResult result = sender.enqueue(value);
       if (!result.has_value()) {
         status.store(k_failed);
         return;
       }
     }
-    ends.first.close();
+    sender.close();
   });
 
   start.count_down();
@@ -214,7 +217,7 @@ Measurement run_blocking(std::uint64_t total, std::uint64_t max_items) {
   std::uint64_t received = 0;
   std::uint64_t checksum = 0;
   for (;;) {
-    auto result = ends.second.dequeue();
+    auto result = receiver.dequeue();
     if (!result.has_value()) {
       break;
     }
@@ -235,7 +238,7 @@ Measurement run_blocking(std::uint64_t total, std::uint64_t max_items) {
   return measurement;
 }
 
-/// Exchanges total items through two RingEngines, one per thread, using the queue
+/// Exchanges total items through two RingEngines, one per thread, using the mailbox
 /// continuations.
 Measurement run_two_rings(std::uint64_t total, std::uint64_t max_items) {
   Measurement measurement;
@@ -250,15 +253,18 @@ Measurement run_two_rings(std::uint64_t total, std::uint64_t max_items) {
   auto producer_engine = std::move(producer_engine_result).value();
   auto consumer_engine = std::move(consumer_engine_result).value();
 
-  auto ends = dojio::make_mpmc_queue<std::uint64_t>(dojio::MpmcQueueOptions{.max_items = max_items});
+  dojio::MultiMailBox<std::uint64_t> mailbox =
+      dojio::make_multi_mailbox<std::uint64_t>(dojio::MultiMailBoxOptions{.max_items = max_items});
+  auto sender = mailbox.sender_mailbox();
+  auto receiver = mailbox.receiver_mailbox();
   std::atomic<std::int32_t> status{k_ok};
   std::latch start{1};
 
   std::pmr::memory_resource* resource = std::pmr::new_delete_resource();
-  auto producer = dojio::SharedValue<ProducerState>::make_with_allocator(resource, ends.first, producer_engine.get(),
-                                                                         total, &status);
-  auto consumer = dojio::SharedValue<ConsumerState>::make_with_allocator(resource, ends.second, consumer_engine.get(),
-                                                                         total, &status);
+  auto producer =
+      dojio::SharedValue<ProducerState>::make_with_allocator(resource, sender, producer_engine.get(), total, &status);
+  auto consumer =
+      dojio::SharedValue<ConsumerState>::make_with_allocator(resource, receiver, consumer_engine.get(), total, &status);
 
   std::thread producer_thread([producer, &producer_engine, &start]() {
     start.wait();
@@ -316,7 +322,7 @@ int main(int argc, char** argv) {
     max_items = 1;
   }
 
-  fmt::print("dojio MPMC queue benchmark: {} transfers, max_items {}\n", total, max_items);
+  fmt::print("dojio multi mailbox benchmark: {} transfers, max_items {}\n", total, max_items);
 
   const Measurement blocking = run_blocking(total, max_items);
   print_measurement("blocking two threads", blocking);

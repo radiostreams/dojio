@@ -95,7 +95,7 @@ endfunction()
 set(DOJIO_PLATFORM_SOURCES "dojio/memory_pool.cpp")
 set(DOJIO_PLATFORM_HEADERS)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp" "dojio/dir.cpp" "dojio/mpmc_queue.cpp"
+    list(APPEND DOJIO_PLATFORM_SOURCES "dojio/ring.cpp" "dojio/ring_engine.cpp" "dojio/dir.cpp" "dojio/multi_mailbox.cpp"
                                          "dojio/limiter.cpp")
     list(APPEND DOJIO_PLATFORM_HEADERS "dojio/ring.hpp")
 else()
@@ -181,10 +181,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         DEFINITIONS DOJIO_FORCE_LINUX_OLD_KERNEL
     )
 
-    # the MPMC queue is built on eventfd and on the ring engine, so its tests are
+    # the mailboxes are built on eventfd and on the ring engine, so their tests are
     # Linux-only
-    dojio_add_test(dojio_mpmc_queue_tests
-        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_mpmc_queue.cpp"
+    dojio_add_test(dojio_multi_mailbox_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_multi_mailbox.cpp"
         LIBS dojio fmt::fmt Threads::Threads
     )
 
@@ -195,11 +195,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         LIBS dojio fmt::fmt Threads::Threads
     )
 
-    # MPMC queue transfer benchmark (plain main: it measures a threaded end-to-end run,
-    # so it does not use nanobench)
-    add_executable(bench_mpmc_queue "benches/bench_mpmc_queue.cpp")
-    target_link_libraries(bench_mpmc_queue PRIVATE dojio fmt::fmt Threads::Threads ${DOJIO_COMMON_LINK_FLAGS})
-    target_compile_options(bench_mpmc_queue PRIVATE ${DOJIO_COMMON_FLAGS})
+    # MailBox (MPSC) and MultiActor exercise the mailbox drain through register_mailbox
+    # and the worker team, so they need a working eventfd and ring engine too
+    dojio_add_test(dojio_mailbox_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_mailbox.cpp"
+        LIBS dojio fmt::fmt Threads::Threads
+    )
+
+    dojio_add_test(dojio_multi_actor_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_multi_actor.cpp"
+        LIBS dojio fmt::fmt Threads::Threads
+    )
+
+    # multi mailbox transfer benchmark (plain main: it measures a threaded end-to-end
+    # run, so it does not use nanobench)
+    add_executable(bench_multi_mailbox "benches/bench_multi_mailbox.cpp")
+    target_link_libraries(bench_multi_mailbox PRIVATE dojio fmt::fmt Threads::Threads ${DOJIO_COMMON_LINK_FLAGS})
+    target_compile_options(bench_multi_mailbox PRIVATE ${DOJIO_COMMON_FLAGS})
 endif()
 
 # benches (nanobench)
