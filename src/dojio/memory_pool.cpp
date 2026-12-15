@@ -47,6 +47,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <limits>
 #include <memory>
@@ -105,6 +106,36 @@ std::int32_t unregister_buffers(std::int32_t ring_fd) {
 
 #endif // DOJIO_MEMORY_POOL_REGISTERS_BUFFERS
 
+// Packed lock-free free-stack head layout (64 bits):
+//   bits [0..15]  : head_index (0..count-1, or k_empty_index when empty)
+//   bits [16..31] : available  (0..count; count <= 65535)
+//   bits [32..63] : ABA tag    (incremented on every successful acquire)
+// Because create() enforces count <= UINT16_MAX (65535), valid chunk indices lie in
+// [0, 65534], so 65535 (0xFFFF) is never a valid chunk index.
+constexpr std::uint16_t k_empty_index = std::numeric_limits<std::uint16_t>::max();
+constexpr std::uint64_t k_index_mask = 0xFFFFULL;
+constexpr std::uint32_t k_available_shift = 16U;
+constexpr std::uint64_t k_available_mask = 0xFFFFULL;
+constexpr std::uint32_t k_tag_shift = 32U;
+
+[[nodiscard]] constexpr std::uint64_t pack_head(std::uint32_t tag, std::uint16_t available,
+                                                std::uint16_t head_index) noexcept {
+  return (static_cast<std::uint64_t>(tag) << k_tag_shift) |
+         (static_cast<std::uint64_t>(available) << k_available_shift) | static_cast<std::uint64_t>(head_index);
+}
+
+[[nodiscard]] constexpr std::uint16_t unpack_index(std::uint64_t head) noexcept {
+  return static_cast<std::uint16_t>(head & k_index_mask);
+}
+
+[[nodiscard]] constexpr std::uint16_t unpack_available(std::uint64_t head) noexcept {
+  return static_cast<std::uint16_t>((head >> k_available_shift) & k_available_mask);
+}
+
+[[nodiscard]] constexpr std::uint32_t unpack_tag(std::uint64_t head) noexcept {
+  return static_cast<std::uint32_t>(head >> k_tag_shift);
+}
+
 } // namespace
 
 std::uint64_t cache_line_size() noexcept { return 64; }
@@ -120,6 +151,11 @@ std::uint64_t page_size() noexcept {
 // header only carries a unique_ptr and the pool is movable by construction.
 class RegisteredMemoryPool::Impl {
 public:
+  static_assert(std::atomic<std::uint64_t>::is_always_lock_free,
+                "RegisteredMemoryPool requires lock-free 64-bit atomics");
+  static_assert(std::atomic<std::uint16_t>::is_always_lock_free,
+                "RegisteredMemoryPool requires lock-free 16-bit atomics");
+
   Impl(std::int32_t ring_fd, std::uint64_t buffer_size, std::uint64_t chunk_size, std::uint64_t count,
        std::uint64_t mapped_size, std::byte* memory);
   ~Impl();
@@ -131,47 +167,56 @@ public:
 
   [[nodiscard]] std::uint64_t buffer_size() const noexcept { return buffer_size_; }
   [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
-  [[nodiscard]] std::uint64_t active_count() const noexcept {
-    return count_ - static_cast<std::uint64_t>(free_indices_.size());
+  [[nodiscard]] std::uint64_t active_count() const noexcept { return count_ - available(); }
+  [[nodiscard]] std::uint64_t available() const noexcept {
+    return static_cast<std::uint64_t>(unpack_available(head_.load(std::memory_order_acquire)));
   }
-  [[nodiscard]] std::uint64_t available() const noexcept { return static_cast<std::uint64_t>(free_indices_.size()); }
   [[nodiscard]] std::byte* base() const noexcept { return memory_; }
   [[nodiscard]] std::byte* chunk(std::uint64_t index) const noexcept {
     return memory_ + static_cast<std::size_t>(index * chunk_size_);
   }
 
-  /// Pops a free chunk index. Returns false when the pool is exhausted.
+  /// Atomically pops a free chunk index. Returns false when the pool is exhausted.
   [[nodiscard]] bool acquire(std::uint64_t& index) noexcept;
-  /// Returns a chunk index to the free stack.
+  /// Atomically returns a chunk index to the free stack.
   void release(std::uint64_t index) noexcept;
 
 private:
+  // Immutable metadata read on buffer access (data(), capacity(), etc.), kept separate
+  // from the atomic free-stack head_ to prevent false sharing.
   std::int32_t ring_fd_ = -1; // close-on-exec duplicate of the ring fd; -1 when not registered
   std::uint64_t buffer_size_ = 0;
   std::uint64_t chunk_size_ = 0; // cache-line aligned stride between two chunks
   std::uint64_t count_ = 0;
   std::uint64_t mapped_size_ = 0; // size of the whole mmap'ed page range
   std::byte* memory_ = nullptr;
-  std::vector<std::uint64_t> free_indices_; // stack of the free chunk indices
+  // Intrusive lock-free free-stack links. Atomic because a concurrent acquire() may
+  // read next_[head_index] while another thread pops, reuses and releases the same
+  // chunk before the first thread's CAS fails.
+  std::vector<std::atomic<std::uint16_t>> next_;
+
+  // Packed free-stack head: [tag:32 | available:16 | head_index:16], isolated on its
+  // own cache line so borrow()/release() does not invalidate the immutable metadata.
+  alignas(64) std::atomic<std::uint64_t> head_{0};
 };
 
 RegisteredMemoryPool::Impl::Impl(std::int32_t ring_fd, std::uint64_t buffer_size, std::uint64_t chunk_size,
                                  std::uint64_t count, std::uint64_t mapped_size, std::byte* memory)
     : ring_fd_(ring_fd), buffer_size_(buffer_size), chunk_size_(chunk_size), count_(count), mapped_size_(mapped_size),
-      memory_(memory) {
-  // pre-sized free stack: release() never allocates, so it stays noexcept
-  free_indices_.reserve(static_cast<std::size_t>(count_));
+      memory_(memory), next_(static_cast<std::size_t>(count)) {
   // index 0 is popped first: the chunks are handed out in address order
-  for (std::uint64_t i = count_; i > 0; --i) {
-    free_indices_.push_back(i - 1);
+  for (std::uint64_t i = 0; i < count_; ++i) {
+    const std::uint16_t next_idx = (i + 1U < count_) ? static_cast<std::uint16_t>(i + 1U) : k_empty_index;
+    next_[static_cast<std::size_t>(i)].store(next_idx, std::memory_order_relaxed);
   }
+  head_.store(pack_head(0U, static_cast<std::uint16_t>(count_), 0U), std::memory_order_release);
 }
 
 RegisteredMemoryPool::Impl::~Impl() {
   // Invariant: the pool cannot be destroyed while a RegisteredBuffer is active.
   // (The destructor is noexcept, so the std::logic_error raised on violation turns
   // into std::terminate.)
-  enforce_invariant(free_indices_.size() == static_cast<std::size_t>(count_));
+  enforce_invariant(available() == count_);
 #if DOJIO_MEMORY_POOL_REGISTERS_BUFFERS
   // the fixed buffers must be dropped before the mapping is released
   // (ring_fd_ is only set when the chunks were actually registered)
@@ -190,20 +235,40 @@ RegisteredMemoryPool::Impl::~Impl() {
 }
 
 bool RegisteredMemoryPool::Impl::acquire(std::uint64_t& index) noexcept {
-  if (free_indices_.empty()) {
-    return false;
+  std::uint64_t old_head = head_.load(std::memory_order_acquire);
+  while (true) {
+    const std::uint16_t head_index = unpack_index(old_head);
+    if (head_index == k_empty_index) {
+      return false;
+    }
+    const std::uint16_t next_index = next_[static_cast<std::size_t>(head_index)].load(std::memory_order_relaxed);
+    const std::uint16_t avail = unpack_available(old_head);
+    const std::uint32_t next_tag = unpack_tag(old_head) + 1U;
+    const std::uint64_t new_head = pack_head(next_tag, static_cast<std::uint16_t>(avail - 1U), next_index);
+    if (head_.compare_exchange_weak(old_head, new_head, std::memory_order_acquire, std::memory_order_acquire)) {
+      index = static_cast<std::uint64_t>(head_index);
+      return true;
+    }
   }
-  index = free_indices_.back();
-  free_indices_.pop_back();
-  return true;
 }
 
 void RegisteredMemoryPool::Impl::release(std::uint64_t index) noexcept {
   // invariant: the index is valid and the chunk is currently borrowed (returning the
   // same buffer twice is a bug: the free stack would then hold more indices than the
   // pool has chunks)
-  enforce_invariant(index < count_ && free_indices_.size() < static_cast<std::size_t>(count_));
-  free_indices_.push_back(index);
+  enforce_invariant(index < count_);
+  std::uint64_t old_head = head_.load(std::memory_order_relaxed);
+  while (true) {
+    const std::uint16_t avail = unpack_available(old_head);
+    enforce_invariant(static_cast<std::uint64_t>(avail) < count_);
+    const std::uint16_t old_index = unpack_index(old_head);
+    next_[static_cast<std::size_t>(index)].store(old_index, std::memory_order_relaxed);
+    const std::uint64_t new_head =
+        pack_head(unpack_tag(old_head), static_cast<std::uint16_t>(avail + 1U), static_cast<std::uint16_t>(index));
+    if (head_.compare_exchange_weak(old_head, new_head, std::memory_order_release, std::memory_order_relaxed)) {
+      return;
+    }
+  }
 }
 
 RegisteredMemoryPool::RegisteredMemoryPool(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}

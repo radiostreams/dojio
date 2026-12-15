@@ -6,14 +6,20 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <dojio/memory_pool.hpp>
@@ -359,4 +365,228 @@ TEST_CASE("a second pool on the same ring fails with MemoryPoolRegisterBuffers (
   CHECK(first->active_count() == 1);
   buf = dojio::RegisteredBuffer{};
   CHECK(first->active_count() == 0);
+}
+
+TEST_CASE("RegisteredMemoryPool concurrent borrow and return across multiple threads preserves chunk exclusivity") {
+  auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64});
+  REQUIRE(ring_engine_result.has_value());
+  auto engine = std::move(ring_engine_result).value();
+
+  constexpr std::uint64_t k_pool_size = 16U;
+  constexpr std::uint64_t k_buffer_size = 128U;
+  constexpr std::uint32_t k_threads = 8U;
+  constexpr std::uint32_t k_iterations = 25000U;
+
+  auto pool_result = dojio::RegisteredMemoryPool::create(engine->ring(), k_buffer_size, k_pool_size);
+  REQUIRE(pool_result.has_value());
+  auto& pool = *pool_result;
+
+  std::array<std::atomic<std::uint32_t>, k_pool_size> in_use{};
+  std::atomic<std::uint64_t> total_borrows{0U};
+  std::atomic<std::uint64_t> duplicate_detections{0U};
+  std::atomic<std::uint64_t> payload_mismatches{0U};
+  std::atomic<bool> start_flag{false};
+
+  std::vector<std::thread> workers;
+  workers.reserve(k_threads);
+  for (std::uint32_t tid = 0U; tid < k_threads; ++tid) {
+    workers.emplace_back([&, tid] {
+      while (!start_flag.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      const std::byte tag = static_cast<std::byte>(tid + 1U);
+      std::uint32_t completed = 0U;
+      while (completed < k_iterations) {
+        auto borrowed = pool.borrow();
+        if (!borrowed.has_value()) {
+          if (borrowed.error().opcode != dojio::ErrorOpcode::MemoryPoolExhausted) {
+            payload_mismatches.fetch_add(1U, std::memory_order_relaxed);
+          }
+          std::this_thread::yield();
+          continue;
+        }
+        dojio::RegisteredBuffer buf = std::move(borrowed).value();
+        const std::uint16_t idx = buf.index();
+        if (in_use[idx].exchange(1U, std::memory_order_acquire) != 0U) {
+          duplicate_detections.fetch_add(1U, std::memory_order_relaxed);
+        }
+
+        // Write and verify this thread's tag across the whole chunk.
+        std::memset(buf.data(), static_cast<int>(tag), static_cast<std::size_t>(buf.capacity()));
+        for (std::uint64_t b = 0U; b < buf.capacity(); ++b) {
+          if (buf.data()[b] != tag) {
+            payload_mismatches.fetch_add(1U, std::memory_order_relaxed);
+            break;
+          }
+        }
+
+        // Release exclusive-use marker before returning the chunk to the pool.
+        in_use[idx].store(0U, std::memory_order_release);
+        completed += 1U;
+      }
+      total_borrows.fetch_add(completed, std::memory_order_relaxed);
+    });
+  }
+
+  start_flag.store(true, std::memory_order_release);
+  for (auto& worker : workers) {
+    worker.join();
+  }
+
+  CHECK(duplicate_detections.load() == 0U);
+  CHECK(payload_mismatches.load() == 0U);
+  CHECK(total_borrows.load() == static_cast<std::uint64_t>(k_threads) * static_cast<std::uint64_t>(k_iterations));
+  CHECK(pool.active_count() == 0U);
+  CHECK(pool.available() == k_pool_size);
+
+  // Verify every single chunk index 0..k_pool_size-1 is still present exactly once.
+  std::array<bool, k_pool_size> seen{};
+  std::vector<dojio::RegisteredBuffer> all_bufs;
+  all_bufs.reserve(k_pool_size);
+  for (std::uint64_t i = 0U; i < k_pool_size; ++i) {
+    dojio::RegisteredBuffer buf = borrow_or_fail(pool);
+    REQUIRE(buf.index() < k_pool_size);
+    CHECK_FALSE(seen[buf.index()]);
+    seen[buf.index()] = true;
+    all_bufs.push_back(std::move(buf));
+  }
+  CHECK(pool.available() == 0U);
+  CHECK_FALSE(pool.borrow().has_value());
+}
+
+TEST_CASE("RegisteredBuffer can be borrowed on one thread and destroyed on worker threads") {
+  auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64});
+  REQUIRE(ring_engine_result.has_value());
+  auto engine = std::move(ring_engine_result).value();
+
+  constexpr std::uint64_t k_pool_size = 8U;
+  constexpr std::uint64_t k_buffer_size = 64U;
+  constexpr std::uint32_t k_workers = 4U;
+  constexpr std::uint32_t k_total_items = 20000U;
+
+  auto pool_result = dojio::RegisteredMemoryPool::create(engine->ring(), k_buffer_size, k_pool_size);
+  REQUIRE(pool_result.has_value());
+  auto& pool = *pool_result;
+
+  struct Item {
+    dojio::RegisteredBuffer buffer;
+    std::uint32_t seq = 0U;
+  };
+
+  std::mutex mtx;
+  std::condition_variable cv;
+  std::deque<Item> queue;
+  bool done = false;
+  std::atomic<std::uint32_t> processed{0U};
+  std::atomic<std::uint32_t> mismatches{0U};
+
+  std::vector<std::thread> consumers;
+  consumers.reserve(k_workers);
+  for (std::uint32_t w = 0U; w < k_workers; ++w) {
+    consumers.emplace_back([&] {
+      while (true) {
+        Item item{};
+        {
+          std::unique_lock<std::mutex> lock(mtx);
+          cv.wait(lock, [&] { return !queue.empty() || done; });
+          if (queue.empty()) {
+            return;
+          }
+          item = std::move(queue.front());
+          queue.pop_front();
+        }
+        std::uint32_t recorded = 0U;
+        if (item.buffer.size() == sizeof(recorded)) {
+          std::memcpy(&recorded, item.buffer.data(), sizeof(recorded));
+        }
+        if (recorded != item.seq) {
+          mismatches.fetch_add(1U, std::memory_order_relaxed);
+        }
+        processed.fetch_add(1U, std::memory_order_relaxed);
+        // item.buffer is destroyed here on the worker thread, returning its chunk atomically
+      }
+    });
+  }
+
+  for (std::uint32_t seq = 1U; seq <= k_total_items; ++seq) {
+    dojio::RegisteredBuffer buf;
+    while (true) {
+      auto borrowed = pool.borrow();
+      if (borrowed.has_value()) {
+        buf = std::move(borrowed).value();
+        break;
+      }
+      std::this_thread::yield();
+    }
+    const auto bytes = std::as_bytes(std::span<const std::uint32_t, 1>(&seq, 1U));
+    buf.append(bytes);
+    {
+      std::lock_guard<std::mutex> lock(mtx);
+      queue.push_back(Item{std::move(buf), seq});
+    }
+    cv.notify_one();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mtx);
+    done = true;
+  }
+  cv.notify_all();
+  for (auto& consumer : consumers) {
+    consumer.join();
+  }
+
+  CHECK(processed.load() == k_total_items);
+  CHECK(mismatches.load() == 0U);
+  CHECK(pool.active_count() == 0U);
+  CHECK(pool.available() == k_pool_size);
+}
+
+TEST_CASE("RegisteredMemoryPool high-contention ABA stress test with 2 chunks") {
+  auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64});
+  REQUIRE(ring_engine_result.has_value());
+  auto engine = std::move(ring_engine_result).value();
+
+  constexpr std::uint64_t k_pool_size = 2U;
+  constexpr std::uint32_t k_threads = 6U;
+  constexpr std::uint32_t k_iterations = 20000U;
+
+  auto pool_result = dojio::RegisteredMemoryPool::create(engine->ring(), 64U, k_pool_size);
+  REQUIRE(pool_result.has_value());
+  auto& pool = *pool_result;
+
+  std::array<std::atomic<std::uint32_t>, k_pool_size> in_use{};
+  std::atomic<std::uint64_t> errors{0U};
+
+  std::vector<std::thread> threads;
+  threads.reserve(k_threads);
+  for (std::uint32_t t = 0U; t < k_threads; ++t) {
+    threads.emplace_back([&] {
+      std::uint32_t done_count = 0U;
+      while (done_count < k_iterations) {
+        auto borrowed = pool.borrow();
+        if (!borrowed.has_value()) {
+          continue;
+        }
+        const std::uint16_t idx = borrowed->index();
+        if (idx >= k_pool_size || in_use[idx].exchange(1U, std::memory_order_acquire) != 0U) {
+          errors.fetch_add(1U, std::memory_order_relaxed);
+        }
+        in_use[idx].store(0U, std::memory_order_release);
+        done_count += 1U;
+      }
+    });
+  }
+
+  for (auto& th : threads) {
+    th.join();
+  }
+
+  CHECK(errors.load() == 0U);
+  CHECK(pool.active_count() == 0U);
+  CHECK(pool.available() == k_pool_size);
+  dojio::RegisteredBuffer a = borrow_or_fail(pool);
+  dojio::RegisteredBuffer b = borrow_or_fail(pool);
+  CHECK(a.index() != b.index());
+  CHECK(pool.available() == 0U);
 }

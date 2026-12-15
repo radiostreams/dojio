@@ -74,7 +74,8 @@ class RegisteredBuffer;
 ///
 /// Every chunk starts on a cache-line boundary: the chunk stride is buffer_size()
 /// rounded up to the cache line size. The booking (which chunks are free) is kept as
-/// a free-index stack, so borrow() and the buffer release are O(1).
+/// a lock-free atomic free-index stack, so borrow() and buffer release are O(1) and
+/// thread safe.
 ///
 /// borrow() hands out a RegisteredBuffer of buffer_size() bytes; destroying the
 /// buffer returns it to the pool.
@@ -89,7 +90,13 @@ class RegisteredBuffer;
 /// terminates the program otherwise. A moved-from pool owns nothing and must not be
 /// used any more.
 ///
-/// The pool (and its buffers) are not thread safe.
+/// Thread safety: borrow(), active_count(), available(), buffer_size(), capacity(),
+/// base() and releasing RegisteredBuffer instances are lock-free and safe to call
+/// concurrently from multiple threads (for example, borrowing on a RingEngine thread
+/// and moving the buffer to a worker thread that destroys it). Moving or destroying
+/// the RegisteredMemoryPool handle itself must be externally synchronized with
+/// concurrent calls on that handle, and all borrowed buffers must be returned before
+/// the pool is destroyed.
 class RegisteredMemoryPool {
 public:
   /// Creates a pool of count fixed buffers of buffer_size bytes, registered on
@@ -154,8 +161,9 @@ private:
 /// number of bytes it currently holds (the length a send writes). The length is also
 /// set to the received byte count after a read/recv completion.
 ///
-/// Destroying the buffer returns it to its pool.
-/// Neither the buffer nor the pool are thread safe.
+/// Destroying the buffer atomically returns it to its pool, so a buffer may be moved
+/// to another thread and destroyed there safely. A single RegisteredBuffer instance
+/// has exclusive ownership and must not be mutated concurrently from multiple threads.
 class RegisteredBuffer {
 public:
   using value_type = std::byte;
