@@ -476,7 +476,7 @@ template <typename T, typename Continuation> struct ReceiverContinuation {
 /// token (read error, cancellation, submit failure). Precondition: the handle is not
 /// empty.
 template <typename Context, typename T>
-void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::* waiting_field) {
+void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::*waiting_field) {
   MultiMailBoxState<T>& state = *context->queue_;
   std::lock_guard<std::mutex> lock{state.mutex};
   if (state.*waiting_field > 0) {
