@@ -247,6 +247,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         SOURCES "demos/demo_find.cpp"
         LIBS dojio fmt::fmt
     )
+    # asynchronous recursive SHA-256: RingEngine streaming + MultiActor checksum pool
+    dojio_add_demo(demo_sha256
+        SOURCES "demos/demo_sha256.cpp"
+        LIBS dojio fmt::fmt
+    )
 endif()
 
 # effio copies of the four demos (dojio::effio rewrites), Linux-only
@@ -278,6 +283,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME demo_tcp_hello_test COMMAND demo_tcp_hello 2 500 42123)
     add_test(NAME demo_file_rw_test COMMAND demo_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME demo_find_test COMMAND demo_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
+    add_test(NAME demo_sha256_test COMMAND demo_sha256 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     # effio copies (distinct port for the effio TCP demo)
     add_test(NAME demo_effio_udp_pingpong_test COMMAND demo_effio_udp_pingpong 200 64)
     add_test(NAME demo_effio_tcp_hello_test COMMAND demo_effio_tcp_hello 2 500 42124)
@@ -287,7 +293,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # the demos use fixed ports and write large files: keep them from running
     # concurrently with each other or with a parallel `ctest -j`
     set_tests_properties(
-        demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test demo_find_test
+        demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test demo_find_test demo_sha256_test
         demo_effio_udp_pingpong_test demo_effio_tcp_hello_test demo_effio_file_rw_test demo_effio_find_test
         PROPERTIES
             LABELS "demo"
