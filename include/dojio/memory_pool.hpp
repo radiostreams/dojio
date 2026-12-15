@@ -38,6 +38,8 @@
 #include <tl/expected.hpp>
 
 #include <dojio/error.hpp>
+#include <dojio/operation_id.hpp>
+#include <dojio/result.hpp>
 
 namespace dojio::detail {
 
@@ -48,6 +50,8 @@ class IoUring;
 } // namespace dojio::detail
 
 namespace dojio {
+
+class RingEngine;
 
 /// Cache line size used to align the pool chunks (64 bytes).
 [[nodiscard]] std::uint64_t cache_line_size() noexcept;
@@ -121,6 +125,24 @@ public:
   /// exhausted, instead of throwing.
   [[nodiscard]] tl::expected<RegisteredBuffer, DojioError> borrow();
 
+#if defined(__linux__)
+  /// Borrows a buffer in continuation-passing style without failing when the pool is
+  /// empty.
+  ///
+  /// The callback is invoked as callback(RingEngine&, Result<RegisteredBuffer>). When a
+  /// buffer is immediately available it is passed to callback inline before this method
+  /// returns, and k_invalid_operation_id is returned. Otherwise the waiter parks an
+  /// eventfd read in engine and returns its OperationId; cancelling that OperationId
+  /// via RingEngine::cancel() invokes callback with Cancelled.
+  ///
+  /// Must be called from the thread owning engine; buffers may be returned from any
+  /// thread. Invariant: the pool cannot be destroyed while a waiter is still parked
+  /// (the destructor terminates otherwise, matching active buffers).
+  ///
+  /// Defined in <dojio/ring_engine.hpp>.
+  template <typename Callback> OperationId borrow_with_continuation(RingEngine& engine, Callback&& callback);
+#endif
+
   [[nodiscard]] std::uint64_t buffer_size() const noexcept;
 
   [[nodiscard]] std::uint64_t capacity() const noexcept;
@@ -141,6 +163,55 @@ private:
   /// fd and the free-index stack, and checks the active buffer invariant when it is
   /// destroyed. Defined in the library (src/dojio/memory_pool.cpp).
   class Impl;
+
+#if defined(__linux__)
+  enum class ParkStatus : std::uint8_t {
+    Acquired = 0,
+    Parked = 1,
+    Error = 2,
+  };
+
+  /// Result of attempting to register a waiter or claim a buffer right after
+  /// registration. Used by borrow_with_continuation() in <dojio/ring_engine.hpp>.
+  struct ParkResult {
+    ParkStatus status = ParkStatus::Error;
+    std::int32_t event_fd = -1;
+    std::int32_t error_errno = 0;
+  };
+
+  /// Move-only RAII guard for a parked waiter continuation. Ensures active_waiters_ and
+  /// unnotified_waiters_ are rolled back if the RingEngine destroys the pending action
+  /// without running the callback or if submission throws.
+  class WaiterGuard {
+  public:
+    WaiterGuard() noexcept = default;
+    explicit WaiterGuard(Impl* impl) noexcept : impl_(impl) {}
+    WaiterGuard(WaiterGuard&& other) noexcept;
+    WaiterGuard& operator=(WaiterGuard&& other) noexcept;
+    WaiterGuard(const WaiterGuard&) = delete;
+    WaiterGuard& operator=(const WaiterGuard&) = delete;
+    ~WaiterGuard();
+
+    [[nodiscard]] Impl* impl() const noexcept { return impl_; }
+    /// Rolls back both unnotified_waiters_ (if any) and active_waiters_, then disarms.
+    void abandon() noexcept;
+    /// Decrements active_waiters_ only (after a wakeup consumed its token) and disarms.
+    void finish() noexcept;
+    /// Disarms without modifying counters (counters were already updated).
+    void disarm() noexcept { impl_ = nullptr; }
+
+  private:
+    Impl* impl_ = nullptr;
+  };
+
+  [[nodiscard]] static bool try_borrow_impl(Impl& pool, RegisteredBuffer& out) noexcept;
+  [[nodiscard]] static ParkResult register_waiter_or_borrow(Impl& pool, bool already_active,
+                                                            RegisteredBuffer& out) noexcept;
+
+  template <typename Callback>
+  static OperationId submit_borrow_waiter(RingEngine& engine, std::int32_t event_fd, WaiterGuard guard,
+                                          Callback callback);
+#endif
 
   explicit RegisteredMemoryPool(std::unique_ptr<Impl> impl) noexcept;
 

@@ -341,4 +341,65 @@ private:
   std::unique_ptr<detail::IoUring> ring_;
 };
 
+#if defined(__linux__)
+
+template <typename Callback>
+OperationId RegisteredMemoryPool::submit_borrow_waiter(RingEngine& engine, std::int32_t event_fd, WaiterGuard guard,
+                                                       Callback callback) {
+  constexpr std::uint64_t k_eventfd_read_size = 8U;
+  return engine.submit(
+      read(FileDescriptor{event_fd}, StaticBuffer<k_eventfd_read_size>{}),
+      [guard = std::move(guard), callback = std::move(callback)](RingEngine& ring, auto read_result) mutable {
+        if (!read_result.has_value()) {
+          guard.abandon();
+          callback(ring, Result<RegisteredBuffer>{tl::unexpected(read_result.error())});
+          return;
+        }
+        Impl* pool_impl = guard.impl();
+        RegisteredBuffer buffer;
+        if (try_borrow_impl(*pool_impl, buffer)) {
+          guard.finish();
+          callback(ring, Result<RegisteredBuffer>{std::move(buffer)});
+          return;
+        }
+        const ParkResult park = register_waiter_or_borrow(*pool_impl, true, buffer);
+        if (park.status == ParkStatus::Acquired) {
+          guard.disarm();
+          callback(ring, Result<RegisteredBuffer>{std::move(buffer)});
+          return;
+        }
+        if (park.status == ParkStatus::Error) {
+          guard.disarm();
+          callback(ring, Result<RegisteredBuffer>{tl::unexpected(ErrorCode{IoError{-park.error_errno}})});
+          return;
+        }
+        static_cast<void>(submit_borrow_waiter(ring, park.event_fd, std::move(guard), std::move(callback)));
+      });
+}
+
+template <typename Callback>
+OperationId RegisteredMemoryPool::borrow_with_continuation(RingEngine& engine, Callback&& callback) {
+  using CallbackType = std::remove_cvref_t<Callback>;
+  static_assert(std::is_invocable_v<CallbackType&, RingEngine&, Result<RegisteredBuffer>>,
+                "callback must be invocable as callback(RingEngine&, Result<RegisteredBuffer>)");
+  Impl& pool = impl();
+  RegisteredBuffer buffer;
+  if (try_borrow_impl(pool, buffer)) {
+    callback(engine, Result<RegisteredBuffer>{std::move(buffer)});
+    return k_invalid_operation_id;
+  }
+  const ParkResult park = register_waiter_or_borrow(pool, false, buffer);
+  if (park.status == ParkStatus::Acquired) {
+    callback(engine, Result<RegisteredBuffer>{std::move(buffer)});
+    return k_invalid_operation_id;
+  }
+  if (park.status == ParkStatus::Error) {
+    callback(engine, Result<RegisteredBuffer>{tl::unexpected(ErrorCode{IoError{-park.error_errno}})});
+    return k_invalid_operation_id;
+  }
+  return submit_borrow_waiter(engine, park.event_fd, WaiterGuard{&pool}, std::forward<Callback>(callback));
+}
+
+#endif // defined(__linux__)
+
 } // namespace dojio

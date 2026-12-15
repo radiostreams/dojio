@@ -57,6 +57,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/eventfd.h>
+#endif
+
 #if DOJIO_MEMORY_POOL_REGISTERS_BUFFERS
 #include <dojio/debug.hpp>
 #include <dojio/ring.hpp>
@@ -105,6 +109,21 @@ std::int32_t unregister_buffers(std::int32_t ring_fd) {
 }
 
 #endif // DOJIO_MEMORY_POOL_REGISTERS_BUFFERS
+
+#if defined(__linux__)
+
+// Writes count notification tokens into the pool's EFD_SEMAPHORE eventfd in a single
+// write(2). A failed write would strand a claimed waiter, so it is enforced loudly
+// rather than silently dropped; noexcept keeps enforcement from throwing in release().
+void notify_wake_eventfd(std::int32_t fd, std::uint64_t count) noexcept {
+  ssize_t written = 0;
+  do {
+    written = ::write(fd, &count, sizeof(count));
+  } while (written < 0 && errno == EINTR);
+  enforce_invariant(written == static_cast<ssize_t>(sizeof(count)));
+}
+
+#endif // defined(__linux__)
 
 // Packed lock-free free-stack head layout (64 bits):
 //   bits [0..15]  : head_index (0..count-1, or k_empty_index when empty)
@@ -177,11 +196,27 @@ public:
   }
 
   /// Atomically pops a free chunk index. Returns false when the pool is exhausted.
+  template <std::memory_order InitialLoadOrder = std::memory_order_acquire>
   [[nodiscard]] bool acquire(std::uint64_t& index) noexcept;
   /// Atomically returns a chunk index to the free stack.
   void release(std::uint64_t index) noexcept;
 
+#if defined(__linux__)
+  /// Registers a waiter (lazily creating wake_event_) and re-checks acquire() under
+  /// seq_cst ordering so no concurrent release() can be missed.
+  [[nodiscard]] ParkResult register_waiter_or_acquire(bool already_active, std::uint64_t& out_index) noexcept;
+  void increment_active_waiters() noexcept;
+  void decrement_active_waiters() noexcept;
+  void abandon_waiter() noexcept;
+#endif
+
 private:
+#if defined(__linux__)
+  [[nodiscard]] std::int32_t ensure_wake_event(std::int32_t& out_errno) noexcept;
+  void unclaim_unnotified_waiter() noexcept;
+  void notify_one_waiter() noexcept;
+#endif
+
   // Immutable metadata read on buffer access (data(), capacity(), etc.), kept separate
   // from the atomic free-stack head_ to prevent false sharing.
   std::int32_t ring_fd_ = -1; // close-on-exec duplicate of the ring fd; -1 when not registered
@@ -198,6 +233,15 @@ private:
   // Packed free-stack head: [tag:32 | available:16 | head_index:16], isolated on its
   // own cache line so borrow()/release() does not invalidate the immutable metadata.
   alignas(64) std::atomic<std::uint64_t> head_{0};
+#if defined(__linux__)
+  // Parked waiters not yet claimed by a release() notification (same cache line as
+  // head_ so release()'s common-case check hits L1 without extra cache misses).
+  std::atomic<std::uint64_t> unnotified_waiters_{0};
+  // Total live parked waiter continuations holding a pointer to this Impl.
+  std::atomic<std::uint64_t> active_waiters_{0};
+  // Lazily created EFD_SEMAPHORE eventfd woken by release() when unnotified_waiters_ > 0.
+  std::atomic<std::int32_t> wake_event_{-1};
+#endif
 };
 
 RegisteredMemoryPool::Impl::Impl(std::int32_t ring_fd, std::uint64_t buffer_size, std::uint64_t chunk_size,
@@ -213,10 +257,17 @@ RegisteredMemoryPool::Impl::Impl(std::int32_t ring_fd, std::uint64_t buffer_size
 }
 
 RegisteredMemoryPool::Impl::~Impl() {
-  // Invariant: the pool cannot be destroyed while a RegisteredBuffer is active.
-  // (The destructor is noexcept, so the std::logic_error raised on violation turns
-  // into std::terminate.)
+  // Invariant: the pool cannot be destroyed while a RegisteredBuffer is active or a
+  // borrow_with_continuation() waiter is still parked. (The destructor is noexcept, so
+  // the std::logic_error raised on violation turns into std::terminate.)
   enforce_invariant(available() == count_);
+#if defined(__linux__)
+  enforce_invariant(active_waiters_.load(std::memory_order_acquire) == 0U);
+  const std::int32_t event_fd = wake_event_.load(std::memory_order_acquire);
+  if (event_fd >= 0) {
+    enforce_invariant(::close(event_fd) == 0);
+  }
+#endif
 #if DOJIO_MEMORY_POOL_REGISTERS_BUFFERS
   // the fixed buffers must be dropped before the mapping is released
   // (ring_fd_ is only set when the chunks were actually registered)
@@ -234,8 +285,8 @@ RegisteredMemoryPool::Impl::~Impl() {
 #endif
 }
 
-bool RegisteredMemoryPool::Impl::acquire(std::uint64_t& index) noexcept {
-  std::uint64_t old_head = head_.load(std::memory_order_acquire);
+template <std::memory_order InitialLoadOrder> bool RegisteredMemoryPool::Impl::acquire(std::uint64_t& index) noexcept {
+  std::uint64_t old_head = head_.load(InitialLoadOrder);
   while (true) {
     const std::uint16_t head_index = unpack_index(old_head);
     if (head_index == k_empty_index) {
@@ -265,11 +316,153 @@ void RegisteredMemoryPool::Impl::release(std::uint64_t index) noexcept {
     next_[static_cast<std::size_t>(index)].store(old_index, std::memory_order_relaxed);
     const std::uint64_t new_head =
         pack_head(unpack_tag(old_head), static_cast<std::uint16_t>(avail + 1U), static_cast<std::uint16_t>(index));
+#if defined(__linux__)
+    // seq_cst orders our head_ update before notify_one_waiter()'s seq_cst load of
+    // unnotified_waiters_, pairing with register_waiter_or_acquire() to prevent lost wakeups.
+    if (head_.compare_exchange_weak(old_head, new_head, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+      notify_one_waiter();
+      return;
+    }
+#else
     if (head_.compare_exchange_weak(old_head, new_head, std::memory_order_release, std::memory_order_relaxed)) {
+      return;
+    }
+#endif
+  }
+}
+
+#if defined(__linux__)
+
+std::int32_t RegisteredMemoryPool::Impl::ensure_wake_event(std::int32_t& out_errno) noexcept {
+  const std::int32_t existing = wake_event_.load(std::memory_order_acquire);
+  if (existing >= 0) {
+    return existing;
+  }
+  const std::int32_t created = static_cast<std::int32_t>(::eventfd(0U, combine_flags(EFD_CLOEXEC, EFD_SEMAPHORE)));
+  if (created < 0) {
+    out_errno = static_cast<std::int32_t>(errno);
+    return -1;
+  }
+  std::int32_t expected = -1;
+  if (wake_event_.compare_exchange_strong(expected, created, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    return created;
+  }
+  // Another thread won the initialization race; drop the redundant descriptor.
+  static_cast<void>(::close(created));
+  return expected;
+}
+
+void RegisteredMemoryPool::Impl::unclaim_unnotified_waiter() noexcept {
+  std::uint64_t waiters = unnotified_waiters_.load(std::memory_order_relaxed);
+  while (waiters > 0U) {
+    if (unnotified_waiters_.compare_exchange_weak(waiters, waiters - 1U, std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed)) {
       return;
     }
   }
 }
+
+void RegisteredMemoryPool::Impl::notify_one_waiter() noexcept {
+  std::uint64_t waiters = unnotified_waiters_.load(std::memory_order_seq_cst);
+  while (waiters > 0U) {
+    if (unnotified_waiters_.compare_exchange_weak(waiters, waiters - 1U, std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed)) {
+      const std::int32_t event_fd = wake_event_.load(std::memory_order_acquire);
+      enforce_invariant(event_fd >= 0);
+      notify_wake_eventfd(event_fd, 1U);
+      return;
+    }
+  }
+}
+
+RegisteredMemoryPool::ParkResult
+RegisteredMemoryPool::Impl::register_waiter_or_acquire(bool already_active, std::uint64_t& out_index) noexcept {
+  std::int32_t err = 0;
+  const std::int32_t event_fd = ensure_wake_event(err);
+  if (event_fd < 0) {
+    if (already_active) {
+      decrement_active_waiters();
+    }
+    return ParkResult{ParkStatus::Error, -1, err};
+  }
+  // Publish our waiter registration before retrying acquire() with a seq_cst load of
+  // head_. This pairs directly with release()'s seq_cst CAS on head_ and seq_cst load
+  // of unnotified_waiters_, guaranteeing at least one side sees the other.
+  unnotified_waiters_.fetch_add(1U, std::memory_order_seq_cst);
+  if (acquire<std::memory_order_seq_cst>(out_index)) {
+    unclaim_unnotified_waiter();
+    if (already_active) {
+      decrement_active_waiters();
+    }
+    return ParkResult{ParkStatus::Acquired, -1, 0};
+  }
+  if (!already_active) {
+    increment_active_waiters();
+  }
+  return ParkResult{ParkStatus::Parked, event_fd, 0};
+}
+
+void RegisteredMemoryPool::Impl::increment_active_waiters() noexcept {
+  active_waiters_.fetch_add(1U, std::memory_order_relaxed);
+}
+
+void RegisteredMemoryPool::Impl::decrement_active_waiters() noexcept {
+  const std::uint64_t previous = active_waiters_.fetch_sub(1U, std::memory_order_acq_rel);
+  enforce_invariant(previous > 0U);
+}
+
+void RegisteredMemoryPool::Impl::abandon_waiter() noexcept {
+  unclaim_unnotified_waiter();
+  decrement_active_waiters();
+}
+
+RegisteredMemoryPool::WaiterGuard::WaiterGuard(WaiterGuard&& other) noexcept
+    : impl_(std::exchange(other.impl_, nullptr)) {}
+
+RegisteredMemoryPool::WaiterGuard& RegisteredMemoryPool::WaiterGuard::operator=(WaiterGuard&& other) noexcept {
+  if (this != &other) {
+    abandon();
+    impl_ = std::exchange(other.impl_, nullptr);
+  }
+  return *this;
+}
+
+RegisteredMemoryPool::WaiterGuard::~WaiterGuard() { abandon(); }
+
+void RegisteredMemoryPool::WaiterGuard::abandon() noexcept {
+  if (impl_ != nullptr) {
+    impl_->abandon_waiter();
+    impl_ = nullptr;
+  }
+}
+
+void RegisteredMemoryPool::WaiterGuard::finish() noexcept {
+  if (impl_ != nullptr) {
+    impl_->decrement_active_waiters();
+    impl_ = nullptr;
+  }
+}
+
+bool RegisteredMemoryPool::try_borrow_impl(Impl& pool, RegisteredBuffer& out) noexcept {
+  std::uint64_t index = 0;
+  if (!pool.acquire(index)) {
+    return false;
+  }
+  out = RegisteredBuffer(pool, index);
+  return true;
+}
+
+RegisteredMemoryPool::ParkResult RegisteredMemoryPool::register_waiter_or_borrow(Impl& pool, bool already_active,
+                                                                                 RegisteredBuffer& out) noexcept {
+  std::uint64_t index = 0;
+  const ParkResult result = pool.register_waiter_or_acquire(already_active, index);
+  if (result.status == ParkStatus::Acquired) {
+    out = RegisteredBuffer(pool, index);
+  }
+  return result;
+}
+
+#endif // defined(__linux__)
 
 RegisteredMemoryPool::RegisteredMemoryPool(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
