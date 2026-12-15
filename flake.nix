@@ -111,6 +111,7 @@
               pkgs.llvmPackages_18.clang-tools
               pkgs.git
               pkgs.go-task
+              pkgs.pkg-config
             ];
             env = {
               FETCHCONTENT_SOURCE_DIR_FMT = toString fetch_content_sources.fmt_source;

@@ -73,7 +73,8 @@ stdenv.mkDerivation {
 
   cmakeFlags = [
     # nixpkgs' cmake hook passes absolute install directories, which the
-    # relocatable generated dojio.pc cannot express; keep the GNUInstallDirs defaults
+    # relocatable generated dojio.pc cannot express; force the relative
+    # GNUInstallDirs layout (also the default pinned by CMakeLists.txt)
     "-DCMAKE_INSTALL_LIBDIR=lib"
     "-DCMAKE_INSTALL_INCLUDEDIR=include"
     (lib.cmakeBool "DOJIO_LTO_OPT" dojio_lto)

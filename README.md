@@ -236,6 +236,13 @@ package config. The library version is declared in the `VERSION` file and is exp
 runtime through `dojio::dojio_version()`, which returns the `(major, minor, patch)`
 tuple of `std::uint8_t`.
 
+Point `PKG_CONFIG_PATH` at the installed metadata to build a consumer:
+
+```sh
+export PKG_CONFIG_PATH=/path/to/prefix/lib/pkgconfig
+c++ -std=c++20 $(pkg-config --cflags dojio) app.cpp $(pkg-config --libs dojio) -o app
+```
+
 ### Formatting
 
 ```sh

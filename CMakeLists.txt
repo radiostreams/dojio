@@ -16,6 +16,15 @@ set(DOJIO_VERSION_MINOR ${PROJECT_VERSION_MINOR})
 set(DOJIO_VERSION_PATCH ${PROJECT_VERSION_PATCH})
 
 include(CTest)
+
+# GNUInstallDirs derives the library directory from the host distribution and
+# falls back to lib64 on 64-bit Linux systems it does not recognize as Debian
+# (this is what the nix CMake used by the CI does). The generated dojio.pc and
+# the install smoke test assume the conventional <prefix>/lib layout, so pin the
+# default to lib; an explicit -DCMAKE_INSTALL_LIBDIR=... still takes precedence.
+if(NOT DEFINED CMAKE_INSTALL_LIBDIR)
+    set(CMAKE_INSTALL_LIBDIR "lib" CACHE PATH "Object code libraries")
+endif()
 include(GNUInstallDirs)
 
 option(DOJIO_COVERAGE "Enable Dojio code coverage" OFF)
