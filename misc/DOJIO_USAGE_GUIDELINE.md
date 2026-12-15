@@ -51,3 +51,14 @@
 *Solution*: CSP is a style where you do chain your actions are chained by continuation (callback). That contrast with *classic* style where every funtion *return* values.
 
 *Consequences if not respected*: Reduced performance and potentially deadlock.
+
+### Rule #6: When using `effio::Switch::run`, do *NOT* reference local variables declared inside the `Switch::run` callback from forked child fibers
+
+*Reason*: `Switch::run(fn)` invokes `fn(sw)` and returns from `fn` **before** awaiting the forked child fibers (`wait_children()`). Any local variable declared inside `fn`'s body is destroyed as soon as `fn` returns — often before the child fibers even start executing.
+
+*Solution*:
+- Move ownership of per-fiber state (buffers, handles, `BoxPtr`) directly into each `sw.fork(...)` lambda by value / move capture.
+- When multiple child fibers must share state (counters, `Promise`, `Channel`, `Mutex`), declare that state in the **enclosing scope outside** `Switch::run(...)` so it stays alive until `Switch::run(...)` returns (after all children have finished).
+
+*Consequences if not respected*: Stack-use-after-return, dangling references, and memory corruption (immediately flagged by ASan).
+

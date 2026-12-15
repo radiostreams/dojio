@@ -108,7 +108,7 @@ template <typename E> struct GeneratorState {
     status = Status::Active;
     try {
       deep::match_with([this] { action->run(); }, [this] { status = Status::Finished; },
-                       handlers(on<E>([this](E effect, auto& k) {
+                       handlers(on<E>([this](E& effect, auto& k) {
                          enforce_precondition(status == Status::Active);
                          enforce_precondition(!current.has_value());
                          enforce_precondition(!continuation.has_value());

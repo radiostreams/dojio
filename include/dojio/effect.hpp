@@ -42,19 +42,21 @@
 // stack so every local destructor runs.
 
 #include <bitset>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory_resource>
 #include <optional>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/effect_context.hpp>
+#include <dojio/slot_table.hpp>
 
 namespace dojio::effio {
 
@@ -80,11 +82,31 @@ struct UnhandledTag {};
 inline constexpr UnhandledTag unhandled{};
 
 template <typename ResumeT, typename ReturnT> class Continuation;
+class TailResumeTag;
 
 namespace detail {
 
 /// Alias for the stackful-continuation runtime namespace.
 namespace context = ::dojio::detail::context;
+
+/// Generational identifier of a live FiberSegment inside ThreadEffectRuntime.
+/// Packed as 44-bit slot index + 20-bit generation by dojio::detail::SlotTable.
+struct SegmentId {
+  std::uint64_t value = 0;
+  constexpr bool operator==(const SegmentId& other) const = default;
+};
+
+/// Sentinel SegmentId that never matches any live segment.
+inline constexpr SegmentId k_invalid_segment_id{0};
+
+/// Named flag positions for EffectFrame::flags.
+inline constexpr std::size_t k_effect_flag_unwind = 0;
+
+/// Named flag positions for FiberSegment::c_boundary_flags.
+inline constexpr std::size_t k_c_boundary_flag_pending_unwind = 0;
+
+/// Internal accessor allowing dispatch_effect to validate a TailResumeTag's segment id.
+struct TailResumeAccess;
 
 /// Private exception type thrown inside perform() when a continuation is
 /// discontinued or destroyed while suspended. Caught by the segment trampoline
@@ -106,7 +128,7 @@ struct EffectFrame {
   void* effect_ptr = nullptr;            ///< the caller's `E` on its suspended stack
   void* result_ptr = nullptr;            ///< std::optional<ResultT>* (nullptr when void)
   std::exception_ptr resume_exception{}; ///< set by discontinue_with_exception
-  std::bitset<2> flags{};                ///< bit 0: unwind_requested, bit 1: consumed
+  std::bitset<1> flags{};                ///< bit k_effect_flag_unwind
 };
 
 /// Stack-allocated inside a drive loop; forms the thread-local chain of active
@@ -117,12 +139,17 @@ struct HandlerFrame {
   bool is_deep = true;
 };
 
+/// Base of the type-erased per-segment state.
+struct SegmentStateBase {
+  virtual ~SegmentStateBase() = default;
+};
+
 /// One heap-allocated guarded-stack segment executing a delimited computation.
-/// The runtime owns every live segment (ThreadEffectRuntime::segments); a
-/// Continuation is a non-owning one-shot handle to the suspended segment, so a
-/// continuation may escape arbitrarily far (queues, slot tables) and still be
-/// resumed safely later.
+/// The runtime owns every live segment in an O(1) generational SlotTable
+/// (ThreadEffectRuntime::segments); a Continuation holds a generational SegmentId
+/// handle so it is O(1) to validate and immune to ABA pointer reuse.
 struct FiberSegment {
+  SegmentId id = k_invalid_segment_id;
   context::PooledStack stack{};
   context::SwitchState switch_state{};
   context::Context saved_ctx{};
@@ -140,23 +167,18 @@ struct FiberSegment {
   // type-erased deep drive loop, entered by Continuation::resume(); nullptr for shallow
   void (*drive_fn)(FiberSegment* seg, void* final_slot) = nullptr;
   // type-erased state owning body / retc / handler_set (deep) or body (shallow)
-  BoxPtr<struct SegmentStateBase> state;
+  BoxPtr<SegmentStateBase> state;
 
   HandlerFrame* enclosing_handler = nullptr;
 
   // deferred unwind recorded by c_callback_boundary() when a discontinue happens
   // inside a C library callback frame; checked by check_pending_unwind()
-  std::bitset<1> c_boundary_flags{}; ///< bit 0: pending_unwind
+  std::bitset<1> c_boundary_flags{}; ///< bit k_c_boundary_flag_pending_unwind
   std::exception_ptr pending_c_exception{};
 
   std::uint32_t drive_depth = 0;
 
   ~FiberSegment();
-};
-
-/// Base of the type-erased per-segment state.
-struct SegmentStateBase {
-  virtual ~SegmentStateBase() = default;
 };
 
 /// Slot holding the body result (empty specialization for void bodies).
@@ -177,20 +199,26 @@ template <typename T> [[nodiscard]] void* slot_ptr(BodyResultSlot<T>& slot) noex
 
 /// Thread-local runtime anchor of the current OS thread.
 struct ThreadEffectRuntime {
-  context::SwitchState main_switch_state{};     ///< SwitchState of the OS thread's native stack
-  FiberSegment* current_segment = nullptr;      ///< nullptr on the native stack
-  HandlerFrame* current_handler = nullptr;      ///< innermost active HandlerFrame
-  std::vector<BoxPtr<FiberSegment>> segments{}; ///< owns every live segment
+  // Declared first so it is destroyed LAST (after `segments` returns all BoxPtrs).
+  std::pmr::unsynchronized_pool_resource segment_pool{};
+  context::SwitchState main_switch_state{}; ///< SwitchState of the OS thread's native stack
+  FiberSegment* current_segment = nullptr;  ///< nullptr on the native stack
+  HandlerFrame* current_handler = nullptr;  ///< innermost active HandlerFrame
+  /// Owns every live segment in O(1) indexed generational slots.
+  ::dojio::detail::SlotTable<BoxPtr<FiberSegment>, SegmentId> segments{64};
 
-  /// True when the runtime still owns seg (a continuation to a destroyed segment
-  /// resolves to false instead of dereferencing freed memory).
-  [[nodiscard]] bool owns_segment(const FiberSegment* seg) const noexcept {
-    for (const auto& s : segments) {
-      if (s.get() == seg) {
-        return true;
-      }
+  /// O(1) liveness check: true when the runtime still owns `id` with matching generation.
+  [[nodiscard]] bool owns_segment(SegmentId id) const noexcept {
+    return id != k_invalid_segment_id && segments.contains(id);
+  }
+
+  /// O(1) lookup returning the live FiberSegment*, or nullptr if `id` is stale/invalid.
+  [[nodiscard]] FiberSegment* find_segment(SegmentId id) noexcept {
+    FiberSegment* found = nullptr;
+    if (id != k_invalid_segment_id) {
+      static_cast<void>(segments.visit(id, [&](BoxPtr<FiberSegment>& box) { found = box.get(); }));
     }
-    return false;
+    return found;
   }
 };
 
@@ -203,12 +231,12 @@ struct ThreadEffectRuntime {
 /// the caller bookkeeping on return.
 [[gnu::noinline]] void switch_into_segment(FiberSegment* seg) noexcept;
 
-/// Removes seg from the runtime and destroys it (releasing its stack to the pool).
-void destroy_segment(FiberSegment* seg) noexcept;
+/// Removes `id` from the runtime in O(1) and destroys it (releasing its stack to the pool).
+void destroy_segment(SegmentId id) noexcept;
 
 /// Sets the unwind flag on the segment's active effect, switches into it once so
 /// perform() throws FiberUnwind and the stack unwinds, then destroys the segment.
-void unwind_and_destroy(FiberSegment* seg) noexcept;
+void unwind_and_destroy(SegmentId id) noexcept;
 
 /// Records a deferred unwind / exception on the current segment (c_callback_boundary).
 void mark_pending_unwind() noexcept;
@@ -220,6 +248,31 @@ void check_pending_unwind();
 
 /// Entry trampoline of every fresh segment (asm EntryFn; never returns).
 void segment_entry_trampoline(context::Transfer incoming) noexcept;
+
+} // namespace detail
+
+/// Opaque token returned by Continuation::resume_tail() to instruct an enclosing
+/// deep handler loop to resume the suspended computation without recursing on the
+/// handler's C++ stack (constant O(1) stack space).
+class TailResumeTag {
+public:
+  TailResumeTag(const TailResumeTag&) = default;
+  TailResumeTag& operator=(const TailResumeTag&) = default;
+
+private:
+  explicit constexpr TailResumeTag(detail::SegmentId id) noexcept : seg_id_(id) {}
+
+  detail::SegmentId seg_id_{};
+
+  template <typename, typename> friend class Continuation;
+  friend struct detail::TailResumeAccess;
+};
+
+namespace detail {
+
+struct TailResumeAccess {
+  [[nodiscard]] static constexpr SegmentId segment_id(const TailResumeTag& tag) noexcept { return tag.seg_id_; }
+};
 
 } // namespace detail
 
@@ -271,6 +324,19 @@ template <typename Fn, typename Ret> Ret c_callback_boundary(Fn&& fn, Ret on_unw
   }
 }
 
+/// Void-returning overload of c_callback_boundary for `extern "C" void cb(...)`.
+template <typename Fn>
+  requires(std::is_void_v<std::invoke_result_t<Fn&>>)
+void c_callback_boundary(Fn&& fn) noexcept {
+  try {
+    fn();
+  } catch (const detail::FiberUnwind&) {
+    detail::mark_pending_unwind();
+  } catch (...) {
+    detail::mark_pending_exception(std::current_exception());
+  }
+}
+
 /// Suspends the current computation up to the nearest enclosing handler matching
 /// E, returning the value supplied to Continuation::resume(). Zero heap allocation:
 /// the EffectFrame lives on the performing segment's own stack.
@@ -292,7 +358,7 @@ template <EffectType E> auto perform(E effect) -> typename std::remove_cvref_t<E
   if (frame.resume_exception) {
     std::rethrow_exception(frame.resume_exception);
   }
-  if (frame.flags.test(0)) {
+  if (frame.flags.test(detail::k_effect_flag_unwind)) {
     throw detail::FiberUnwind{};
   }
   if constexpr (!std::is_void_v<ResultT>) {
@@ -303,19 +369,19 @@ template <EffectType E> auto perform(E effect) -> typename std::remove_cvref_t<E
 
 /// One-shot move-only continuation of a suspended computation.
 ///
-/// Consumed via rvalue-qualified std::move(k).resume(value) / .discontinue() /
-/// .discontinue_with_exception(). Destroying an unresumed Continuation
-/// automatically discontinues and unwinds the suspended stack (RAII).
+/// Consumed via rvalue-qualified std::move(k).resume(value) / .resume_tail(value) /
+/// .discontinue() / .discontinue_with_exception(). Destroying an unresumed
+/// Continuation automatically discontinues and unwinds the suspended stack (RAII).
 template <typename ResumeT, typename ReturnT> class Continuation {
 public:
   Continuation() noexcept = default;
-  Continuation(Continuation&& other) noexcept : seg_(std::exchange(other.seg_, nullptr)) {}
+  Continuation(Continuation&& other) noexcept : id_(std::exchange(other.id_, detail::k_invalid_segment_id)) {}
   Continuation& operator=(Continuation&& other) noexcept {
     if (this != &other) {
-      if (seg_ != nullptr) {
+      if (valid()) {
         std::move(*this).discontinue();
       }
-      seg_ = std::exchange(other.seg_, nullptr);
+      id_ = std::exchange(other.id_, detail::k_invalid_segment_id);
     }
     return *this;
   }
@@ -327,16 +393,23 @@ public:
     }
   }
 
-  /// True while the runtime still owns the suspended segment.
-  [[nodiscard]] bool valid() const noexcept { return seg_ != nullptr && detail::thread_runtime().owns_segment(seg_); }
+  /// O(1) check: true while the runtime still owns the suspended segment.
+  [[nodiscard]] bool valid() const noexcept {
+    return id_ != detail::k_invalid_segment_id && detail::thread_runtime().owns_segment(id_);
+  }
   [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
 
   /// Resumes the continuation with `value`. Consumes *this (one-shot).
+  /// Note: calling resume() synchronously inside a deep handler clause recurses
+  /// one C++ stack frame per resume; prefer a 1-arg value clause or resume_tail()
+  /// for loops of many effects in constant O(1) stack space.
   template <typename T = ResumeT>
     requires(!std::is_void_v<T>)
   ReturnT resume(T value) && {
     enforce_precondition(valid());
-    detail::FiberSegment* seg = std::exchange(seg_, nullptr);
+    const detail::SegmentId id = std::exchange(id_, detail::k_invalid_segment_id);
+    detail::FiberSegment* seg = detail::thread_runtime().find_segment(id);
+    enforce_invariant(seg != nullptr && seg->active_effect != nullptr);
     auto* slot = static_cast<std::optional<T>*>(seg->active_effect->result_ptr);
     slot->emplace(std::move(value));
     return resume_drive<ReturnT>(seg);
@@ -347,34 +420,62 @@ public:
     requires(std::is_void_v<T>)
   ReturnT resume() && {
     enforce_precondition(valid());
-    detail::FiberSegment* seg = std::exchange(seg_, nullptr);
+    const detail::SegmentId id = std::exchange(id_, detail::k_invalid_segment_id);
+    detail::FiberSegment* seg = detail::thread_runtime().find_segment(id);
+    enforce_invariant(seg != nullptr);
     return resume_drive<ReturnT>(seg);
+  }
+
+  /// Tail-resumes the continuation with `value` in constant O(1) stack space.
+  /// Must be returned directly from an enclosing deep handler clause. Consumes *this.
+  template <typename T = ResumeT>
+    requires(!std::is_void_v<T>)
+  [[nodiscard]] TailResumeTag resume_tail(T value) && {
+    enforce_precondition(valid());
+    const detail::SegmentId id = std::exchange(id_, detail::k_invalid_segment_id);
+    detail::FiberSegment* seg = detail::thread_runtime().find_segment(id);
+    enforce_invariant(seg != nullptr && seg->active_effect != nullptr);
+    auto* slot = static_cast<std::optional<T>*>(seg->active_effect->result_ptr);
+    slot->emplace(std::move(value));
+    return TailResumeTag{id};
+  }
+
+  /// Tail-resumes a void-resume continuation in constant O(1) stack space.
+  /// Must be returned directly from an enclosing deep handler clause. Consumes *this.
+  template <typename T = ResumeT>
+    requires(std::is_void_v<T>)
+  [[nodiscard]] TailResumeTag resume_tail() && {
+    enforce_precondition(valid());
+    const detail::SegmentId id = std::exchange(id_, detail::k_invalid_segment_id);
+    return TailResumeTag{id};
   }
 
   /// Unwinds the suspended stack cleanly (running all destructors) without
   /// returning a value from perform(). Consumes *this (one-shot).
   void discontinue() && {
     enforce_precondition(valid());
-    detail::FiberSegment* seg = std::exchange(seg_, nullptr);
-    detail::unwind_and_destroy(seg);
+    const detail::SegmentId id = std::exchange(id_, detail::k_invalid_segment_id);
+    detail::unwind_and_destroy(id);
   }
 
   /// Releases ownership of the suspended segment WITHOUT unwinding it (used when
   /// a clause dynamically decides not to handle the effect: delegation must keep
   /// the segment alive for the outer handler). Consumes *this.
-  void dismiss() && noexcept { seg_ = nullptr; }
+  void dismiss() && noexcept { id_ = detail::k_invalid_segment_id; }
 
   /// Unwinds the suspended stack by rethrowing `err` at the perform() site.
   /// Consumes *this (one-shot).
   ReturnT discontinue_with_exception(std::exception_ptr err) && {
     enforce_precondition(valid());
-    detail::FiberSegment* seg = std::exchange(seg_, nullptr);
+    const detail::SegmentId id = std::exchange(id_, detail::k_invalid_segment_id);
+    detail::FiberSegment* seg = detail::thread_runtime().find_segment(id);
+    enforce_invariant(seg != nullptr && seg->active_effect != nullptr);
     seg->active_effect->resume_exception = std::move(err);
     return resume_drive<ReturnT>(seg);
   }
 
   /// Internal: the runtime and the dispatch machinery build continuations.
-  explicit Continuation(detail::FiberSegment* seg) noexcept : seg_(seg) {}
+  explicit Continuation(detail::SegmentId id) noexcept : id_(id) {}
 
 private:
   template <typename R> R resume_drive(detail::FiberSegment* seg) {
@@ -388,19 +489,22 @@ private:
 
   template <typename, typename> friend class Continuation;
 
-  detail::FiberSegment* seg_ = nullptr;
+  detail::SegmentId id_ = detail::k_invalid_segment_id;
 };
 
-/// Binds a concrete effect type E to a callable invoked as
-/// `fn(E effect, Continuation<E::result_type, ReturnT>& k)`. The callable may:
-///  - return ReturnT (always handles the effect; if it did not consume k, the
-///    continuation is discontinued — abandoned continuations unwind);
-///  - return std::variant<ReturnT, UnhandledTag> to decide dynamically whether to
-///    handle (returning UnhandledTag delegates to the outer handler; k must stay valid);
+/// Binds a concrete effect type E to a callable invoked either as:
+///  - `fn(E effect) -> E::result_type` (deep handlers only: tail-resumptive in O(1)
+///    stack space without constructing a Continuation); or
+///  - `fn(E effect, Continuation<E::result_type, ReturnT>& k)` (or `fn(E& effect, k)`
+///    when delegating move-only effects with UnhandledTag).
+/// A 2-arg callable may:
+///  - return ReturnT (always handles; unconsumed k is discontinued);
+///  - return TailResumeTag (via std::move(k).resume_tail(...)) to resume in O(1) stack;
+///  - return std::variant<ReturnT, TailResumeTag> / std::variant<ReturnT, UnhandledTag>
+///    / std::variant<ReturnT, TailResumeTag, UnhandledTag>;
 ///  - when ReturnT is void, return void (k consumed = handled/parked, k untouched =
-///    delegated) or bool (false = delegate).
-/// The continuation is passed by reference so a clause can store it (parking) or
-/// consume it with std::move(k).resume(...).
+///    delegated), bool (false = delegate), TailResumeTag, or
+///    std::variant<TailResumeTag, UnhandledTag>.
 template <EffectType E, typename Fn> struct EffectClause {
   using effect_type = E;
   Fn fn;
@@ -424,10 +528,19 @@ namespace detail {
 
 /// Outcome of dispatching a performed effect to a handler set.
 enum class DispatchOutcome : std::uint8_t {
-  Delegate, ///< no clause matched (or a clause returned unhandled): bubble to the outer handler
-  Parked,   ///< a void clause consumed the continuation and the segment is still suspended
-  Final,    ///< a clause produced the final result of the handled computation
+  Delegate,    ///< no clause matched (or a clause returned unhandled): bubble to the outer handler
+  Parked,      ///< a void clause consumed the continuation and the segment is still suspended
+  Final,       ///< a clause produced the final result of the handled computation
+  TailResumed, ///< a deep clause supplied the resume value in-place; loop without recursing
 };
+
+/// Safely classifies a consumed continuation without dereferencing a freed segment.
+[[nodiscard]] inline DispatchOutcome classify_consumed(SegmentId seg_id, const FiberSegment* seg) noexcept {
+  if (!thread_runtime().owns_segment(seg_id)) {
+    return DispatchOutcome::Final;
+  }
+  return (seg->yield_status == YieldStatus::Performed) ? DispatchOutcome::Parked : DispatchOutcome::Final;
+}
 
 /// Tries every clause of the handler set against the performed effect. The
 /// factory builds the per-clause continuation handle (deep Continuation or
@@ -435,82 +548,181 @@ enum class DispatchOutcome : std::uint8_t {
 template <typename FinalRet, typename HS, typename Factory>
 auto dispatch_effect(EffectFrame* eff, FiberSegment* seg, HS& handler_set, OptionalSlot<FinalRet>& out,
                      Factory&& factory) -> DispatchOutcome {
+  const SegmentId seg_id = seg->id;
   DispatchOutcome outcome = DispatchOutcome::Delegate;
   bool matched = false;
   std::apply(
       [&](auto&... clauses) {
-        auto try_one = [&](auto& clause) {
-          if (matched) {
-            return;
-          }
-          using ClauseT = std::remove_cvref_t<decltype(clause)>;
-          using E = typename ClauseT::effect_type;
-          if (eff->type_id != effect_type_id<E>()) {
-            return;
-          }
-          matched = true;
-          using ResumeT = typename E::result_type;
-          auto k = factory.template make<ResumeT>(seg);
-          E effect = std::move(*static_cast<E*>(eff->effect_ptr));
-          using FnRet = std::invoke_result_t<decltype(clause.fn), E, decltype(k)&>;
-          if constexpr (std::is_void_v<FinalRet>) {
-            if constexpr (std::is_void_v<FnRet>) {
-              clause.fn(std::move(effect), k);
-              if (!k.valid()) {
-                // the clause consumed the continuation (resumed / parked / discontinued)
-                outcome =
-                    (seg->yield_status == YieldStatus::Performed) ? DispatchOutcome::Parked : DispatchOutcome::Final;
-              } else {
-                // a void return without consuming k means "not handled here":
-                // take the continuation back without unwinding (delegation keeps
-                // the suspended segment alive for the outer handler)
-                std::move(k).dismiss();
-                outcome = DispatchOutcome::Delegate;
-              }
-            } else {
-              static_assert(std::is_same_v<FnRet, bool>, "a void-result clause must return void or bool");
-              const bool handled = clause.fn(std::move(effect), k);
-              if (!handled) {
-                std::move(k).dismiss();
-                outcome = DispatchOutcome::Delegate;
-              } else if (!k.valid()) {
-                outcome =
-                    (seg->yield_status == YieldStatus::Performed) ? DispatchOutcome::Parked : DispatchOutcome::Final;
-              } else {
-                std::move(k).discontinue();
-                outcome = DispatchOutcome::Final;
-              }
+        if constexpr (sizeof...(clauses) > 0) {
+          auto try_one = [&](auto& clause) {
+            if (matched) {
+              return;
             }
-          } else {
-            if constexpr (std::is_same_v<FnRet, FinalRet>) {
-              FinalRet value = clause.fn(std::move(effect), k);
-              if (k.valid()) {
-                // handled directly without resuming: the continuation is abandoned
-                std::move(k).discontinue();
-              }
-              out.value.emplace(std::move(value));
-              outcome = DispatchOutcome::Final;
-            } else {
-              static_assert(std::is_same_v<FnRet, std::variant<FinalRet, UnhandledTag>>,
-                            "a non-void clause must return ReturnT or std::variant<ReturnT, UnhandledTag>");
-              auto value = clause.fn(std::move(effect), k);
-              if (std::holds_alternative<UnhandledTag>(value)) {
-                // delegate: the clause must not have consumed the continuation;
-                // take it back without unwinding so the outer handler can resume it
-                enforce_precondition(k.valid());
-                std::move(k).dismiss();
-                outcome = DispatchOutcome::Delegate;
+            using ClauseT = std::remove_cvref_t<decltype(clause)>;
+            using E = typename ClauseT::effect_type;
+            if (eff->type_id != effect_type_id<E>()) {
+              return;
+            }
+            matched = true;
+            using ResumeT = typename E::result_type;
+            auto k = factory.template make<ResumeT>(seg_id);
+            using K = decltype(k);
+            auto* typed_eff = static_cast<E*>(eff->effect_ptr);
+
+            constexpr bool k_takes_lval_and_k = std::is_invocable_v<decltype(clause.fn), E&, K&>;
+            constexpr bool k_takes_rval_and_k = std::is_invocable_v<decltype(clause.fn), E, K&>;
+            constexpr bool k_is_two_arg = k_takes_lval_and_k || k_takes_rval_and_k;
+
+            if constexpr (!k_is_two_arg) {
+              // 1-arg tail-resumptive clause: fn(E) -> E::result_type, O(1) stack space.
+              // k stays alive across the call so an exception from clause.fn unwinds seg.
+              static_assert(Factory::is_deep, "1-argument tail-resumptive clauses are only supported on deep handlers");
+              static_assert(std::is_invocable_v<decltype(clause.fn), E>,
+                            "effect clause must be invocable as fn(E) or fn(E, Continuation&)");
+              E effect = std::move(*typed_eff);
+              if constexpr (std::is_void_v<ResumeT>) {
+                static_assert(std::is_void_v<std::invoke_result_t<decltype(clause.fn), E>>,
+                              "1-argument clause for a void effect must return void");
+                clause.fn(std::move(effect));
               } else {
-                if (k.valid()) {
-                  std::move(k).discontinue();
+                auto* slot = static_cast<std::optional<ResumeT>*>(eff->result_ptr);
+                slot->emplace(clause.fn(std::move(effect)));
+              }
+              std::move(k).dismiss();
+              outcome = DispatchOutcome::TailResumed;
+              return;
+            } else {
+              using FnRet =
+                  typename std::conditional_t<k_takes_lval_and_k, std::invoke_result<decltype(clause.fn), E&, K&>,
+                                              std::invoke_result<decltype(clause.fn), E, K&>>::type;
+
+              // TailResumeTag return (valid for both void and non-void FinalRet on deep handlers)
+              if constexpr (std::is_same_v<FnRet, TailResumeTag>) {
+                static_assert(Factory::is_deep, "resume_tail() is only supported on deep handlers");
+                const TailResumeTag tag = clause.fn(std::move(*typed_eff), k);
+                enforce_precondition(!k.valid());
+                enforce_precondition(TailResumeAccess::segment_id(tag) == seg_id);
+                outcome = DispatchOutcome::TailResumed;
+              } else if constexpr (std::is_void_v<FinalRet>) {
+                if constexpr (std::is_void_v<FnRet>) {
+                  // Pass lvalue E& whenever possible so dynamic delegation never sees a moved-from effect.
+                  if constexpr (k_takes_lval_and_k) {
+                    clause.fn(*typed_eff, k);
+                  } else {
+                    clause.fn(std::move(*typed_eff), k);
+                  }
+                  if (!k.valid()) {
+                    outcome = classify_consumed(seg_id, seg);
+                  } else {
+                    // Cannot delegate after having moved out of a move-only effect; take E& instead.
+                    enforce_precondition(k_takes_lval_and_k);
+                    std::move(k).dismiss();
+                    outcome = DispatchOutcome::Delegate;
+                  }
+                } else if constexpr (std::is_same_v<FnRet, bool>) {
+                  const bool handled = [&]() {
+                    if constexpr (k_takes_lval_and_k) {
+                      return clause.fn(*typed_eff, k);
+                    } else {
+                      return clause.fn(std::move(*typed_eff), k);
+                    }
+                  }();
+                  if (!handled) {
+                    enforce_precondition(k.valid());
+                    enforce_precondition(k_takes_lval_and_k);
+                    std::move(k).dismiss();
+                    outcome = DispatchOutcome::Delegate;
+                  } else if (!k.valid()) {
+                    outcome = classify_consumed(seg_id, seg);
+                  } else {
+                    std::move(k).discontinue();
+                    outcome = DispatchOutcome::Final;
+                  }
+                } else {
+                  static_assert(std::is_same_v<FnRet, std::variant<TailResumeTag, UnhandledTag>>,
+                                "a void-result clause must return void, bool, TailResumeTag, or "
+                                "std::variant<TailResumeTag, UnhandledTag>");
+                  static_assert(Factory::is_deep, "resume_tail() is only supported on deep handlers");
+                  static_assert(k_takes_lval_and_k,
+                                "a delegating clause on a move-only effect must accept E& instead of E by value");
+                  auto value = clause.fn(*typed_eff, k);
+                  if (std::holds_alternative<UnhandledTag>(value)) {
+                    enforce_precondition(k.valid());
+                    std::move(k).dismiss();
+                    outcome = DispatchOutcome::Delegate;
+                  } else {
+                    enforce_precondition(!k.valid());
+                    enforce_precondition(TailResumeAccess::segment_id(std::get<TailResumeTag>(value)) == seg_id);
+                    outcome = DispatchOutcome::TailResumed;
+                  }
                 }
-                out.value.emplace(std::move(std::get<FinalRet>(std::move(value))));
-                outcome = DispatchOutcome::Final;
+              } else {
+                if constexpr (std::is_same_v<FnRet, FinalRet>) {
+                  FinalRet value = clause.fn(std::move(*typed_eff), k);
+                  if (k.valid()) {
+                    std::move(k).discontinue();
+                  }
+                  out.value.emplace(std::move(value));
+                  outcome = DispatchOutcome::Final;
+                } else if constexpr (std::is_same_v<FnRet, std::variant<FinalRet, TailResumeTag>>) {
+                  static_assert(Factory::is_deep, "resume_tail() is only supported on deep handlers");
+                  auto value = clause.fn(std::move(*typed_eff), k);
+                  if (std::holds_alternative<TailResumeTag>(value)) {
+                    enforce_precondition(!k.valid());
+                    enforce_precondition(TailResumeAccess::segment_id(std::get<TailResumeTag>(value)) == seg_id);
+                    outcome = DispatchOutcome::TailResumed;
+                  } else {
+                    if (k.valid()) {
+                      std::move(k).discontinue();
+                    }
+                    out.value.emplace(std::move(std::get<FinalRet>(std::move(value))));
+                    outcome = DispatchOutcome::Final;
+                  }
+                } else if constexpr (std::is_same_v<FnRet, std::variant<FinalRet, UnhandledTag>>) {
+                  static_assert(k_takes_lval_and_k,
+                                "a delegating clause on a move-only effect must accept E& instead of E by value");
+                  auto value = clause.fn(*typed_eff, k);
+                  if (std::holds_alternative<UnhandledTag>(value)) {
+                    enforce_precondition(k.valid());
+                    std::move(k).dismiss();
+                    outcome = DispatchOutcome::Delegate;
+                  } else {
+                    if (k.valid()) {
+                      std::move(k).discontinue();
+                    }
+                    out.value.emplace(std::move(std::get<FinalRet>(std::move(value))));
+                    outcome = DispatchOutcome::Final;
+                  }
+                } else {
+                  static_assert(std::is_same_v<FnRet, std::variant<FinalRet, TailResumeTag, UnhandledTag>>,
+                                "a non-void clause must return ReturnT, TailResumeTag, "
+                                "std::variant<ReturnT, TailResumeTag>, std::variant<ReturnT, UnhandledTag>, or "
+                                "std::variant<ReturnT, TailResumeTag, UnhandledTag>");
+                  static_assert(Factory::is_deep, "resume_tail() is only supported on deep handlers");
+                  static_assert(k_takes_lval_and_k,
+                                "a delegating clause on a move-only effect must accept E& instead of E by value");
+                  auto value = clause.fn(*typed_eff, k);
+                  if (std::holds_alternative<UnhandledTag>(value)) {
+                    enforce_precondition(k.valid());
+                    std::move(k).dismiss();
+                    outcome = DispatchOutcome::Delegate;
+                  } else if (std::holds_alternative<TailResumeTag>(value)) {
+                    enforce_precondition(!k.valid());
+                    enforce_precondition(TailResumeAccess::segment_id(std::get<TailResumeTag>(value)) == seg_id);
+                    outcome = DispatchOutcome::TailResumed;
+                  } else {
+                    if (k.valid()) {
+                      std::move(k).discontinue();
+                    }
+                    out.value.emplace(std::move(std::get<FinalRet>(std::move(value))));
+                    outcome = DispatchOutcome::Final;
+                  }
+                }
               }
             }
-          }
-        };
-        (try_one(clauses), ...);
+          };
+          (try_one(clauses), ...);
+        }
       },
       handler_set.clauses);
   return outcome;
@@ -518,31 +730,46 @@ auto dispatch_effect(EffectFrame* eff, FiberSegment* seg, HS& handler_set, Optio
 
 /// Continuation factory for deep handlers.
 template <typename FinalRet> struct DeepContinuationFactory {
-  template <typename ResumeT> [[nodiscard]] auto make(FiberSegment* seg) const {
-    return Continuation<ResumeT, FinalRet>{seg};
+  static constexpr bool is_deep = true;
+  template <typename ResumeT> [[nodiscard]] auto make(SegmentId seg_id) const {
+    return Continuation<ResumeT, FinalRet>{seg_id};
   }
 };
 
 /// The deep drive loop: runs seg (starting its body on the first entry) until it
 /// returns, throws, is unwound, or parks. On Returned, applies retc into final_slot.
 ///
-/// NOTE: seg may be destroyed on the terminal paths (Returned/Unwound/Threw/Final),
-/// so drive_depth is decremented BEFORE any destroy and the scope-exit guard only
-/// pops the handler frame (which lives on the caller's stack, never on seg).
+/// DriveGuard restores the handler chain, decrements drive_depth, and destroys the
+/// segment on any terminal exit (including exceptions thrown by retc or clauses).
 template <typename FinalRet, typename StateT> void drive_deep(FiberSegment* seg, OptionalSlot<FinalRet>& final_slot) {
   auto* state = static_cast<StateT*>(seg->state.get());
   using BodyRet = typename StateT::body_ret;
   ThreadEffectRuntime& rt = thread_runtime();
+  const SegmentId seg_id = seg->id;
   HandlerFrame frame{rt.current_handler, seg, /*is_deep=*/true};
   rt.current_handler = &frame;
   seg->drive_depth += 1;
   const bool outermost = (seg->drive_depth == 1);
-  struct RestoreHandler {
+
+  struct DriveGuard {
     ThreadEffectRuntime& rt;
     HandlerFrame& frame;
-    ~RestoreHandler() { rt.current_handler = frame.parent; }
-  } restore{rt, frame};
-  static_cast<void>(restore);
+    SegmentId seg_id;
+    bool outermost;
+    bool released = false;
+    ~DriveGuard() {
+      rt.current_handler = frame.parent;
+      if (!released) {
+        FiberSegment* live = rt.find_segment(seg_id);
+        if (live != nullptr) {
+          live->drive_depth -= 1;
+          if (outermost && live->yield_status != YieldStatus::Performed) {
+            destroy_segment(seg_id);
+          }
+        }
+      }
+    }
+  } guard{rt, frame, seg_id, outermost};
 
   for (;;) {
     switch_into_segment(seg);
@@ -555,27 +782,19 @@ template <typename FinalRet, typename StateT> void drive_deep(FiberSegment* seg,
           static_cast<void>(state->retc());
         }
       } else {
-        final_slot.value.emplace(state->retc(std::move(*state->slot.value)));
-      }
-      seg->drive_depth -= 1; // before any destroy: seg may be freed below
-      if (outermost && rt.owns_segment(seg)) {
-        destroy_segment(seg);
+        if constexpr (!std::is_void_v<FinalRet>) {
+          final_slot.value.emplace(state->retc(std::move(*state->slot.value)));
+        } else {
+          static_cast<void>(state->retc(std::move(*state->slot.value)));
+        }
       }
       return;
     }
     case YieldStatus::Unwound: {
-      seg->drive_depth -= 1;
-      if (outermost && rt.owns_segment(seg)) {
-        destroy_segment(seg);
-      }
       return;
     }
     case YieldStatus::Threw: {
       std::exception_ptr err = seg->body_exception;
-      seg->drive_depth -= 1;
-      if (outermost && rt.owns_segment(seg)) {
-        destroy_segment(seg);
-      }
       std::rethrow_exception(err);
     }
     case YieldStatus::Performed: {
@@ -587,48 +806,51 @@ template <typename FinalRet, typename StateT> void drive_deep(FiberSegment* seg,
       const DispatchOutcome outcome =
           dispatch_effect<FinalRet>(eff, seg, state->handler_set, clause_value, DeepContinuationFactory<FinalRet>{});
       rt.current_handler = &frame;
+      if (outcome == DispatchOutcome::TailResumed) {
+        // resume value is already in eff->result_ptr: loop in O(1) stack space
+        continue;
+      }
       if (outcome == DispatchOutcome::Delegate) {
         // no clause matched: delegate to the enclosing handler by suspending the
         // segment that runs this handler loop, so the outer handler receives the
         // same effect (the C++ call stack of this drive loop IS the spliced chain)
         if (frame.parent == nullptr) {
-          // reached the top of the stack with no matching handler
+          // reached the top of the stack with no matching handler: unwind and destroy
+          // seg before failing the contract so no stack or segment leaks
+          guard.released = true;
+          seg->drive_depth -= 1;
+          unwind_and_destroy(seg_id);
           enforce_precondition(false);
         }
         suspend_current_segment(eff);
-        if (eff->flags.test(0)) {
+        if (eff->flags.test(k_effect_flag_unwind)) {
           // the outer handler discontinued us: unwind this segment first, then
           // propagate the unwind out of the current (handler) segment
-          seg->drive_depth -= 1; // before unwind_and_destroy frees seg
-          unwind_and_destroy(seg);
+          guard.released = true;
+          seg->drive_depth -= 1;
+          unwind_and_destroy(seg_id);
           throw FiberUnwind{};
         }
         continue;
       }
       if (outcome == DispatchOutcome::Parked) {
         // the continuation escaped (stored by the clause); the segment stays alive
-        seg->drive_depth -= 1;
         return;
       }
       // Final: a clause produced the result. If the segment is still alive and
-      // suspended at the perform (the clause parked or abandoned it), unwind it
-      // before destroying. (The clause may also have discontinued/destroyed it,
-      // in which case seg is already freed and must not be touched — owns_segment
-      // only compares the pointer value, so it is safe on freed memory.)
+      // suspended at the perform (the clause abandoned it), unwind it before
+      // destroying.
       if constexpr (!std::is_void_v<FinalRet>) {
         final_slot.value.emplace(std::move(*clause_value.value));
       }
-      if (!rt.owns_segment(seg)) {
+      if (!rt.owns_segment(seg_id)) {
         return; // the clause destroyed the segment itself (e.g. discontinue())
       }
       if (seg->yield_status == YieldStatus::Performed) {
-        seg->drive_depth -= 1; // before unwind_and_destroy frees seg
-        unwind_and_destroy(seg);
+        guard.released = true;
+        seg->drive_depth -= 1;
+        unwind_and_destroy(seg_id);
         return;
-      }
-      seg->drive_depth -= 1;
-      if (outermost) {
-        destroy_segment(seg);
       }
       return;
     }
@@ -682,18 +904,28 @@ template <typename BodyFn> struct ShallowState : SegmentStateBase {
   BodyResultSlot<body_ret> slot{};
 };
 
-/// Allocates a segment with its stack and state, registers it with the runtime
-/// and returns the raw pointer (owned by the runtime from here on).
+/// Allocates a segment with its stack and state from the thread-local pmr pool,
+/// registers it in the O(1) SlotTable, and returns the raw pointer (owned by the runtime).
 template <typename StateT, typename... Args> FiberSegment* make_segment(StackOptions stack_options, Args&&... args) {
-  auto seg = BoxPtr<FiberSegment>::make();
-  FiberSegment* raw = seg.get();
-  raw->stack = context::thread_stack_pool().acquire(stack_options.stack_size);
-  raw->switch_state.bounds = context::StackBounds{raw->stack.usable_bottom, raw->stack.usable_size};
-  raw->state = BoxPtr<StateT>::make(std::forward<Args>(args)...);
-  raw->body_trampoline = &body_trampoline_erased<StateT>;
-  raw->saved_ctx = dojio_make_context(raw->stack.usable_top, raw->stack.usable_size, &segment_entry_trampoline);
-  thread_runtime().segments.push_back(std::move(seg));
-  return raw;
+  ThreadEffectRuntime& rt = thread_runtime();
+  const SegmentId id = rt.segments.reserve_id();
+  try {
+    std::pmr::polymorphic_allocator<FiberSegment> seg_alloc{&rt.segment_pool};
+    auto seg = BoxPtr<FiberSegment>::make_with_allocator(seg_alloc);
+    FiberSegment* raw = seg.get();
+    raw->id = id;
+    raw->stack = context::thread_stack_pool().acquire(stack_options.stack_size);
+    raw->switch_state.bounds = context::StackBounds{raw->stack.usable_bottom, raw->stack.usable_size};
+    std::pmr::polymorphic_allocator<StateT> state_alloc{&rt.segment_pool};
+    raw->state = BoxPtr<StateT>::make_with_allocator(state_alloc, std::forward<Args>(args)...);
+    raw->body_trampoline = &body_trampoline_erased<StateT>;
+    raw->saved_ctx = dojio_make_context(raw->stack.usable_top, raw->stack.usable_size, &segment_entry_trampoline);
+    rt.segments.assign(id, std::move(seg));
+    return raw;
+  } catch (...) {
+    rt.segments.erase(id);
+    throw;
+  }
 }
 
 } // namespace detail
@@ -755,13 +987,14 @@ namespace effdetail = ::dojio::effio::detail;
 template <typename ResumeT, typename BodyRet> class ShallowContinuation {
 public:
   ShallowContinuation() noexcept = default;
-  ShallowContinuation(ShallowContinuation&& other) noexcept : seg_(std::exchange(other.seg_, nullptr)) {}
+  ShallowContinuation(ShallowContinuation&& other) noexcept
+      : id_(std::exchange(other.id_, effdetail::k_invalid_segment_id)) {}
   ShallowContinuation& operator=(ShallowContinuation&& other) noexcept {
     if (this != &other) {
-      if (seg_ != nullptr) {
+      if (valid()) {
         std::move(*this).discontinue();
       }
-      seg_ = std::exchange(other.seg_, nullptr);
+      id_ = std::exchange(other.id_, effdetail::k_invalid_segment_id);
     }
     return *this;
   }
@@ -773,28 +1006,28 @@ public:
     }
   }
 
-  /// True while the runtime still owns the suspended segment.
+  /// O(1) check: true while the runtime still owns the suspended segment.
   [[nodiscard]] bool valid() const noexcept {
-    return seg_ != nullptr && effdetail::thread_runtime().owns_segment(seg_);
+    return id_ != effdetail::k_invalid_segment_id && effdetail::thread_runtime().owns_segment(id_);
   }
   [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
 
   /// Unwinds the suspended stack cleanly (running all destructors). Consumes *this.
   void discontinue() && {
     enforce_precondition(valid());
-    effdetail::FiberSegment* seg = std::exchange(seg_, nullptr);
-    effdetail::unwind_and_destroy(seg);
+    const effdetail::SegmentId id = std::exchange(id_, effdetail::k_invalid_segment_id);
+    effdetail::unwind_and_destroy(id);
   }
 
   /// Releases ownership WITHOUT unwinding (delegation keeps the segment alive).
-  void dismiss() && noexcept { seg_ = nullptr; }
+  void dismiss() && noexcept { id_ = effdetail::k_invalid_segment_id; }
 
   /// Internal: the runtime and the dispatch machinery build continuations.
-  explicit ShallowContinuation(effdetail::FiberSegment* seg) noexcept : seg_(seg) {}
+  explicit ShallowContinuation(effdetail::SegmentId id) noexcept : id_(id) {}
 
 private:
-  /// Releases the raw segment pointer to the driver (continue_with).
-  [[nodiscard]] effdetail::FiberSegment* release() noexcept { return std::exchange(seg_, nullptr); }
+  /// Releases the segment id to the driver (continue_with).
+  [[nodiscard]] effdetail::SegmentId release() noexcept { return std::exchange(id_, effdetail::k_invalid_segment_id); }
 
   template <typename, typename> friend class ShallowContinuation;
   template <typename ResumeT2, typename BodyRet2, typename RetFn, typename... Clauses>
@@ -804,15 +1037,16 @@ private:
   friend auto continue_with(ShallowContinuation<void, BodyRet2> k, RetFn&& retc, HandlerSet<Clauses...> handler_set);
   template <typename BodyFn> friend auto fiber(BodyFn&& body, StackOptions stack_options);
 
-  effdetail::FiberSegment* seg_ = nullptr;
+  effdetail::SegmentId id_ = effdetail::k_invalid_segment_id;
 };
 
 namespace detail {
 
 /// Continuation factory for shallow handlers.
 template <typename BodyRet> struct ShallowContinuationFactory {
-  template <typename ResumeT> [[nodiscard]] auto make(effdetail::FiberSegment* seg) const {
-    return shallow::ShallowContinuation<ResumeT, BodyRet>{seg};
+  static constexpr bool is_deep = false;
+  template <typename ResumeT> [[nodiscard]] auto make(effdetail::SegmentId seg_id) const {
+    return shallow::ShallowContinuation<ResumeT, BodyRet>{seg_id};
   }
 };
 
@@ -821,14 +1055,24 @@ template <typename BodyRet> struct ShallowContinuationFactory {
 template <typename FinalRet, typename BodyRet, typename RetFn, typename HS>
 auto drive_shallow(effdetail::FiberSegment* seg, RetFn& retc, HS& handler_set) -> effdetail::OptionalSlot<FinalRet> {
   effdetail::ThreadEffectRuntime& rt = effdetail::thread_runtime();
+  const effdetail::SegmentId seg_id = seg->id;
   effdetail::HandlerFrame frame{rt.current_handler, seg, /*is_deep=*/false};
   rt.current_handler = &frame;
   struct Restore {
     effdetail::ThreadEffectRuntime& rt;
     effdetail::HandlerFrame& frame;
-    ~Restore() { rt.current_handler = frame.parent; }
-  } restore{rt, frame};
-  static_cast<void>(restore);
+    effdetail::SegmentId seg_id;
+    bool released = false;
+    ~Restore() {
+      rt.current_handler = frame.parent;
+      if (!released) {
+        effdetail::FiberSegment* live = rt.find_segment(seg_id);
+        if (live != nullptr && live->yield_status != effdetail::YieldStatus::Performed) {
+          effdetail::destroy_segment(seg_id);
+        }
+      }
+    }
+  } restore{rt, frame, seg_id};
 
   for (;;) {
     effdetail::switch_into_segment(seg);
@@ -842,24 +1086,21 @@ auto drive_shallow(effdetail::FiberSegment* seg, RetFn& retc, HS& handler_set) -
           static_cast<void>(retc());
         }
       } else {
-        out.value.emplace(retc(std::move(*static_cast<std::optional<BodyRet>*>(seg->body_result_ptr))));
-      }
-      if (rt.owns_segment(seg)) {
-        effdetail::destroy_segment(seg);
+        auto* body_opt = static_cast<std::optional<BodyRet>*>(seg->body_result_ptr);
+        enforce_invariant(body_opt != nullptr && body_opt->has_value());
+        if constexpr (!std::is_void_v<FinalRet>) {
+          out.value.emplace(retc(std::move(**body_opt)));
+        } else {
+          static_cast<void>(retc(std::move(**body_opt)));
+        }
       }
       return out;
     }
     case effdetail::YieldStatus::Unwound: {
-      if (rt.owns_segment(seg)) {
-        effdetail::destroy_segment(seg);
-      }
       throw effdetail::FiberUnwind{};
     }
     case effdetail::YieldStatus::Threw: {
       std::exception_ptr err = seg->body_exception;
-      if (rt.owns_segment(seg)) {
-        effdetail::destroy_segment(seg);
-      }
       std::rethrow_exception(err);
     }
     case effdetail::YieldStatus::Performed: {
@@ -871,11 +1112,14 @@ auto drive_shallow(effdetail::FiberSegment* seg, RetFn& retc, HS& handler_set) -
       rt.current_handler = &frame;
       if (outcome == effdetail::DispatchOutcome::Delegate) {
         if (frame.parent == nullptr) {
+          restore.released = true;
+          effdetail::unwind_and_destroy(seg_id);
           enforce_precondition(false);
         }
         effdetail::suspend_current_segment(eff);
-        if (eff->flags.test(0)) {
-          effdetail::unwind_and_destroy(seg);
+        if (eff->flags.test(effdetail::k_effect_flag_unwind)) {
+          restore.released = true;
+          effdetail::unwind_and_destroy(seg_id);
           throw effdetail::FiberUnwind{};
         }
         continue;
@@ -884,10 +1128,8 @@ auto drive_shallow(effdetail::FiberSegment* seg, RetFn& retc, HS& handler_set) -
         return effdetail::OptionalSlot<FinalRet>{};
       }
       // Final: the clause returned a value. If the segment is still suspended at
-      // the perform (the clause parked the shallow continuation), leave it alive.
-      if (rt.owns_segment(seg) && seg->yield_status != effdetail::YieldStatus::Performed) {
-        effdetail::destroy_segment(seg);
-      }
+      // the perform (the clause parked the shallow continuation), leave it alive;
+      // otherwise ~Restore() destroys it.
       return clause_value;
     }
     }
@@ -904,7 +1146,7 @@ auto fiber(BodyFn&& body, StackOptions stack_options = StackOptions{})
   using BodyRet = std::invoke_result_t<CleanBody&>;
   using State = effdetail::ShallowState<CleanBody>;
   effdetail::FiberSegment* seg = effdetail::make_segment<State>(stack_options, std::forward<BodyFn>(body));
-  return ShallowContinuation<void, BodyRet>{seg};
+  return ShallowContinuation<void, BodyRet>{seg->id};
 }
 
 /// Resumes `k` for at most ONE effect step under `(retc, handler_set)`.
@@ -914,7 +1156,8 @@ auto continue_with(ShallowContinuation<ResumeT, BodyRet> k, ResumeT value, RetFn
                    HandlerSet<Clauses...> handler_set) {
   using CleanRet = std::decay_t<RetFn>;
   using FinalRet = typename effdetail::FinalRetOf<CleanRet, BodyRet>::type;
-  effdetail::FiberSegment* seg = k.release();
+  const effdetail::SegmentId seg_id = k.release();
+  effdetail::FiberSegment* seg = effdetail::thread_runtime().find_segment(seg_id);
   enforce_precondition(seg != nullptr);
   if constexpr (!std::is_void_v<ResumeT>) {
     auto* slot = static_cast<std::optional<ResumeT>*>(seg->active_effect->result_ptr);
@@ -932,7 +1175,8 @@ template <typename BodyRet, typename RetFn, typename... Clauses>
 auto continue_with(ShallowContinuation<void, BodyRet> k, RetFn&& retc, HandlerSet<Clauses...> handler_set) {
   using CleanRet = std::decay_t<RetFn>;
   using FinalRet = typename effdetail::FinalRetOf<CleanRet, BodyRet>::type;
-  effdetail::FiberSegment* seg = k.release();
+  const effdetail::SegmentId seg_id = k.release();
+  effdetail::FiberSegment* seg = effdetail::thread_runtime().find_segment(seg_id);
   enforce_precondition(seg != nullptr);
   auto out = detail::drive_shallow<FinalRet, BodyRet>(seg, retc, handler_set);
   if constexpr (!std::is_void_v<FinalRet>) {

@@ -143,6 +143,15 @@ void StackPool::set_default_stack_size(std::uint64_t stack_size) noexcept {
   }
 }
 
+void StackPool::set_max_cached(std::uint32_t max_cached) noexcept {
+  max_cached_ = max_cached;
+  while (free_list_.size() > static_cast<std::size_t>(max_cached_)) {
+    const PooledStack stack = free_list_.back();
+    free_list_.pop_back();
+    static_cast<void>(::munmap(stack.mapping_base, static_cast<std::size_t>(stack.total_mapping_size)));
+  }
+}
+
 std::uint64_t StackPool::normalize_size(std::uint64_t requested) const noexcept {
   const std::uint64_t base = (requested == 0) ? stack_size_ : std::max(requested, k_min_stack_size);
   // round up to a multiple of the OS page size

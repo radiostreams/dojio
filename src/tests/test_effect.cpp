@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <variant>
 #include <vector>
 
@@ -390,4 +391,193 @@ TEST_CASE("configurable StackOptions: a 1 MiB stack runs a 512 KiB C frame insid
   dojio::effio::set_default_stack_size(64 * 1024);
   CHECK(dojio::effio::default_stack_size() == 64 * 1024);
   dojio::effio::set_default_stack_size(dojio::detail::context::k_default_stack_size);
+}
+
+TEST_CASE("void and bool clauses calling discontinue() or shallow completion do not UAF") {
+  struct AbortEffect {
+    using result_type = void;
+  };
+  std::int32_t guards = 0;
+
+  // void deep clause calling discontinue()
+  dojio::effio::deep::try_with(
+      [&] {
+        ScopeGuard g{guards};
+        dojio::effio::perform(AbortEffect{});
+      },
+      dojio::effio::handlers(dojio::effio::on<AbortEffect>([](AbortEffect, auto& k) { std::move(k).discontinue(); })));
+  CHECK(guards == 1);
+
+  // bool deep clause calling discontinue() and returning true
+  dojio::effio::deep::try_with(
+      [&] {
+        ScopeGuard g{guards};
+        dojio::effio::perform(AbortEffect{});
+      },
+      dojio::effio::handlers(dojio::effio::on<AbortEffect>([](AbortEffect, auto& k) -> bool {
+        std::move(k).discontinue();
+        return true;
+      })));
+  CHECK(guards == 2);
+
+  // void shallow clause resuming to completion inside continue_with
+  bool finished = false;
+  auto k0 = dojio::effio::shallow::fiber([&] {
+    ScopeGuard g{guards};
+    dojio::effio::perform(AbortEffect{});
+    finished = true;
+  });
+  dojio::effio::shallow::continue_with(
+      std::move(k0), [] {}, dojio::effio::handlers(dojio::effio::on<AbortEffect>([](AbortEffect, auto& k) {
+        dojio::effio::shallow::continue_with(std::move(k), [] {}, dojio::effio::handlers());
+      })));
+  CHECK(finished);
+  CHECK(guards == 3);
+}
+
+TEST_CASE("dynamic delegation preserves move-only and non-trivial effect payloads") {
+  struct MoveOnlyEffect {
+    dojio::BoxPtr<std::string> payload;
+    using result_type = std::string;
+  };
+  struct StringEffect {
+    std::string text;
+    using result_type = std::string;
+  };
+
+  // move-only effect accepted by reference in inner delegating clause
+  const std::string res1 = dojio::effio::deep::try_with(
+      [] {
+        return dojio::effio::deep::try_with(
+            [] {
+              const std::string a =
+                  dojio::effio::perform(MoveOnlyEffect{dojio::BoxPtr<std::string>::make("inner-val")});
+              const std::string b =
+                  dojio::effio::perform(MoveOnlyEffect{dojio::BoxPtr<std::string>::make("outer-val")});
+              return a + "+" + b;
+            },
+            dojio::effio::handlers(dojio::effio::on<MoveOnlyEffect>(
+                [](MoveOnlyEffect& e, auto& k) -> std::variant<std::string, dojio::effio::UnhandledTag> {
+                  if (e.payload && *e.payload == "inner-val") {
+                    return std::move(k).resume("handled:" + *e.payload);
+                  }
+                  return dojio::effio::unhandled;
+                })));
+      },
+      dojio::effio::handlers(dojio::effio::on<MoveOnlyEffect>([](MoveOnlyEffect e, auto& k) {
+        REQUIRE(static_cast<bool>(e.payload));
+        return std::move(k).resume("outer:" + *e.payload);
+      })));
+  CHECK(res1 == "handled:inner-val+outer:outer-val");
+
+  // copyable non-trivial std::string effect taken by value in delegating clause
+  const std::string res2 = dojio::effio::deep::try_with(
+      [] {
+        return dojio::effio::deep::try_with(
+            [] { return dojio::effio::perform(StringEffect{"preserved-string-payload"}); },
+            dojio::effio::handlers(dojio::effio::on<StringEffect>(
+                [](StringEffect e, auto& k) -> std::variant<std::string, dojio::effio::UnhandledTag> {
+                  static_cast<void>(e);
+                  static_cast<void>(k);
+                  return dojio::effio::unhandled;
+                })));
+      },
+      dojio::effio::handlers(
+          dojio::effio::on<StringEffect>([](StringEffect e, auto& k) { return std::move(k).resume(e.text); })));
+  CHECK(res2 == "preserved-string-payload");
+}
+
+TEST_CASE("tail-resumptive deep handlers run 50000 effects in O(1) stack space") {
+  constexpr std::int32_t k_iters = 50000;
+  // 1-arg value clauses inside a tight 64 KiB stack (non-tail recursion would overflow)
+  std::int32_t state = 0;
+  const std::int32_t sum1 = dojio::effio::deep::try_with(
+      [&] {
+        std::int32_t total = 0;
+        for (std::int32_t i = 0; i < k_iters; ++i) {
+          dojio::effio::perform(Put{i});
+          total += (dojio::effio::perform(Get{}) == i) ? 1 : 0;
+        }
+        return total;
+      },
+      dojio::effio::handlers(dojio::effio::on<Get>([&](Get) { return state; }),
+                             dojio::effio::on<Put>([&](Put p) { state = p.v; })),
+      dojio::effio::StackOptions{.stack_size = 64 * 1024});
+  CHECK(sum1 == k_iters);
+  CHECK(state == k_iters - 1);
+
+  // 2-arg resume_tail() with conditional early abort in variant<int, TailResumeTag>
+  const std::int32_t aborted = dojio::effio::deep::try_with(
+      [&] {
+        std::int32_t acc = 0;
+        for (std::int32_t i = 0; i < k_iters; ++i) {
+          acc += dojio::effio::perform(Ask{i});
+        }
+        return acc;
+      },
+      dojio::effio::handlers(
+          dojio::effio::on<Ask>([](Ask a, auto& k) -> std::variant<std::int32_t, dojio::effio::TailResumeTag> {
+            if (a.x == 40000) {
+              return -42; // abort without resuming; k is discontinued cleanly
+            }
+            return std::move(k).resume_tail(1);
+          })),
+      dojio::effio::StackOptions{.stack_size = 64 * 1024});
+  CHECK(aborted == -42);
+}
+
+TEST_CASE("match_with and shallow continue_with support non-void body with void retc") {
+  std::int32_t observed = 0;
+  dojio::effio::deep::match_with([] { return dojio::effio::perform(Ask{21}) * 2; },
+                                 [&](std::int32_t v) { observed = v; },
+                                 dojio::effio::handlers(dojio::effio::on<Ask>([](Ask a) { return a.x; })));
+  CHECK(observed == 42);
+
+  std::int32_t shallow_observed = 0;
+  auto sk = dojio::effio::shallow::fiber([] { return 99; });
+  dojio::effio::shallow::continue_with(
+      std::move(sk), [&](std::int32_t v) { shallow_observed = v; }, dojio::effio::handlers());
+  CHECK(shallow_observed == 99);
+}
+
+TEST_CASE("unhandled top-level effect and throwing retc unwind and destroy segment without leaks") {
+  struct UnknownEffect {
+    using result_type = void;
+  };
+  std::int32_t guards = 0;
+  CHECK_THROWS_AS(dojio::effio::deep::try_with(
+                      [&] {
+                        ScopeGuard g{guards};
+                        dojio::effio::perform(UnknownEffect{});
+                      },
+                      dojio::effio::handlers()),
+                  std::logic_error);
+  CHECK(guards == 1);
+
+  CHECK_THROWS_AS(dojio::effio::deep::match_with(
+                      [] { return 7; }, [](std::int32_t) -> std::int32_t { throw std::runtime_error("retc boom"); },
+                      dojio::effio::handlers()),
+                  std::runtime_error);
+}
+
+TEST_CASE("check_pending_unwind clears pending_c_exception after rethrow and supports void c_callback_boundary") {
+  bool rethrown_once = false;
+  bool rethrown_twice = false;
+  dojio::effio::deep::try_with(
+      [&] {
+        dojio::effio::c_callback_boundary([] { throw std::runtime_error("c-cb-error"); });
+        try {
+          dojio::effio::check_pending_unwind();
+        } catch (const std::runtime_error&) {
+          rethrown_once = true;
+        }
+        try {
+          dojio::effio::check_pending_unwind();
+        } catch (...) {
+          rethrown_twice = true;
+        }
+      },
+      dojio::effio::handlers());
+  CHECK(rethrown_once);
+  CHECK_FALSE(rethrown_twice);
 }

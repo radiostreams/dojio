@@ -39,8 +39,10 @@
 #include <cerrno> // ECANCELED: a cancelled op reports Cancelled, not IoError
 
 #include <bitset>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <memory_resource>
 #include <optional>
 #include <string>
@@ -63,16 +65,18 @@
 #include <dojio/operations.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
+#include <dojio/slot_table.hpp>
 #include <dojio/socket.hpp>
 #include <dojio/timer.hpp>
 
 namespace dojio::effio {
 
 /// Generational identifier of a live fiber inside a FiberScheduler.
+/// Packed as 44-bit slot index + 20-bit generation by dojio::detail::SlotTable.
 struct FiberId {
   std::uint64_t value = 0;
-  bool operator==(const FiberId&) const = default;
-  [[nodiscard]] bool valid() const noexcept { return value != 0; }
+  constexpr bool operator==(const FiberId&) const = default;
+  [[nodiscard]] constexpr bool valid() const noexcept { return value != 0; }
 };
 
 /// Scheduler configuration.
@@ -98,6 +102,9 @@ struct YieldEffect {
 /// dojio::OperationType + Timer + OpenDirOp with zero heap allocation: the
 /// concrete operation is moved into the op_ptr slot and the completion writes
 /// into result_slot_ptr on the suspended fiber's stack.
+///
+/// result_type is true when the fiber was already cancelled before submission
+/// (no SQE was submitted), and false when the operation was submitted and completed.
 struct SubmitIoEffect {
   using WakeFn = void (*)(void* scheduler, FiberId fiber_id) noexcept;
   using SubmitFn = OperationId (*)(RingEngine& engine, void* op_ptr, void* result_slot_ptr, WakeFn wake_fn,
@@ -105,23 +112,28 @@ struct SubmitIoEffect {
   SubmitFn submit_fn = nullptr;
   void* op_ptr = nullptr;
   void* result_slot_ptr = nullptr;
-  using result_type = void;
+  using result_type = bool;
 };
 
 /// Low-level parking effect (OCaml Eio.Private.Effects.Suspend equivalent).
 /// Enables Promise, Channel, Mutex, Semaphore and DirStream to be built outside
 /// the scheduler core without OS locks.
 struct SuspendEffect {
-  using ResumeFn = void (*)(void* scheduler, FiberId fiber_id, bool cancelled) noexcept;
+  /// Returns true when the target fiber was in Suspended state and transitioned to
+  /// Ready; returns false if the handle was stale (already woken/cancelled/finished)
+  /// or if a cancellation wake targeted an uninterruptible wait.
+  using ResumeFn = bool (*)(void* scheduler, FiberId fiber_id, bool cancelled) noexcept;
   struct WaiterHandle {
     void* scheduler = nullptr;
     FiberId fiber_id{};
     ResumeFn resume_fn = nullptr;
 
-    void wake(bool cancelled = false) const noexcept {
+    /// Attempts to wake the parked fiber. Returns true iff the fiber was actually woken.
+    bool wake(bool cancelled = false) const noexcept {
       if (resume_fn != nullptr) {
-        resume_fn(scheduler, fiber_id, cancelled);
+        return resume_fn(scheduler, fiber_id, cancelled);
       }
+      return false;
     }
   };
   /// Called by the scheduler right after parking the fiber, passing its
@@ -129,6 +141,9 @@ struct SuspendEffect {
   /// wait list); may also call waiter.wake() synchronously if already ready.
   void (*register_fn)(void* user_data, WaiterHandle waiter) = nullptr;
   void* user_data = nullptr;
+  /// When false (uninterruptible wait, e.g. Switch::wait_children), cancellation
+  /// requests will not spuriously wake the parked fiber.
+  bool cancellable = true;
   using result_type = bool; ///< true when woken due to cancellation, false otherwise
 };
 
@@ -150,6 +165,13 @@ enum class FiberState : std::uint8_t {
   Finished = 4,  ///< completed; slot pending cleanup
 };
 
+/// Named flag positions for FiberNode::flags.
+inline constexpr std::size_t k_fiber_flag_started = 0;
+inline constexpr std::size_t k_fiber_flag_cancel_requested = 1;
+inline constexpr std::size_t k_fiber_flag_woken_cancelled = 2;
+inline constexpr std::size_t k_fiber_flag_is_root = 3;
+inline constexpr std::size_t k_fiber_flag_suspend_cancellable = 4;
+
 /// Type-erased fiber body.
 struct FiberBodyBase {
   virtual ~FiberBodyBase() = default;
@@ -165,15 +187,17 @@ template <typename Fn> struct FiberBody final : FiberBodyBase {
 struct FiberNode {
   FiberId id{};
   FiberState state = FiberState::Ready;
-  effio::Continuation<void, void> continuation{};         ///< parked on Yield / SubmitIo
-  effio::Continuation<bool, void> suspend_continuation{}; ///< parked on SuspendEffect
+  effio::Continuation<void, void> yield_continuation{}; ///< parked on YieldEffect
+  effio::Continuation<bool, void> bool_continuation{};  ///< parked on SubmitIoEffect or SuspendEffect
   OperationId pending_op = k_invalid_operation_id;
   Switch* owner_switch = nullptr;
   Switch* current_switch = nullptr; ///< innermost Switch on this fiber's control stack (saved/restored on suspend)
+  /// Intrusive doubly-linked list pointers for O(1) attachment/removal on owner_switch.
+  FiberNode* switch_prev = nullptr;
+  FiberNode* switch_next = nullptr;
   BoxPtr<FiberBodyBase> body{};
   std::uint64_t stack_size = 0; ///< 0 = scheduler default
-  bool started = false;
-  std::bitset<3> flags{}; ///< bit 0: cancel_requested, bit 1: woken_cancelled, bit 2: is_root
+  std::bitset<5> flags{};
 };
 
 } // namespace detail
@@ -189,7 +213,7 @@ struct FiberOptions {
 class FiberScheduler {
 public:
   FiberScheduler(RingEngine& engine, SchedulerOptions options);
-  ~FiberScheduler() = default;
+  ~FiberScheduler();
 
   FiberScheduler(const FiberScheduler&) = delete;
   FiberScheduler& operator=(const FiberScheduler&) = delete;
@@ -197,7 +221,14 @@ public:
   /// Runs fn as the root fiber and returns its value after every fiber finished.
   template <typename Fn> auto run_root(Fn&& fn) -> std::invoke_result_t<std::decay_t<Fn>&> {
     using R = std::invoke_result_t<std::decay_t<Fn>&>;
+    FiberScheduler* const prev_sched = detail::current_scheduler();
     detail::set_current_scheduler(this);
+    struct SchedulerGuard {
+      FiberScheduler* prev;
+      ~SchedulerGuard() { detail::set_current_scheduler(prev); }
+    } sched_guard{prev_sched};
+    static_cast<void>(sched_guard);
+
     effio::detail::OptionalSlot<R> result;
     auto wrapped = [&result, fn = std::forward<Fn>(fn)]() mutable {
       if constexpr (std::is_void_v<R>) {
@@ -206,17 +237,26 @@ public:
         result.value.emplace(std::invoke(fn));
       }
     };
-    auto node = BoxPtr<detail::FiberNode>::make();
-    node->id = FiberId{next_id_};
-    next_id_ += 1;
-    node->flags.set(2); // is_root
-    node->body = BoxPtr<detail::FiberBody<decltype(wrapped)>>::make(std::move(wrapped));
-    const FiberId root_id = node->id;
+    const FiberId root_id = fibers_.reserve_id();
+    try {
+      std::pmr::polymorphic_allocator<detail::FiberNode> node_alloc{&node_pool_};
+      auto node = BoxPtr<detail::FiberNode>::make_with_allocator(node_alloc);
+      node->id = root_id;
+      node->flags.set(detail::k_fiber_flag_is_root);
+      using BodyT = detail::FiberBody<decltype(wrapped)>;
+      std::pmr::polymorphic_allocator<BodyT> body_alloc{&node_pool_};
+      node->body = BoxPtr<BodyT>::make_with_allocator(body_alloc, std::move(wrapped));
+      fibers_.assign(root_id, std::move(node));
+    } catch (...) {
+      fibers_.erase(root_id);
+      throw;
+    }
     live_fibers_ = 1;
-    fibers_.push_back(std::move(node));
     ready_queue_.push_back(root_id);
     run_loop();
-    detail::set_current_scheduler(nullptr);
+    if (root_exception_) {
+      std::rethrow_exception(std::exchange(root_exception_, nullptr));
+    }
     if constexpr (!std::is_void_v<R>) {
       enforce_invariant(result.value.has_value());
       return std::move(*result.value);
@@ -225,17 +265,26 @@ public:
 
   /// Spawns a child fiber attached to sw (queued; starts on the next scheduler pass).
   template <typename Fn> FiberId fork_fiber(FiberOptions opts, Fn&& fn, Switch* sw) {
-    auto node = BoxPtr<detail::FiberNode>::make();
-    node->id = FiberId{next_id_};
-    next_id_ += 1;
-    node->owner_switch = sw;
-    node->current_switch = sw;
-    node->stack_size = opts.stack_size;
-    node->body = BoxPtr<detail::FiberBody<std::decay_t<Fn>>>::make(std::forward<Fn>(fn));
-    const FiberId id = node->id;
-    attach_child(sw, id);
+    const FiberId id = fibers_.reserve_id();
+    detail::FiberNode* raw_node = nullptr;
+    try {
+      std::pmr::polymorphic_allocator<detail::FiberNode> node_alloc{&node_pool_};
+      auto node = BoxPtr<detail::FiberNode>::make_with_allocator(node_alloc);
+      raw_node = node.get();
+      node->id = id;
+      node->owner_switch = sw;
+      node->current_switch = sw;
+      node->stack_size = opts.stack_size;
+      using BodyT = detail::FiberBody<std::decay_t<Fn>>;
+      std::pmr::polymorphic_allocator<BodyT> body_alloc{&node_pool_};
+      node->body = BoxPtr<BodyT>::make_with_allocator(body_alloc, std::forward<Fn>(fn));
+      fibers_.assign(id, std::move(node));
+    } catch (...) {
+      fibers_.erase(id);
+      throw;
+    }
+    attach_child(sw, raw_node);
     live_fibers_ += 1;
-    fibers_.push_back(std::move(node));
     ready_queue_.push_back(id);
     return id;
   }
@@ -247,7 +296,7 @@ public:
   /// Requests cooperative cancellation of a fiber (idempotent).
   void cancel_fiber(FiberId id);
 
-  /// True when the currently running fiber's Switch chain has been cancelled.
+  /// True when the currently running fiber or its Switch chain has been cancelled.
   [[nodiscard]] bool current_fiber_cancelled() const noexcept;
 
   /// The fiber currently running on this thread (nullptr outside a fiber).
@@ -256,12 +305,14 @@ public:
 private:
   friend class Switch;
 
+  [[nodiscard]] bool is_node_cancelled(const detail::FiberNode* node) const noexcept;
   void drive_fiber(detail::FiberNode* node);
-  void attach_child(Switch* sw, FiberId id);
+  void attach_child(Switch* sw, detail::FiberNode* node);
   void resume_fiber(FiberId fid);
   void finish_fiber(detail::FiberNode* node);
+  void cancel_all_fibers();
   void wake_io(FiberId fid) noexcept;
-  void wake_suspended(FiberId fid, bool cancelled) noexcept;
+  bool wake_suspended(FiberId fid, bool cancelled) noexcept;
   void handle_deadlock();
 
   detail::FiberNode* find_node(FiberId id) noexcept;
@@ -269,24 +320,28 @@ private:
 
   // effect handler clauses (installed around every fiber body)
   void park_yield(effio::Continuation<void, void> k);
-  void park_io(SubmitIoEffect eff, effio::Continuation<void, void> k);
+  void park_io(SubmitIoEffect eff, effio::Continuation<bool, void> k);
   void park_suspend(SuspendEffect eff, effio::Continuation<bool, void> k);
 
   static void wake_io_trampoline(void* sched, FiberId fid) noexcept {
     static_cast<FiberScheduler*>(sched)->wake_io(fid);
   }
-  static void wake_suspended_trampoline(void* sched, FiberId fid, bool cancelled) noexcept {
-    static_cast<FiberScheduler*>(sched)->wake_suspended(fid, cancelled);
+  static bool wake_suspended_trampoline(void* sched, FiberId fid, bool cancelled) noexcept {
+    return static_cast<FiberScheduler*>(sched)->wake_suspended(fid, cancelled);
   }
 
+  // Declared before fibers_ so the pool outlives every BoxPtr<FiberNode> / FiberBody.
+  std::pmr::unsynchronized_pool_resource node_pool_{};
   RingEngine& engine_;
   SchedulerOptions options_;
+  std::uint64_t prev_stack_size_ = 0;
+  std::uint32_t prev_max_cached_ = 0;
   std::deque<FiberId> ready_queue_;
-  std::vector<BoxPtr<detail::FiberNode>> fibers_;
+  ::dojio::detail::SlotTable<BoxPtr<detail::FiberNode>, FiberId> fibers_{64};
   std::uint64_t live_fibers_ = 0;
-  std::uint64_t next_id_ = 1;
   detail::FiberNode* running_node_ = nullptr;
   Switch* current_switch_ = nullptr;
+  std::exception_ptr root_exception_{};
 };
 
 /// Runs fn as the root fiber on an existing RingEngine; returns fn's value.
@@ -312,6 +367,12 @@ auto run(SchedulerOptions options, Fn&& fn) -> tl::expected<std::invoke_result_t
   }
 }
 
+/// True when the current fiber (or its Switch chain) has been cancelled.
+[[nodiscard]] inline bool check_cancelled() {
+  auto* sched = detail::current_scheduler();
+  return sched != nullptr && sched->current_fiber_cancelled();
+}
+
 // --- Generic direct-style submission ---
 
 /// Submits any Dojio OperationType to the active FiberScheduler's RingEngine and
@@ -320,6 +381,10 @@ auto run(SchedulerOptions options, Fn&& fn) -> tl::expected<std::invoke_result_t
 template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::result submit(Op op) {
   using CleanOp = std::remove_cvref_t<Op>;
   using Res = typename CleanOp::result;
+
+  if (check_cancelled()) {
+    return tl::unexpected(Cancelled{});
+  }
 
   std::optional<Res> result_slot;
   const SubmitIoEffect::SubmitFn submit_fn =
@@ -330,8 +395,8 @@ template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::resu
     // the callback captures 4 pointers/values = 32 bytes (well within max_size_action)
     return engine.submit(std::move(*typed_op), [typed_res, wake_fn, sched, fid](RingEngine&, Res res) {
       if (!res.has_value() && std::holds_alternative<IoError>(res.error()) &&
-          std::get<IoError>(res.error()).value == ECANCELED) {
-        // the op was cancelled (e.g. by Switch::cancel): report the Cancelled tag
+          std::get<IoError>(res.error()).value == -ECANCELED) {
+        // normalize any raw -ECANCELED IoError to the Cancelled tag
         typed_res->emplace(tl::unexpected(Cancelled{}));
       } else {
         typed_res->emplace(std::move(res));
@@ -340,13 +405,20 @@ template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::resu
     });
   };
 
-  effio::perform(SubmitIoEffect{submit_fn, &op, &result_slot});
+  const bool cancelled_before_submit = effio::perform(SubmitIoEffect{submit_fn, &op, &result_slot});
+  if (cancelled_before_submit) {
+    return tl::unexpected(Cancelled{});
+  }
   enforce_invariant(result_slot.has_value());
   return std::move(*result_slot);
 }
 
 /// Timer overload: suspends the fiber until the duration has elapsed.
 [[nodiscard]] inline Result<TimeoutResult> sleep(Timer::Duration duration) {
+  if (check_cancelled()) {
+    return tl::unexpected(Cancelled{});
+  }
+
   std::optional<Result<TimeoutResult>> result_slot;
   Timer timer{duration};
   const SubmitIoEffect::SubmitFn submit_fn =
@@ -356,8 +428,7 @@ template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::resu
     auto* typed_res = static_cast<std::optional<Result<TimeoutResult>>*>(raw_res);
     return engine.submit(*typed_timer, [typed_res, wake_fn, sched, fid](RingEngine&, Result<TimeoutResult> res) {
       if (!res.has_value() && std::holds_alternative<IoError>(res.error()) &&
-          std::get<IoError>(res.error()).value == ECANCELED) {
-        // the op was cancelled (e.g. by Switch::cancel): report the Cancelled tag
+          std::get<IoError>(res.error()).value == -ECANCELED) {
         typed_res->emplace(tl::unexpected(Cancelled{}));
       } else {
         typed_res->emplace(std::move(res));
@@ -365,7 +436,10 @@ template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::resu
       wake_fn(sched, fid);
     });
   };
-  effio::perform(SubmitIoEffect{submit_fn, &timer, &result_slot});
+  const bool cancelled_before_submit = effio::perform(SubmitIoEffect{submit_fn, &timer, &result_slot});
+  if (cancelled_before_submit) {
+    return tl::unexpected(Cancelled{});
+  }
   enforce_invariant(result_slot.has_value());
   return std::move(*result_slot);
 }
@@ -473,12 +547,18 @@ public:
       if (!handle_.valid()) {
         return Result<DirEntryOpt>(tl::unexpected(IoError{-EBADF}));
       }
+      if (check_cancelled()) {
+        return Result<DirEntryOpt>(tl::unexpected(Cancelled{}));
+      }
       // fetch the next bulk: the callback moves the handle back into the stream,
       // saves the first entry (or end / error), wakes the fiber and stops
       DirStreamFetch fetch{this, std::nullopt};
       ReadDirOp op = dojio::readdir(std::move(handle_), options_, resource_);
       handle_ = DirHandle{};
-      effio::perform(SubmitIoEffect{k_dir_submit_fn, &op, &fetch});
+      const bool cancelled_before_submit = effio::perform(SubmitIoEffect{k_dir_submit_fn, &op, &fetch});
+      if (cancelled_before_submit) {
+        return Result<DirEntryOpt>(tl::unexpected(Cancelled{}));
+      }
       enforce_invariant(fetch.out.has_value());
       Result<DirEntryOpt>& out = *fetch.out;
       if (!out.has_value()) {
@@ -604,6 +684,10 @@ opendir_generator(FileDescriptor parent, std::string_view path, ReaddirOptions o
 /// belongs to the scope; Switch::run does not return until all children finished;
 /// cancelling the scope cancels every child's in-flight OperationId and waits
 /// for every in-flight CQE before unwinding.
+///
+/// NOTE: Switch::run invokes fn(sw) and returns from fn BEFORE awaiting children.
+/// Do NOT capture local variables declared inside fn's body by reference in forked
+/// fibers — hoist shared state outside Switch::run or move it into the fiber.
 class Switch {
 public:
   Switch(const Switch&) = delete;
@@ -626,6 +710,13 @@ public:
     if (prev != nullptr) {
       prev->child_switches_.push_back(&sw);
     }
+    struct RestoreSwitch {
+      FiberScheduler& sched;
+      Switch* prev;
+      ~RestoreSwitch() { sched.current_switch_ = prev; }
+    } restore{sched, prev};
+    static_cast<void>(restore);
+
     effio::detail::OptionalSlot<R> result;
     std::exception_ptr err;
     try {
@@ -639,9 +730,11 @@ public:
       sw.cancel();
     }
     sw.wait_children();
-    sched.current_switch_ = prev;
     if (err) {
       std::rethrow_exception(err);
+    }
+    if (sw.first_child_exception_) {
+      std::rethrow_exception(std::exchange(sw.first_child_exception_, nullptr));
     }
     if constexpr (!std::is_void_v<R>) {
       enforce_invariant(result.value.has_value());
@@ -664,8 +757,10 @@ public:
     for (Switch* child : child_switches_) {
       child->cancel();
     }
-    for (FiberId id : children_) {
-      sched_.cancel_fiber(id);
+    for (detail::FiberNode* cur = children_head_; cur != nullptr;) {
+      detail::FiberNode* next = cur->switch_next;
+      sched_.cancel_fiber(cur->id);
+      cur = next;
     }
   }
 
@@ -684,39 +779,56 @@ private:
 
   Switch(FiberScheduler& sched, Switch* parent) : sched_(sched), parent_(parent) {}
 
-  void add_child(FiberId id) {
-    children_.push_back(id);
+  /// Records the first uncaught exception thrown by a child fiber of this Switch.
+  void record_exception(std::exception_ptr err) noexcept {
+    if (!first_child_exception_) {
+      first_child_exception_ = std::move(err);
+    }
+  }
+
+  /// O(1) intrusive doubly-linked prepend.
+  void add_child(detail::FiberNode* node) noexcept {
+    node->switch_prev = nullptr;
+    node->switch_next = children_head_;
+    if (children_head_ != nullptr) {
+      children_head_->switch_prev = node;
+    }
+    children_head_ = node;
     active_children_ += 1;
   }
 
-  /// Called by the scheduler when a child fiber finished.
-  void child_finished(FiberId id) noexcept {
-    active_children_ -= 1;
-    for (auto it = children_.begin(); it != children_.end(); ++it) {
-      if (*it == id) {
-        children_.erase(it);
-        break;
-      }
+  /// O(1) intrusive doubly-linked unlink; wakes done_waiters_ when active_children_ reaches 0.
+  void child_finished(detail::FiberNode* node) noexcept {
+    if (node->switch_prev != nullptr) {
+      node->switch_prev->switch_next = node->switch_next;
+    } else if (children_head_ == node) {
+      children_head_ = node->switch_next;
     }
+    if (node->switch_next != nullptr) {
+      node->switch_next->switch_prev = node->switch_prev;
+    }
+    node->switch_prev = nullptr;
+    node->switch_next = nullptr;
+    active_children_ -= 1;
     if (active_children_ == 0) {
       for (const SuspendEffect::WaiterHandle& w : done_waiters_) {
-        w.wake(false);
+        static_cast<void>(w.wake(false));
       }
       done_waiters_.clear();
     }
   }
 
-  /// Parks the current fiber until every child finished.
+  /// Parks the current fiber uninterruptibly until every child finished.
   void wait_children() {
     while (active_children_ > 0) {
-      static_cast<void>(effio::perform(SuspendEffect{&register_done_waiter, this}));
+      static_cast<void>(effio::perform(SuspendEffect{&register_done_waiter, this, /*cancellable=*/false}));
     }
   }
 
   static void register_done_waiter(void* self, SuspendEffect::WaiterHandle waiter) {
     auto* sw = static_cast<Switch*>(self);
     if (sw->active_children_ == 0) {
-      waiter.wake(false);
+      static_cast<void>(waiter.wake(false));
       return;
     }
     sw->done_waiters_.push_back(waiter);
@@ -738,23 +850,18 @@ private:
 
   FiberScheduler& sched_;
   Switch* parent_ = nullptr;
-  std::vector<FiberId> children_{};
+  detail::FiberNode* children_head_ = nullptr;
   std::vector<Switch*> child_switches_{};
   std::vector<SuspendEffect::WaiterHandle> done_waiters_{};
   std::uint64_t active_children_ = 0;
+  std::exception_ptr first_child_exception_{};
   bool cancelled_ = false;
 };
 
-inline void FiberScheduler::attach_child(Switch* sw, FiberId id) {
+inline void FiberScheduler::attach_child(Switch* sw, detail::FiberNode* node) {
   if (sw != nullptr) {
-    sw->add_child(id);
+    sw->add_child(node);
   }
-}
-
-/// True when the current fiber's Switch has been cancelled.
-inline bool check_cancelled() {
-  auto* sched = detail::current_scheduler();
-  return sched != nullptr && sched->current_fiber_cancelled();
 }
 
 // --- Cooperative synchronization primitives (zero OS locks, on SuspendEffect) ---
@@ -773,7 +880,7 @@ public:
     resolved_ = true;
     value_ = std::move(value);
     for (const SuspendEffect::WaiterHandle& w : waiters_) {
-      w.wake(false);
+      static_cast<void>(w.wake(false));
     }
     waiters_.clear();
   }
@@ -796,7 +903,7 @@ private:
   static void register_waiter(void* self, SuspendEffect::WaiterHandle waiter) {
     auto* p = static_cast<Promise*>(self);
     if (p->resolved_) {
-      waiter.wake(false);
+      static_cast<void>(waiter.wake(false));
       return;
     }
     p->waiters_.push_back(waiter);
@@ -819,7 +926,7 @@ public:
     }
     resolved_ = true;
     for (const SuspendEffect::WaiterHandle& w : waiters_) {
-      w.wake(false);
+      static_cast<void>(w.wake(false));
     }
     waiters_.clear();
   }
@@ -839,7 +946,7 @@ private:
   static void register_waiter(void* self, SuspendEffect::WaiterHandle waiter) {
     auto* p = static_cast<Promise*>(self);
     if (p->resolved_) {
-      waiter.wake(false);
+      static_cast<void>(waiter.wake(false));
       return;
     }
     p->waiters_.push_back(waiter);
@@ -856,7 +963,7 @@ public:
   Channel(const Channel&) = delete;
   Channel& operator=(const Channel&) = delete;
 
-  /// Pushes a value (waking one waiting receiver), or parks while full.
+  /// Pushes a value (waking one live waiting receiver), or parks while full.
   Result<void> send(T value) {
     while (!closed_) {
       if (static_cast<std::uint64_t>(buffer_.size()) < capacity_) {
@@ -872,42 +979,50 @@ public:
     return tl::unexpected(IoError{-EPIPE});
   }
 
-  /// Pops a value (waking one waiting sender), or parks while empty.
+  /// Pops a value (draining buffered items even after close(), waking one live
+  /// waiting sender), or parks while empty and open.
   Result<T> recv() {
-    while (!closed_) {
+    for (;;) {
       if (!buffer_.empty()) {
         T value = std::move(buffer_.front());
         buffer_.pop_front();
         wake_one(send_waiters_);
         return value;
       }
+      if (closed_) {
+        return tl::unexpected(IoError{-EPIPE});
+      }
       const bool cancelled = effio::perform(SuspendEffect{&register_recv, this});
       if (cancelled) {
         return tl::unexpected(Cancelled{});
       }
     }
-    return tl::unexpected(IoError{-EPIPE});
   }
 
   /// Closes the channel and wakes every waiting sender / receiver.
   void close() noexcept {
     closed_ = true;
-    for (const SuspendEffect::WaiterHandle& w : send_waiters_) {
-      w.wake(false);
+    while (!send_waiters_.empty()) {
+      const SuspendEffect::WaiterHandle w = send_waiters_.front();
+      send_waiters_.pop_front();
+      static_cast<void>(w.wake(false));
     }
-    for (const SuspendEffect::WaiterHandle& w : recv_waiters_) {
-      w.wake(false);
+    while (!recv_waiters_.empty()) {
+      const SuspendEffect::WaiterHandle w = recv_waiters_.front();
+      recv_waiters_.pop_front();
+      static_cast<void>(w.wake(false));
     }
-    send_waiters_.clear();
-    recv_waiters_.clear();
   }
 
 private:
-  static void wake_one(std::vector<SuspendEffect::WaiterHandle>& waiters) {
-    if (!waiters.empty()) {
-      SuspendEffect::WaiterHandle w = waiters.front();
-      waiters.erase(waiters.begin());
-      w.wake(false);
+  /// Pops stale (cancelled/already-woken) handles until one live waiter is woken.
+  static void wake_one(std::deque<SuspendEffect::WaiterHandle>& waiters) noexcept {
+    while (!waiters.empty()) {
+      const SuspendEffect::WaiterHandle w = waiters.front();
+      waiters.pop_front();
+      if (w.wake(false)) {
+        break;
+      }
     }
   }
   static void register_send(void* self, SuspendEffect::WaiterHandle w) {
@@ -920,8 +1035,8 @@ private:
   std::deque<T> buffer_;
   std::uint64_t capacity_ = 1;
   bool closed_ = false;
-  std::vector<SuspendEffect::WaiterHandle> send_waiters_{};
-  std::vector<SuspendEffect::WaiterHandle> recv_waiters_{};
+  std::deque<SuspendEffect::WaiterHandle> send_waiters_{};
+  std::deque<SuspendEffect::WaiterHandle> recv_waiters_{};
 };
 
 /// Counting semaphore.
@@ -930,6 +1045,15 @@ public:
   explicit Semaphore(std::uint64_t initial_count) : count_(initial_count) {}
   Semaphore(const Semaphore&) = delete;
   Semaphore& operator=(const Semaphore&) = delete;
+
+  /// Non-blocking acquire: returns true if a permit was taken immediately.
+  [[nodiscard]] bool try_acquire() noexcept {
+    if (count_ == 0) {
+      return false;
+    }
+    count_ -= 1;
+    return true;
+  }
 
   Result<void> acquire() {
     while (count_ == 0) {
@@ -944,10 +1068,12 @@ public:
 
   void release() noexcept {
     count_ += 1;
-    if (!waiters_.empty()) {
-      SuspendEffect::WaiterHandle w = waiters_.front();
-      waiters_.erase(waiters_.begin());
-      w.wake(false);
+    while (!waiters_.empty()) {
+      const SuspendEffect::WaiterHandle w = waiters_.front();
+      waiters_.pop_front();
+      if (w.wake(false)) {
+        break; // woke a live waiter; stale cancelled entries are skipped
+      }
     }
   }
 
@@ -957,7 +1083,7 @@ private:
   }
 
   std::uint64_t count_ = 0;
-  std::vector<SuspendEffect::WaiterHandle> waiters_{};
+  std::deque<SuspendEffect::WaiterHandle> waiters_{};
 };
 
 class Mutex;
@@ -995,11 +1121,21 @@ public:
   Result<void> acquire() { return sem_.acquire(); }
   void release() noexcept { sem_.release(); }
 
-  /// RAII acquisition: parks until the mutex is free, returns a LockGuard.
-  LockGuard lock() {
-    // acquire() parks via effects; on success the guard owns the mutex
+  /// Non-blocking RAII acquisition: returns a LockGuard if unlocked, nullopt otherwise.
+  [[nodiscard]] std::optional<LockGuard> try_lock() noexcept {
+    if (!sem_.try_acquire()) {
+      return std::nullopt;
+    }
+    return LockGuard{*this};
+  }
+
+  /// RAII acquisition: parks until the mutex is free, returns Result<LockGuard>
+  /// (or tl::unexpected(Cancelled{}) if cancelled while waiting).
+  [[nodiscard]] Result<LockGuard> lock() {
     Result<void> r = acquire();
-    enforce_invariant(r.has_value());
+    if (!r.has_value()) {
+      return tl::unexpected(r.error());
+    }
     return LockGuard{*this};
   }
 
@@ -1016,11 +1152,10 @@ inline void LockGuard::release() noexcept {
 
 // --- High-level concurrency combinators ---
 
-/// Runs fn_a and fn_b concurrently; waits for both; returns both results.
-/// If either throws, the other is cancelled and awaited.
-template <typename FnA, typename FnB>
-auto both(FnA&& fn_a,
-          FnB&& fn_b) -> std::pair<std::invoke_result_t<std::decay_t<FnA>&>, std::invoke_result_t<std::decay_t<FnB>&>> {
+/// Runs fn_a and fn_b concurrently; waits for both; returns both results
+/// (std::pair<RA, RB> when both are non-void, the non-void result when one is void,
+/// or void when both are void). If either throws, the other is cancelled and awaited.
+template <typename FnA, typename FnB> auto both(FnA&& fn_a, FnB&& fn_b) {
   using RA = std::invoke_result_t<std::decay_t<FnA>&>;
   using RB = std::invoke_result_t<std::decay_t<FnB>&>;
   // the result slots live in this frame (alive until Switch::run returns, i.e. after
@@ -1043,8 +1178,18 @@ auto both(FnA&& fn_a,
       }
     });
   });
-  enforce_invariant(ra.value.has_value() && rb.value.has_value());
-  return {std::move(*ra.value), std::move(*rb.value)};
+  if constexpr (std::is_void_v<RA> && std::is_void_v<RB>) {
+    return;
+  } else if constexpr (std::is_void_v<RA>) {
+    enforce_invariant(rb.value.has_value());
+    return std::move(*rb.value);
+  } else if constexpr (std::is_void_v<RB>) {
+    enforce_invariant(ra.value.has_value());
+    return std::move(*ra.value);
+  } else {
+    enforce_invariant(ra.value.has_value() && rb.value.has_value());
+    return std::pair<RA, RB>{std::move(*ra.value), std::move(*rb.value)};
+  }
 }
 
 /// Races two fibers returning T; cancels the loser (its pending OperationId is
