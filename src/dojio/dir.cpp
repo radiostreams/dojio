@@ -128,7 +128,7 @@ std::int32_t DirHandle::execute_readdir() {
   }
   std::byte* buffer = impl_->buffer ? impl_->buffer->data() : nullptr;
   const std::uint64_t capacity = impl_->buffer ? static_cast<std::uint64_t>(impl_->buffer->size()) : 0;
-  const std::int32_t res = detail::getdents64_fd(impl_->fd.value(), buffer, capacity);
+  const std::int32_t res = detail::getdents64_fd(impl_->fd, buffer, capacity);
   if (res >= 0) {
     impl_->cursor = 0;
     impl_->filled = static_cast<std::uint64_t>(res);
@@ -175,10 +175,10 @@ struct LinuxDirent64 {
 
 } // namespace
 
-std::int32_t getdents64_fd(std::int32_t fd, std::byte* buffer, std::uint64_t size) {
+std::int32_t getdents64_fd(FileDescriptor fd, std::byte* buffer, std::uint64_t size) {
   // getdents64(2) is a C ABI boundary: file descriptor and buffer size are passed as
   // the syscall expects them
-  const long res = ::syscall(SYS_getdents64, static_cast<int>(fd), buffer, static_cast<std::size_t>(size));
+  const long res = ::syscall(SYS_getdents64, static_cast<int>(fd.value()), buffer, static_cast<std::size_t>(size));
   if (res < 0) {
     return -errno;
   }

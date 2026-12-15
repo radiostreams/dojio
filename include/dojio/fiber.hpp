@@ -374,11 +374,12 @@ inline void yield() { effio::perform(YieldEffect{}); }
 
 // --- Direct-style wrappers for all Dojio operations ---
 
-inline auto open_at(std::string_view path, std::int32_t flags, std::uint32_t mode = 0644U) {
-  return submit(dojio::open_at(path, flags, mode));
-}
 inline auto open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags, std::uint32_t mode = 0644U) {
   return submit(dojio::open_at(dirfd, path, flags, mode));
+}
+/// open(2) relative to the current working directory; delegates to effio::open_at.
+inline auto open(std::string_view path, std::int32_t flags, std::uint32_t mode = 0644U) {
+  return dojio::effio::open_at(FileDescriptor{k_at_fdcwd}, path, flags, mode);
 }
 template <BufferLike Buffer> auto read(FileDescriptor fd, Buffer buffer) {
   return submit(dojio::read(fd, std::move(buffer)));
@@ -396,18 +397,23 @@ inline auto fsync(FileDescriptor fd, bool use_datasync = false) { return submit(
 inline auto ftruncate(FileDescriptor fd, std::uint64_t length) { return submit(dojio::ftruncate(fd, length)); }
 inline auto fstat(FileDescriptor fd) { return submit(dojio::fstat(fd)); }
 inline auto close(FileDescriptor fd) { return submit(dojio::close(fd)); }
-inline auto mkdir_at(std::string_view path, std::uint32_t mode = 0755U) { return submit(dojio::mkdir_at(path, mode)); }
 inline auto mkdir_at(FileDescriptor dirfd, std::string_view path, std::uint32_t mode = 0755U) {
   return submit(dojio::mkdir_at(dirfd, path, mode));
 }
-inline auto unlink_at(std::string path, std::uint32_t flags = 0) {
-  return submit(dojio::unlink_at(std::move(path), flags));
+/// mkdir(2) relative to the current working directory; delegates to effio::mkdir_at.
+inline auto mkdir(std::string_view path, std::uint32_t mode = 0755U) {
+  return dojio::effio::mkdir_at(FileDescriptor{k_at_fdcwd}, path, mode);
 }
 inline auto unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0) {
   return submit(dojio::unlink_at(dirfd, std::move(path), flags));
 }
-inline auto rmdir_at(std::string path) { return submit(dojio::rmdir_at(std::move(path))); }
+/// unlink(2) relative to the current working directory; delegates to effio::unlink_at.
+inline auto unlink(std::string path, std::uint32_t flags = 0) {
+  return dojio::effio::unlink_at(FileDescriptor{k_at_fdcwd}, std::move(path), flags);
+}
 inline auto rmdir_at(FileDescriptor dirfd, std::string path) { return submit(dojio::rmdir_at(dirfd, std::move(path))); }
+/// rmdir(2) relative to the current working directory; delegates to effio::rmdir_at.
+inline auto rmdir(std::string path) { return dojio::effio::rmdir_at(FileDescriptor{k_at_fdcwd}, std::move(path)); }
 inline auto pipe(std::int32_t flags = 0) { return submit(dojio::pipe(flags)); }
 inline auto bind(FileDescriptor fd, Ipv4Endpoint endpoint) { return submit(dojio::bind(fd, endpoint)); }
 inline auto bind(FileDescriptor fd, Ipv6Endpoint endpoint) { return submit(dojio::bind(fd, endpoint)); }

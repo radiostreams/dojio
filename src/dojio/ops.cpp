@@ -46,46 +46,47 @@
 
 namespace dojio::detail {
 
-std::int32_t listen_fd(std::int32_t fd, std::int32_t backlog) {
-  if (::listen(fd, backlog) != 0) {
+std::int32_t listen_fd(FileDescriptor fd, std::int32_t backlog) {
+  if (::listen(fd.value(), backlog) != 0) {
     return -errno;
   }
   return 0;
 }
 
-std::int32_t bind_fd(std::int32_t fd, const void* addr, std::uint32_t addr_len) {
+std::int32_t bind_fd(FileDescriptor fd, const void* addr, std::uint32_t addr_len) {
   // bind(2) uses socklen_t (C ABI boundary)
-  if (::bind(fd, static_cast<const sockaddr*>(addr), static_cast<socklen_t>(addr_len)) != 0) {
+  if (::bind(fd.value(), static_cast<const sockaddr*>(addr), static_cast<socklen_t>(addr_len)) != 0) {
     return -errno;
   }
   return 0;
 }
 
-std::int32_t ftruncate_fd(std::int32_t fd, std::uint64_t length) {
+std::int32_t ftruncate_fd(FileDescriptor fd, std::uint64_t length) {
   // ftruncate(2) uses off_t (C ABI boundary)
-  if (::ftruncate(fd, static_cast<off_t>(length)) != 0) {
+  if (::ftruncate(fd.value(), static_cast<off_t>(length)) != 0) {
     return -errno;
   }
   return 0;
 }
 
-std::int32_t mkdirat_fd(std::int32_t dirfd, const char* path, std::uint32_t mode) {
+std::int32_t mkdirat_fd(FileDescriptor dirfd, const char* path, std::uint32_t mode) {
   // mkdirat(2) uses mode_t (C ABI boundary)
-  if (::mkdirat(dirfd, path, static_cast<mode_t>(mode)) != 0) {
+  if (::mkdirat(dirfd.value(), path, static_cast<mode_t>(mode)) != 0) {
     return -errno;
   }
   return 0;
 }
 
-std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t flags) {
+std::int32_t unlinkat_fd(FileDescriptor dirfd, const char* path, std::uint32_t flags) {
   // unlinkat(2) uses int flags (C ABI boundary)
-  if (::unlinkat(dirfd, path, static_cast<int>(flags)) != 0) {
+  if (::unlinkat(dirfd.value(), path, static_cast<int>(flags)) != 0) {
     return -errno;
   }
   return 0;
 }
 
-std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len, std::uint32_t flags) {
+std::int32_t sendmsg_fd(FileDescriptor fd, MsgScratch& scratch, const void* buf, std::uint64_t len,
+                        std::uint32_t flags) {
   // the inline path never went through Action::fill_sqe, so the msghdr is rebuilt here
   // from the scratch; the C msghdr / iovec types only appear at this syscall boundary
   msghdr msg{};
@@ -97,14 +98,15 @@ std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, s
   iov.iov_len = static_cast<std::size_t>(len);
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
-  const ::ssize_t n = ::sendmsg(fd, &msg, static_cast<int>(flags));
+  const ::ssize_t n = ::sendmsg(fd.value(), &msg, static_cast<int>(flags));
   if (n < 0) {
     return -errno;
   }
   return static_cast<std::int32_t>(n);
 }
 
-std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags) {
+std::int32_t recvmsg_fd(FileDescriptor fd, MsgScratch& scratch, void* buf, std::uint64_t capacity,
+                        std::uint32_t flags) {
   msghdr msg{};
   msg.msg_name = scratch.addr.data();
   msg.msg_namelen = static_cast<socklen_t>(k_sockaddr_storage_size);
@@ -113,7 +115,7 @@ std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::ui
   iov.iov_len = static_cast<std::size_t>(capacity);
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
-  const ::ssize_t n = ::recvmsg(fd, &msg, static_cast<int>(flags));
+  const ::ssize_t n = ::recvmsg(fd.value(), &msg, static_cast<int>(flags));
   if (n < 0) {
     return -errno;
   }

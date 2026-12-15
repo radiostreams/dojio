@@ -433,7 +433,7 @@ TEST_CASE("readdir interleaves with other operations on the same engine") {
   // a few unrelated operations progress alongside the listing
   std::int32_t opened = 0;
   for (std::int32_t i = 0; i < 3; i++) {
-    engine->submit(dojio::open_at((dir.path() / "file_0.txt").string(), O_RDONLY),
+    engine->submit(dojio::open((dir.path() / "file_0.txt").string(), O_RDONLY),
                    [&](dojio::RingEngine& ring, dojio::Result<dojio::OpenAtResult> result) {
                      REQUIRE(result.has_value());
                      opened += 1;

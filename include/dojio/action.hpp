@@ -62,28 +62,29 @@ inline constexpr char k_empty_path[] = "";
 // out of the public headers.
 
 /// listen(2) wrapper returning the raw result code (negated errno on failure).
-std::int32_t listen_fd(std::int32_t fd, std::int32_t backlog);
+std::int32_t listen_fd(FileDescriptor fd, std::int32_t backlog);
 /// bind(2) wrapper returning the raw result code (negated errno on failure).
-std::int32_t bind_fd(std::int32_t fd, const void* addr, std::uint32_t addr_len);
+std::int32_t bind_fd(FileDescriptor fd, const void* addr, std::uint32_t addr_len);
 /// ftruncate(2) wrapper returning the raw result code (negated errno on failure).
-std::int32_t ftruncate_fd(std::int32_t fd, std::uint64_t length);
+std::int32_t ftruncate_fd(FileDescriptor fd, std::uint64_t length);
 /// pipe2(2) wrapper writing the two descriptors into fds; raw result code (negated errno on failure).
 std::int32_t pipe_fd(std::int32_t* fds, std::int32_t flags);
 /// mkdirat(2) wrapper returning the raw result code (negated errno on failure).
-std::int32_t mkdirat_fd(std::int32_t dirfd, const char* path, std::uint32_t mode);
+std::int32_t mkdirat_fd(FileDescriptor dirfd, const char* path, std::uint32_t mode);
 /// unlinkat(2) wrapper (flags carries AT_REMOVEDIR to remove a directory); raw
 /// result code (negated errno on failure).
-std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t flags);
+std::int32_t unlinkat_fd(FileDescriptor dirfd, const char* path, std::uint32_t flags);
 /// Reads the kernel-filled statx buffer and returns the equivalent struct stat.
 [[nodiscard]] struct stat statx_to_stat(const void* data, std::uint64_t size);
 /// sendmsg(2) wrapper used by the inline path of SendToOp; raw result code (negated
 /// errno on failure). The msghdr is rebuilt from the scratch because the inline path
 /// never goes through Action::fill_sqe.
-std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len, std::uint32_t flags);
+std::int32_t sendmsg_fd(FileDescriptor fd, MsgScratch& scratch, const void* buf, std::uint64_t len,
+                        std::uint32_t flags);
 /// recvmsg(2) wrapper used by the inline path of RecvFromOp; raw result code (negated
 /// errno on failure). Writes the received peer address length back into
 /// scratch.msg.msg_namelen so the completion can decode the peer endpoint.
-std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags);
+std::int32_t recvmsg_fd(FileDescriptor fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags);
 /// Converts a sockaddr_in / sockaddr_in6 into an IpEndpoint. Implemented in the
 /// library, where the C socket types are available.
 [[nodiscard]] IpEndpoint sockaddr_to_ip_endpoint(const void* addr, std::uint32_t addr_len);
@@ -155,22 +156,22 @@ public:
 
   std::int32_t execute_inline() override {
     if constexpr (std::is_same_v<Operation, ListenOp>) {
-      return detail::listen_fd(op_.fd.value(), op_.backlog);
+      return detail::listen_fd(op_.fd, op_.backlog);
     } else if constexpr (std::is_same_v<Operation, BindOp>) {
-      return detail::bind_fd(op_.fd.value(), op_.addr.data(), op_.addr_len);
+      return detail::bind_fd(op_.fd, op_.addr.data(), op_.addr_len);
     } else if constexpr (std::is_same_v<Operation, FtruncateOp>) {
-      return detail::ftruncate_fd(op_.fd.value(), op_.length);
+      return detail::ftruncate_fd(op_.fd, op_.length);
     } else if constexpr (std::is_same_v<Operation, PipeOp>) {
       return detail::pipe_fd(detail::uring_cast<std::int32_t*>(op_.fds.data()), op_.flags);
     } else if constexpr (std::is_same_v<Operation, MkdirAtOp>) {
-      return detail::mkdirat_fd(op_.dirfd.value(), op_.path.c_str(), op_.mode);
+      return detail::mkdirat_fd(op_.dirfd, op_.path.c_str(), op_.mode);
     } else if constexpr (std::is_same_v<Operation, UnlinkAtOp>) {
-      return detail::unlinkat_fd(op_.dirfd.value(), op_.path.c_str(), op_.flags);
+      return detail::unlinkat_fd(op_.dirfd, op_.path.c_str(), op_.flags);
     } else if constexpr (std::is_same_v<Operation, SendToOp<Buffer>>) {
-      return detail::sendmsg_fd(op_.fd.value(), op_.msg, op_.buffer.data(), buffer_bytes(),
+      return detail::sendmsg_fd(op_.fd, op_.msg, op_.buffer.data(), buffer_bytes(),
                                 static_cast<std::uint32_t>(op_.flags));
     } else if constexpr (std::is_same_v<Operation, RecvFromOp<Buffer>>) {
-      return detail::recvmsg_fd(op_.fd.value(), op_.msg, op_.buffer.data(), buffer_capacity_bytes(),
+      return detail::recvmsg_fd(op_.fd, op_.msg, op_.buffer.data(), buffer_capacity_bytes(),
                                 static_cast<std::uint32_t>(op_.flags));
     } else {
       // only listen, bind, ftruncate, pipe, mkdirat, unlinkat and the datagram ops can

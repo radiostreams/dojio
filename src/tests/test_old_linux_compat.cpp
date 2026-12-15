@@ -112,7 +112,7 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs ftruncate and pipe through the sync
     const std::string path = make_tmp_file("old_linux_kernel", "0123456789");
 
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDWR), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+    engine->submit(dojio::open(path, O_RDWR), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
       REQUIRE(r.has_value());
       fd = r->fd;
     });
@@ -166,9 +166,9 @@ TEST_CASE("Batch runs inline operations chained from a completion callback") {
 
     dojio::FileDescriptor fd{-1};
     bool truncated = false;
-    // open_at completes on the ring; its callback chains an ftruncate, which runs
+    // open completes on the ring; its callback chains an ftruncate, which runs
     // inline under DOJIO_FORCE_LINUX_OLD_KERNEL and must still be drained by Batch
-    engine->submit(dojio::open_at(path, O_RDWR), [&](dojio::RingEngine& ring, dojio::Result<dojio::OpenAtResult> r) {
+    engine->submit(dojio::open(path, O_RDWR), [&](dojio::RingEngine& ring, dojio::Result<dojio::OpenAtResult> r) {
       REQUIRE(r.has_value());
       fd = r->fd;
       ring.submit(dojio::ftruncate(fd, 4), [&](dojio::RingEngine&, dojio::Result<dojio::FtruncateResult> r2) {
@@ -233,7 +233,7 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs mkdirat through the synchronous pat
 
     // the old-kernel build forces the inline mkdirat(2) path
     bool created = false;
-    engine->submit(dojio::mkdir_at(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::mkdir(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
       CHECK(r.has_value());
       created = true;
     });
@@ -290,7 +290,7 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs unlinkat through the synchronous pa
 
     // the old-kernel build forces the inline unlinkat(2) path
     bool unlinked = false;
-    engine->submit(dojio::unlink_at(file), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::unlink(file), [&](dojio::RingEngine&, dojio::Result<void> r) {
       CHECK(r.has_value());
       unlinked = true;
     });
@@ -304,7 +304,7 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs unlinkat through the synchronous pa
     const std::string dir = make_tmp_path("old_linux_rmdirat");
     REQUIRE(::mkdir(dir.c_str(), 0755) == 0);
     bool dir_removed = false;
-    engine->submit(dojio::rmdir_at(dir), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::rmdir(dir), [&](dojio::RingEngine&, dojio::Result<void> r) {
       CHECK(r.has_value());
       dir_removed = true;
     });

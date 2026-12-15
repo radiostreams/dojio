@@ -36,12 +36,12 @@ TEST_CASE("every operation embeds its buffer and exposes its result aliases") {
   const dojio::FileDescriptor fd{7};
   const std::vector<std::byte> buffer(4);
 
-  const auto open = dojio::open_at("/tmp/some_file", O_RDWR, 0644);
+  const auto open = dojio::open("/tmp/some_file", O_RDWR, 0644);
   CHECK(open.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
   CHECK(open.path == "/tmp/some_file");
   CHECK(open.flags == O_RDWR);
   CHECK(open.mode == 0644);
-  const auto open_default_mode = dojio::open_at("/tmp/some_file", O_RDONLY);
+  const auto open_default_mode = dojio::open("/tmp/some_file", O_RDONLY);
   CHECK(open_default_mode.mode == 0644);
   const auto openat = dojio::open_at(fd, "/tmp/some_file", O_RDONLY);
   CHECK(openat.dirfd == fd);
@@ -49,18 +49,18 @@ TEST_CASE("every operation embeds its buffer and exposes its result aliases") {
   CHECK(openat.flags == O_RDONLY);
   CHECK(openat.mode == 0644);
 
-  const auto mkdir_cwd = dojio::mkdir_at("/tmp/some_dir", 0755);
+  const auto mkdir_cwd = dojio::mkdir("/tmp/some_dir", 0755);
   CHECK(mkdir_cwd.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
   CHECK(mkdir_cwd.path == "/tmp/some_dir");
   CHECK(mkdir_cwd.mode == 0755);
-  const auto mkdir_default_mode = dojio::mkdir_at("/tmp/some_dir");
+  const auto mkdir_default_mode = dojio::mkdir("/tmp/some_dir");
   CHECK(mkdir_default_mode.mode == 0755);
   const auto mkdirat = dojio::mkdir_at(fd, "/tmp/some_dir", 0700);
   CHECK(mkdirat.dirfd == fd);
   CHECK(mkdirat.path == "/tmp/some_dir");
   CHECK(mkdirat.mode == 0700);
 
-  const auto unlink_cwd = dojio::unlink_at("/tmp/some_file");
+  const auto unlink_cwd = dojio::unlink("/tmp/some_file");
   CHECK(unlink_cwd.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
   CHECK(unlink_cwd.path == "/tmp/some_file");
   CHECK(unlink_cwd.flags == 0);
@@ -68,7 +68,7 @@ TEST_CASE("every operation embeds its buffer and exposes its result aliases") {
   CHECK(unlinkat.dirfd == fd);
   CHECK(unlinkat.path == "/tmp/some_file");
   CHECK(unlinkat.flags == dojio::k_at_removedir);
-  const auto rmdir_cwd = dojio::rmdir_at("/tmp/some_dir");
+  const auto rmdir_cwd = dojio::rmdir("/tmp/some_dir");
   CHECK(rmdir_cwd.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
   CHECK(rmdir_cwd.path == "/tmp/some_dir");
   CHECK(rmdir_cwd.flags == dojio::k_at_removedir);

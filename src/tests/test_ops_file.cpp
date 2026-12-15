@@ -64,7 +64,7 @@ TEST_CASE("open, write, pwrite, pread, read, fstat, close on a file") {
 
     // open
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDWR), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+    engine->submit(dojio::open(path, O_RDWR), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
       REQUIRE(r.has_value());
       fd = r->fd;
     });
@@ -158,7 +158,7 @@ TEST_CASE("pread into a std::array buffer") {
     using Mode = dojio::RingEngine::ProcessMode;
     const std::string path = make_tmp_file("array_buf", "0123456789");
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDONLY, 0), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+    engine->submit(dojio::open(path, O_RDONLY, 0), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
       REQUIRE(r.has_value());
       fd = r->fd;
     });
@@ -195,7 +195,7 @@ TEST_CASE("open of a missing file fails with the mapped I/O code") {
     CHECK(engine->sqpoll_enabled() == sqpoll);
     using State = dojio::RingEngine::OperationState;
     bool called = false;
-    engine->submit(dojio::open_at("/tmp/dojio_definitely_missing_file_xyz", O_RDONLY, 0),
+    engine->submit(dojio::open("/tmp/dojio_definitely_missing_file_xyz", O_RDONLY, 0),
                    [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
                      called = true;
                      CHECK_FALSE(r.has_value());
@@ -226,7 +226,7 @@ TEST_CASE("read on a closed fd fails with EBADF") {
     using State = dojio::RingEngine::OperationState;
     const std::string path = make_tmp_file("ebadf", "data");
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDONLY, 0), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+    engine->submit(dojio::open(path, O_RDONLY, 0), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
       REQUIRE(r.has_value());
       fd = r->fd;
     });
@@ -267,7 +267,7 @@ TEST_CASE("ftruncate shrinks and grows a file") {
     const std::string path = make_tmp_file("ftruncate", "0123456789"); // 10 bytes
 
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDWR), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+    engine->submit(dojio::open(path, O_RDWR), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
       REQUIRE(r.has_value());
       fd = r->fd;
     });
@@ -330,7 +330,7 @@ TEST_CASE("ftruncate shrinks and grows a file") {
   }
 }
 
-TEST_CASE("mkdir_at creates a directory and reports EEXIST when it already exists") {
+TEST_CASE("mkdir creates a directory and reports EEXIST when it already exists") {
   for (const bool sqpoll : {true, false}) {
     CAPTURE(sqpoll);
     auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
@@ -347,7 +347,7 @@ TEST_CASE("mkdir_at creates a directory and reports EEXIST when it already exist
     const std::string dir = make_tmp_path("mkdir_at");
 
     bool created = false;
-    engine->submit(dojio::mkdir_at(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::mkdir(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
       CHECK(r.has_value());
       created = true;
     });
@@ -361,7 +361,7 @@ TEST_CASE("mkdir_at creates a directory and reports EEXIST when it already exist
 
     // creating it a second time fails with the mapped I/O code
     bool failed = false;
-    engine->submit(dojio::mkdir_at(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::mkdir(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
       failed = true;
       CHECK_FALSE(r.has_value());
       REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
@@ -394,7 +394,7 @@ TEST_CASE("mkdir_at creates a directory relative to a dirfd") {
     REQUIRE(::mkdir(base.c_str(), 0755) == 0);
 
     dojio::FileDescriptor dirfd{-1};
-    engine->submit(dojio::open_at(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+    engine->submit(dojio::open(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
       REQUIRE(r.has_value());
       dirfd = r->fd;
     });
@@ -420,7 +420,7 @@ TEST_CASE("mkdir_at creates a directory relative to a dirfd") {
   }
 }
 
-TEST_CASE("unlink_at removes a file and reports ENOENT when it is already gone") {
+TEST_CASE("unlink removes a file and reports ENOENT when it is already gone") {
   for (const bool sqpoll : {true, false}) {
     CAPTURE(sqpoll);
     auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
@@ -437,7 +437,7 @@ TEST_CASE("unlink_at removes a file and reports ENOENT when it is already gone")
     const std::string path = make_tmp_file("unlink_at", "payload");
 
     bool removed = false;
-    engine->submit(dojio::unlink_at(path), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::unlink(path), [&](dojio::RingEngine&, dojio::Result<void> r) {
       CHECK(r.has_value());
       removed = true;
     });
@@ -449,7 +449,7 @@ TEST_CASE("unlink_at removes a file and reports ENOENT when it is already gone")
 
     // removing it a second time fails with the mapped I/O code
     bool failed = false;
-    engine->submit(dojio::unlink_at(path), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::unlink(path), [&](dojio::RingEngine&, dojio::Result<void> r) {
       failed = true;
       CHECK_FALSE(r.has_value());
       REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
@@ -463,7 +463,7 @@ TEST_CASE("unlink_at removes a file and reports ENOENT when it is already gone")
   }
 }
 
-TEST_CASE("rmdir_at removes an empty directory and refuses a non-empty one") {
+TEST_CASE("rmdir removes an empty directory and refuses a non-empty one") {
   for (const bool sqpoll : {true, false}) {
     CAPTURE(sqpoll);
     auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64, .sqpoll = sqpoll});
@@ -478,11 +478,11 @@ TEST_CASE("rmdir_at removes an empty directory and refuses a non-empty one") {
     using Mode = dojio::RingEngine::ProcessMode;
     using State = dojio::RingEngine::OperationState;
 
-    // rmdir_at removes an empty directory
+    // rmdir removes an empty directory
     const std::string dir = make_tmp_path("rmdir_at");
     REQUIRE(::mkdir(dir.c_str(), 0755) == 0);
     bool dir_removed = false;
-    engine->submit(dojio::rmdir_at(dir), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::rmdir(dir), [&](dojio::RingEngine&, dojio::Result<void> r) {
       CHECK(r.has_value());
       dir_removed = true;
     });
@@ -491,13 +491,13 @@ TEST_CASE("rmdir_at removes an empty directory and refuses a non-empty one") {
     struct stat st {};
     CHECK(::stat(dir.c_str(), &st) != 0);
 
-    // rmdir_at on a non-empty directory fails with the mapped I/O code
+    // rmdir on a non-empty directory fails with the mapped I/O code
     const std::string parent = make_tmp_path("rmdir_at_nonempty");
     REQUIRE(::mkdir(parent.c_str(), 0755) == 0);
     const std::string child = parent + "/child";
     REQUIRE(::mkdir(child.c_str(), 0755) == 0);
     bool not_empty = false;
-    engine->submit(dojio::rmdir_at(parent), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::rmdir(parent), [&](dojio::RingEngine&, dojio::Result<void> r) {
       not_empty = true;
       CHECK_FALSE(r.has_value());
       REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
@@ -506,9 +506,9 @@ TEST_CASE("rmdir_at removes an empty directory and refuses a non-empty one") {
     engine->process(Mode::Batch);
     CHECK(not_empty);
 
-    // plain unlink_at refuses to remove a directory (no AT_REMOVEDIR)
+    // plain unlink refuses to remove a directory (no AT_REMOVEDIR)
     bool is_dir = false;
-    engine->submit(dojio::unlink_at(parent), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::unlink(parent), [&](dojio::RingEngine&, dojio::Result<void> r) {
       is_dir = true;
       CHECK_FALSE(r.has_value());
       REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
@@ -546,7 +546,7 @@ TEST_CASE("unlink_at and rmdir_at operate relative to a dirfd") {
     REQUIRE(::mkdir(sub.c_str(), 0755) == 0);
 
     dojio::FileDescriptor dirfd{-1};
-    engine->submit(dojio::open_at(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+    engine->submit(dojio::open(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
       REQUIRE(r.has_value());
       dirfd = r->fd;
     });
