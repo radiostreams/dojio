@@ -29,6 +29,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -261,13 +262,10 @@ public:
   /// Signalled (one token per claimed receiver) to wake the ring receivers.
   std::int32_t item_event = -1;
 
-  /// Serializes the thread waiters of the blocking / timed dequeue. The eventfd
-  /// protocol above serves the ring continuations only; wake_generation is bumped by
-  /// every publish / close so no waiter can miss a wakeup, whatever the number of
-  /// concurrent waiters.
-  std::mutex wait_mutex;
+  /// Condition variable waking blocking / timed thread dequeuers. Waited on under
+  /// `mutex`, so a single enqueue wakes at most one sleeping receiver (`notify_one`) and
+  /// `close()` wakes every sleeper (`notify_all`).
   std::condition_variable wait_cv;
-  std::uint64_t wake_generation = 0;
   std::uint64_t sleeping_receivers = 0;
 
   /// Pool backing every node, upstreamed to the caller-provided resource.
@@ -279,8 +277,10 @@ public:
   /// Oldest and newest queued nodes (nullptr when the mailbox is empty).
   MultiMailBoxNode<T>* head = nullptr;
   MultiMailBoxNode<T>* tail = nullptr;
-  /// Number of queued items.
+  /// Number of queued items (guarded by mutex).
   std::uint64_t size = 0;
+  /// Lock-free mirror of size for pending_items().
+  std::atomic<std::uint64_t> pending_count{0};
   /// Number of nodes allocated so far.
   std::uint64_t allocated_nodes = 0;
   /// Size of the next node batch; doubles up to k_max_growth_batch.
@@ -327,13 +327,15 @@ template <typename T> void push_back(MultiMailBoxState<T>& state, T value) {
   }
   state.tail = node;
   state.size += 1;
+  state.pending_count.store(state.size, std::memory_order_release);
 }
 
 /// Removes and returns the oldest item. Precondition: the mailbox is not empty. O(1).
 template <typename T> [[nodiscard]] T pop_front(MultiMailBoxState<T>& state) {
   MultiMailBoxNode<T>* node = state.head;
   MultiMailBoxNode<T>* next = node->next_queued;
-  std::optional<T> value = std::move(node->value);
+  enforce_invariant(node->value.has_value());
+  T value = std::move(*node->value);
   node->value.reset();
   node->next_queued = nullptr;
   node->next_free = state.free_nodes;
@@ -343,8 +345,8 @@ template <typename T> [[nodiscard]] T pop_front(MultiMailBoxState<T>& state) {
     state.tail = nullptr;
   }
   state.size -= 1;
-  enforce_invariant(value.has_value());
-  return std::move(*value);
+  state.pending_count.store(state.size, std::memory_order_release);
+  return value;
 }
 
 /// True when the mailbox holds no item.
@@ -357,19 +359,6 @@ template <typename T> [[nodiscard]] std::uint64_t queue_size(const MultiMailBoxS
   return state.size;
 }
 
-/// Wakes the thread waiters of the blocking / timed dequeue. The ring waiters are woken
-/// through the eventfd protocol instead.
-template <typename T> void signal_thread_receivers(MultiMailBoxState<T>& state) {
-  {
-    std::lock_guard<std::mutex> lock(state.wait_mutex);
-    if (state.sleeping_receivers == 0) {
-      return;
-    }
-    state.wake_generation += 1;
-  }
-  state.wait_cv.notify_all();
-}
-
 /// Dequeues for a thread waiter. Returns the oldest item, an empty optional when the
 /// timeout expired (or, without a timeout, never), or QueueError::Closed when the
 /// mailbox is closed and drained.
@@ -380,51 +369,44 @@ thread_dequeue(MultiMailBoxState<T>& state, std::optional<std::chrono::milliseco
       timeout.has_value()
           ? std::optional<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now() + *timeout)
           : std::nullopt;
-  for (;;) {
-    std::uint64_t seen = 0;
-    {
-      std::lock_guard<std::mutex> lock(state.wait_mutex);
-      seen = state.wake_generation;
-      state.sleeping_receivers += 1;
-    }
-    std::optional<T> item;
-    bool closed = false;
-    std::int32_t notify_fd = -1;
-    {
-      std::lock_guard<std::mutex> lock(state.mutex);
+  std::optional<T> item;
+  bool closed = false;
+  std::int32_t notify_fd = -1;
+  {
+    std::unique_lock<std::mutex> lock(state.mutex);
+    for (;;) {
       if (!queue_empty(state)) {
         item.emplace(pop_front(state));
         notify_fd = claim_space_notify_fd(state);
-      } else if (state.closed) {
+        break;
+      }
+      if (state.closed) {
         closed = true;
+        break;
       }
-    }
-    if (notify_fd >= 0) {
-      notify_eventfd(notify_fd, 1);
-    }
-    if (item.has_value() || closed) {
-      {
-        std::lock_guard<std::mutex> lock(state.wait_mutex);
-        state.sleeping_receivers -= 1;
+      state.sleeping_receivers += 1;
+      bool signalled = true;
+      if (deadline.has_value()) {
+        signalled = state.wait_cv.wait_until(lock, *deadline, [&state] { return !queue_empty(state) || state.closed; });
+      } else {
+        state.wait_cv.wait(lock, [&state] { return !queue_empty(state) || state.closed; });
       }
-      if (item.has_value()) {
-        return item;
+      state.sleeping_receivers -= 1;
+      if (!signalled && queue_empty(state) && !state.closed) {
+        return std::optional<T>{};
       }
-      return tl::unexpected(QueueError::Closed);
-    }
-    std::unique_lock<std::mutex> wait_lock(state.wait_mutex);
-    bool signalled = true;
-    if (timeout.has_value()) {
-      signalled =
-          state.wait_cv.wait_until(wait_lock, *deadline, [&state, seen] { return state.wake_generation != seen; });
-    } else {
-      state.wait_cv.wait(wait_lock, [&state, seen] { return state.wake_generation != seen; });
-    }
-    state.sleeping_receivers -= 1;
-    if (!signalled) {
-      return std::optional<T>{};
     }
   }
+  if (notify_fd >= 0) {
+    notify_eventfd(notify_fd, 1);
+  }
+  if (item.has_value()) {
+    return item;
+  }
+  if (closed) {
+    return tl::unexpected(QueueError::Closed);
+  }
+  return std::optional<T>{};
 }
 
 /// Closes the mailbox and wakes every waiter (one token per registered waiter, in one
@@ -434,6 +416,7 @@ template <typename T> void close_queue(AtomicSharedValue<MultiMailBoxState<T>>& 
   std::uint64_t wake_receivers = 0;
   std::int32_t space_fd = -1;
   std::int32_t item_fd = -1;
+  bool wake_threads = false;
   {
     MultiMailBoxState<T>& state = *queue;
     std::lock_guard<std::mutex> lock{state.mutex};
@@ -443,6 +426,7 @@ template <typename T> void close_queue(AtomicSharedValue<MultiMailBoxState<T>>& 
     state.closed = true;
     wake_senders = std::exchange(state.waiting_senders, std::uint64_t{0});
     wake_receivers = std::exchange(state.waiting_receivers, std::uint64_t{0});
+    wake_threads = state.sleeping_receivers > 0;
     space_fd = state.space_event;
     item_fd = state.item_event;
   }
@@ -452,7 +436,9 @@ template <typename T> void close_queue(AtomicSharedValue<MultiMailBoxState<T>>& 
   if (wake_receivers > 0) {
     notify_eventfd(item_fd, wake_receivers);
   }
-  signal_thread_receivers(*queue);
+  if (wake_threads) {
+    queue->wait_cv.notify_all();
+  }
 }
 
 /// State of a pending enqueue continuation. It is allocated only once the sender
@@ -490,7 +476,7 @@ template <typename T, typename Continuation> struct ReceiverContinuation {
 /// token (read error, cancellation, submit failure). Precondition: the handle is not
 /// empty.
 template <typename Context, typename T>
-void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::*waiting_field) {
+void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::* waiting_field) {
   MultiMailBoxState<T>& state = *context->queue_;
   std::lock_guard<std::mutex> lock{state.mutex};
   if (state.*waiting_field > 0) {
@@ -559,6 +545,7 @@ template <typename T, typename Continuation>
 [[nodiscard]] OperationId drive_sender(RingEngine& engine, SharedValue<SenderContinuation<T, Continuation>> context) {
   bool enqueued = false;
   bool closed = false;
+  bool wake_thread = false;
   std::int32_t notify_fd = -1;
   {
     MultiMailBoxState<T>& state = *context->queue_;
@@ -568,6 +555,7 @@ template <typename T, typename Continuation>
     } else if (queue_size(state) < state.max_items) {
       push_back(state, std::move(context->value_));
       notify_fd = claim_item_notify_fd(state);
+      wake_thread = state.sleeping_receivers > 0;
       enqueued = true;
     } else {
       state.waiting_senders += 1;
@@ -577,7 +565,9 @@ template <typename T, typename Continuation>
     notify_eventfd(notify_fd, 1);
   }
   if (enqueued) {
-    signal_thread_receivers(*context->queue_);
+    if (wake_thread) {
+      context->queue_->wait_cv.notify_one();
+    }
     context->continuation_(engine, tl::expected<void, QueueError>{});
     return k_invalid_operation_id;
   }
@@ -634,6 +624,7 @@ template <typename T, typename Continuation>
 [[nodiscard]] OperationId arm_sender(RingEngine& engine, SenderContinuation<T, Continuation> context) {
   bool enqueued = false;
   bool closed = false;
+  bool wake_thread = false;
   std::int32_t notify_fd = -1;
   {
     MultiMailBoxState<T>& state = *context.queue_;
@@ -643,6 +634,7 @@ template <typename T, typename Continuation>
     } else if (queue_size(state) < state.max_items) {
       push_back(state, std::move(context.value_));
       notify_fd = claim_item_notify_fd(state);
+      wake_thread = state.sleeping_receivers > 0;
       enqueued = true;
     }
   }
@@ -650,7 +642,9 @@ template <typename T, typename Continuation>
     notify_eventfd(notify_fd, 1);
   }
   if (enqueued) {
-    signal_thread_receivers(*context.queue_);
+    if (wake_thread) {
+      context.queue_->wait_cv.notify_one();
+    }
     context.continuation_(engine, tl::expected<void, QueueError>{});
     return k_invalid_operation_id;
   }
@@ -746,6 +740,7 @@ public:
       return tl::unexpected(QueueError::Closed);
     }
     std::int32_t notify_fd = -1;
+    bool wake_thread = false;
     {
       detail::MultiMailBoxState<T>& state = *queue_;
       std::lock_guard<std::mutex> lock{state.mutex};
@@ -757,11 +752,14 @@ public:
       }
       detail::push_back(state, std::move(value));
       notify_fd = detail::claim_item_notify_fd(state);
+      wake_thread = state.sleeping_receivers > 0;
     }
     if (notify_fd >= 0) {
       detail::notify_eventfd(notify_fd, 1);
     }
-    detail::signal_thread_receivers(*queue_);
+    if (wake_thread) {
+      queue_->wait_cv.notify_one();
+    }
     return true;
   }
 
@@ -773,6 +771,7 @@ public:
     }
     for (;;) {
       bool wait = false;
+      bool wake_thread = false;
       std::int32_t notify_fd = -1;
       {
         detail::MultiMailBoxState<T>& state = *queue_;
@@ -783,6 +782,7 @@ public:
         if (detail::queue_size(state) < state.max_items) {
           detail::push_back(state, std::move(value));
           notify_fd = detail::claim_item_notify_fd(state);
+          wake_thread = state.sleeping_receivers > 0;
         } else {
           state.waiting_senders += 1;
           wait = true;
@@ -792,7 +792,9 @@ public:
         detail::notify_eventfd(notify_fd, 1);
       }
       if (!wait) {
-        detail::signal_thread_receivers(*queue_);
+        if (wake_thread) {
+          queue_->wait_cv.notify_one();
+        }
         return {};
       }
       if (!detail::wait_eventfd(queue_->space_event)) {
@@ -847,9 +849,7 @@ public:
     if (queue_.empty()) {
       return 0;
     }
-    detail::MultiMailBoxState<T>& state = *queue_;
-    std::lock_guard<std::mutex> lock{state.mutex};
-    return detail::queue_size(state);
+    return queue_->pending_count.load(std::memory_order_acquire);
   }
 
   /// File descriptor signalled when an item is enqueued (the mailbox notification
@@ -980,9 +980,7 @@ public:
     if (queue_.empty()) {
       return 0;
     }
-    detail::MultiMailBoxState<T>& state = *queue_;
-    std::lock_guard<std::mutex> lock{state.mutex};
-    return detail::queue_size(state);
+    return queue_->pending_count.load(std::memory_order_acquire);
   }
 
   /// File descriptor signalled when an item is enqueued (the mailbox notification

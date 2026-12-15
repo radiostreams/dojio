@@ -214,6 +214,8 @@ public:
   std::atomic<bool> stopping{false};
   /// Number of worker threads that have not exited yet.
   std::atomic<std::uint32_t> live_workers{0};
+  /// Number of finished worker records waiting to be joined and erased.
+  std::atomic<std::uint32_t> finished_workers{0};
   /// Worker id source (decides the retirable tier).
   std::atomic<std::uint64_t> next_worker_id{0};
   /// Protects the worker registry.
@@ -253,6 +255,7 @@ template <typename In, typename Out> void reap_finished(MultiActorState<In, Out>
       MultiActorWorker* worker = it->get();
       if (worker != self && worker->finished.load(std::memory_order_acquire) && !worker->thread.joinable()) {
         it = state->workers.erase(it);
+        state->finished_workers.fetch_sub(1, std::memory_order_acq_rel);
         continue;
       }
       if (worker != self && worker->finished.load(std::memory_order_acquire)) {
@@ -260,6 +263,7 @@ template <typename In, typename Out> void reap_finished(MultiActorState<In, Out>
           joined.push_back(std::move(worker->thread));
         }
         it = state->workers.erase(it);
+        state->finished_workers.fetch_sub(1, std::memory_order_acq_rel);
         continue;
       }
       it += 1;
@@ -276,7 +280,16 @@ template <typename In, typename Out> void maybe_grow(MultiActorState<In, Out>* s
   if (state->stopping.load(std::memory_order_acquire)) {
     return;
   }
-  reap_finished(state, self);
+  if (state->finished_workers.load(std::memory_order_acquire) > 0) {
+    reap_finished(state, self);
+  }
+  const std::uint32_t live = state->live_workers.load(std::memory_order_acquire);
+  if (live >= state->options.max_threads) {
+    return;
+  }
+  if (state->receiver.pending_items() <= live) {
+    return;
+  }
   std::lock_guard<std::mutex> lock(state->workers_mutex);
   if (state->stopping.load(std::memory_order_acquire)) {
     return;
@@ -299,6 +312,7 @@ template <typename In, typename Out> void maybe_grow(MultiActorState<In, Out>* s
 /// the outgoing mailbox once every result is published.
 template <typename In, typename Out> void finish_worker(MultiActorState<In, Out>* state, MultiActorWorker* self) {
   self->finished.store(true, std::memory_order_release);
+  state->finished_workers.fetch_add(1, std::memory_order_acq_rel);
   const std::uint32_t remaining = state->live_workers.fetch_sub(1, std::memory_order_acq_rel);
   if (remaining == 1) {
     state->output.close();
@@ -360,6 +374,7 @@ template <typename In, typename Out> void join_workers(MultiActorState<In, Out>*
             have_thread = true;
           }
           state->workers.erase(it);
+          state->finished_workers.fetch_sub(1, std::memory_order_acq_rel);
           break;
         }
         it += 1;

@@ -181,7 +181,9 @@ template <typename T> [[nodiscard]] tl::expected<bool, QueueError> mpsc_try_push
   MailBoxNode<T>* node = allocator.allocate(1);
   std::construct_at(node, std::move(value));
   MailBoxNode<T>* previous = state.tail.exchange(node, std::memory_order_acq_rel);
-  previous->next.store(node, std::memory_order_release);
+  // seq_cst so publication participates in the Dekker total order with state.waiting on
+  // weakly-ordered architectures (e.g. AArch64)
+  previous->next.store(node, std::memory_order_seq_cst);
   state.pending.fetch_add(1, std::memory_order_relaxed);
   if (state.waiting.exchange(false, std::memory_order_seq_cst)) {
     notify_eventfd(state.item_event, 1);
@@ -194,12 +196,12 @@ template <typename T> [[nodiscard]] tl::expected<bool, QueueError> mpsc_try_push
 /// is in flight and the final link recheck is still empty.
 template <typename T> [[nodiscard]] tl::expected<std::optional<T>, QueueError> mpsc_try_pop(MailBoxState<T>& state) {
   MailBoxNode<T>* node = state.head.load(std::memory_order_acquire);
-  MailBoxNode<T>* next = node->next.load(std::memory_order_acquire);
+  MailBoxNode<T>* next = node->next.load(std::memory_order_seq_cst);
   if (next == nullptr) {
-    if (state.closed.load(std::memory_order_acquire) && state.active_producers.load(std::memory_order_acquire) == 0) {
+    if (state.closed.load(std::memory_order_seq_cst) && state.active_producers.load(std::memory_order_seq_cst) == 0) {
       // mandatory final recheck: a producer may have incremented after the closed
       // observation but before the producer count read
-      next = node->next.load(std::memory_order_acquire);
+      next = node->next.load(std::memory_order_seq_cst);
       if (next == nullptr) {
         return tl::unexpected(QueueError::Closed);
       }

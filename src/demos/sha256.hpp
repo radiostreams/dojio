@@ -27,6 +27,16 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+
+#if defined(__aarch64__) && defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+#include <arm_neon.h>
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#define DOJIO_SHA256_HAS_AARCH64_CRYPTO 1
+#else
+#define DOJIO_SHA256_HAS_AARCH64_CRYPTO 0
+#endif
 
 namespace sha256 {
 
@@ -66,6 +76,170 @@ inline constexpr std::array<std::uint32_t, 64> round_constants{
 inline constexpr std::array<std::uint32_t, state_words> initial_state{
     0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
 
+#if DOJIO_SHA256_HAS_AARCH64_CRYPTO
+
+/// Runtime probe for ARMv8 SHA-2 crypto instructions (cached once per process).
+[[nodiscard]] inline bool has_aarch64_sha2() noexcept {
+#if defined(__ARM_FEATURE_SHA2)
+  return true;
+#else
+  static const bool supported = (::getauxval(AT_HWCAP) & HWCAP_SHA2) != 0UL;
+  return supported;
+#endif
+}
+
+/// Four hardware SHA-256 rounds on ARMv8 with a preloaded round-constant vector.
+__attribute__((target("+crypto"), always_inline)) inline void
+aarch64_sha2_round4(uint32x4_t& abcd, uint32x4_t& efgh, uint32x4_t msg, uint32x4_t k_vec) noexcept {
+  const uint32x4_t tmp = vaddq_u32(msg, k_vec);
+  const uint32x4_t prev_abcd = abcd;
+  abcd = vsha256hq_u32(abcd, efgh, tmp);
+  efgh = vsha256h2q_u32(efgh, prev_abcd, tmp);
+}
+
+/// Hardware-accelerated ARMv8 SHA-256 multi-block compression. Processes `block_count`
+/// contiguous 64-byte blocks with the running state and all 16 round-constant vectors
+/// kept in NEON registers across the loop.
+__attribute__((target("+crypto"))) inline void
+compress_blocks_aarch64_sha2(std::array<std::uint32_t, state_words>& state, const std::byte* data,
+                             std::uint64_t block_count) noexcept {
+  uint32x4_t state_abcd = vld1q_u32(state.data());
+  uint32x4_t state_efgh = vld1q_u32(state.data() + 4);
+
+  const uint32x4_t k00 = vld1q_u32(round_constants.data() + 0);
+  const uint32x4_t k04 = vld1q_u32(round_constants.data() + 4);
+  const uint32x4_t k08 = vld1q_u32(round_constants.data() + 8);
+  const uint32x4_t k12 = vld1q_u32(round_constants.data() + 12);
+  const uint32x4_t k16 = vld1q_u32(round_constants.data() + 16);
+  const uint32x4_t k20 = vld1q_u32(round_constants.data() + 20);
+  const uint32x4_t k24 = vld1q_u32(round_constants.data() + 24);
+  const uint32x4_t k28 = vld1q_u32(round_constants.data() + 28);
+  const uint32x4_t k32 = vld1q_u32(round_constants.data() + 32);
+  const uint32x4_t k36 = vld1q_u32(round_constants.data() + 36);
+  const uint32x4_t k40 = vld1q_u32(round_constants.data() + 40);
+  const uint32x4_t k44 = vld1q_u32(round_constants.data() + 44);
+  const uint32x4_t k48 = vld1q_u32(round_constants.data() + 48);
+  const uint32x4_t k52 = vld1q_u32(round_constants.data() + 52);
+  const uint32x4_t k56 = vld1q_u32(round_constants.data() + 56);
+  const uint32x4_t k60 = vld1q_u32(round_constants.data() + 60);
+
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(data);
+
+  for (std::uint64_t block = 0; block < block_count; ++block) {
+    uint32x4_t abcd = state_abcd;
+    uint32x4_t efgh = state_efgh;
+
+    uint32x4_t msg0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bytes + 0)));
+    uint32x4_t msg1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bytes + 16)));
+    uint32x4_t msg2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bytes + 32)));
+    uint32x4_t msg3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(bytes + 48)));
+    bytes += block_size;
+
+    // Interleave message schedule updates with the 4-round compression steps so the
+    // SHA-2 execution units stay pipelined without stalls.
+    uint32x4_t tmp0 = vaddq_u32(msg0, k00);
+    uint32x4_t tmp1 = vaddq_u32(msg1, k04);
+    msg0 = vsha256su0q_u32(msg0, msg1);
+    uint32x4_t prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp0);
+    efgh = vsha256h2q_u32(efgh, prev, tmp0);
+    msg0 = vsha256su1q_u32(msg0, msg2, msg3);
+
+    uint32x4_t tmp2 = vaddq_u32(msg2, k08);
+    msg1 = vsha256su0q_u32(msg1, msg2);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp1);
+    efgh = vsha256h2q_u32(efgh, prev, tmp1);
+    msg1 = vsha256su1q_u32(msg1, msg3, msg0);
+
+    uint32x4_t tmp3 = vaddq_u32(msg3, k12);
+    msg2 = vsha256su0q_u32(msg2, msg3);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp2);
+    efgh = vsha256h2q_u32(efgh, prev, tmp2);
+    msg2 = vsha256su1q_u32(msg2, msg0, msg1);
+
+    tmp0 = vaddq_u32(msg0, k16);
+    msg3 = vsha256su0q_u32(msg3, msg0);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp3);
+    efgh = vsha256h2q_u32(efgh, prev, tmp3);
+    msg3 = vsha256su1q_u32(msg3, msg1, msg2);
+
+    // Rounds 16..31 + schedule 32..47
+    tmp1 = vaddq_u32(msg1, k20);
+    msg0 = vsha256su0q_u32(msg0, msg1);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp0);
+    efgh = vsha256h2q_u32(efgh, prev, tmp0);
+    msg0 = vsha256su1q_u32(msg0, msg2, msg3);
+
+    tmp2 = vaddq_u32(msg2, k24);
+    msg1 = vsha256su0q_u32(msg1, msg2);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp1);
+    efgh = vsha256h2q_u32(efgh, prev, tmp1);
+    msg1 = vsha256su1q_u32(msg1, msg3, msg0);
+
+    tmp3 = vaddq_u32(msg3, k28);
+    msg2 = vsha256su0q_u32(msg2, msg3);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp2);
+    efgh = vsha256h2q_u32(efgh, prev, tmp2);
+    msg2 = vsha256su1q_u32(msg2, msg0, msg1);
+
+    tmp0 = vaddq_u32(msg0, k32);
+    msg3 = vsha256su0q_u32(msg3, msg0);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp3);
+    efgh = vsha256h2q_u32(efgh, prev, tmp3);
+    msg3 = vsha256su1q_u32(msg3, msg1, msg2);
+
+    // Rounds 32..47 + schedule 48..63
+    tmp1 = vaddq_u32(msg1, k36);
+    msg0 = vsha256su0q_u32(msg0, msg1);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp0);
+    efgh = vsha256h2q_u32(efgh, prev, tmp0);
+    msg0 = vsha256su1q_u32(msg0, msg2, msg3);
+
+    tmp2 = vaddq_u32(msg2, k40);
+    msg1 = vsha256su0q_u32(msg1, msg2);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp1);
+    efgh = vsha256h2q_u32(efgh, prev, tmp1);
+    msg1 = vsha256su1q_u32(msg1, msg3, msg0);
+
+    tmp3 = vaddq_u32(msg3, k44);
+    msg2 = vsha256su0q_u32(msg2, msg3);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp2);
+    efgh = vsha256h2q_u32(efgh, prev, tmp2);
+    msg2 = vsha256su1q_u32(msg2, msg0, msg1);
+
+    tmp0 = vaddq_u32(msg0, k48);
+    msg3 = vsha256su0q_u32(msg3, msg0);
+    prev = abcd;
+    abcd = vsha256hq_u32(abcd, efgh, tmp3);
+    efgh = vsha256h2q_u32(efgh, prev, tmp3);
+    msg3 = vsha256su1q_u32(msg3, msg1, msg2);
+
+    // Rounds 48..63
+    aarch64_sha2_round4(abcd, efgh, msg0, k48);
+    aarch64_sha2_round4(abcd, efgh, msg1, k52);
+    aarch64_sha2_round4(abcd, efgh, msg2, k56);
+    aarch64_sha2_round4(abcd, efgh, msg3, k60);
+
+    state_abcd = vaddq_u32(state_abcd, abcd);
+    state_efgh = vaddq_u32(state_efgh, efgh);
+  }
+
+  vst1q_u32(state.data(), state_abcd);
+  vst1q_u32(state.data() + 4, state_efgh);
+}
+
+#endif // DOJIO_SHA256_HAS_AARCH64_CRYPTO
+
 } // namespace detail
 
 /// Streaming SHA-256 state.
@@ -87,13 +261,15 @@ public:
       block_len_ += static_cast<std::uint32_t>(take);
       offset += take;
       if (block_len_ == block_size) {
-        compress(block_.data());
+        compress_blocks(block_.data(), 1);
         block_len_ = 0;
       }
     }
-    while (offset + block_size <= data.size()) {
-      compress(data.data() + offset);
-      offset += block_size;
+    const std::size_t remaining = data.size() - offset;
+    const std::uint64_t full_blocks = static_cast<std::uint64_t>(remaining / block_size);
+    if (full_blocks > 0) {
+      compress_blocks(data.data() + offset, full_blocks);
+      offset += static_cast<std::size_t>(full_blocks) * block_size;
     }
     if (offset < data.size()) {
       std::copy_n(data.data() + offset, data.size() - offset, block_.data());
@@ -141,6 +317,21 @@ public:
   }
 
 private:
+  /// Compresses `block_count` contiguous 64-byte blocks into the running state,
+  /// dispatching to hardware SHA-2 instructions at runtime when available while staying
+  /// constexpr at compile time.
+  constexpr void compress_blocks(const std::byte* data, std::uint64_t block_count) noexcept {
+#if DOJIO_SHA256_HAS_AARCH64_CRYPTO
+    if (!std::is_constant_evaluated() && detail::has_aarch64_sha2()) {
+      detail::compress_blocks_aarch64_sha2(state_, data, block_count);
+      return;
+    }
+#endif
+    for (std::uint64_t block = 0; block < block_count; ++block) {
+      compress(data + (static_cast<std::size_t>(block) * block_size));
+    }
+  }
+
   /// Compresses one 64-byte block into the running state.
   constexpr void compress(const std::byte* block) noexcept {
     std::array<std::uint32_t, 64> words{};
