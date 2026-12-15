@@ -153,24 +153,37 @@ public:
 };
 
 /// Keeps the active-producer count balanced across a push, including when the node
-/// allocation or the value construction throws.
+/// allocation or the value construction throws. When the last active producer leaves a
+/// closed mailbox, it wakes the consumer so a rejected or failed push cannot leave a
+/// waiter asleep after close.
 template <typename T> class ActiveProducerGuard {
 public:
-  explicit ActiveProducerGuard(std::atomic<std::uint64_t>& counter) : counter_(counter) {
-    counter_.fetch_add(1, std::memory_order_seq_cst);
+  explicit ActiveProducerGuard(MailBoxState<T>& state) : state_(state) {
+    state_.active_producers.fetch_add(1, std::memory_order_seq_cst);
   }
   ActiveProducerGuard(const ActiveProducerGuard&) = delete;
   ActiveProducerGuard& operator=(const ActiveProducerGuard&) = delete;
-  ~ActiveProducerGuard() { counter_.fetch_sub(1, std::memory_order_seq_cst); }
+  ~ActiveProducerGuard() {
+    const std::uint64_t previous = state_.active_producers.fetch_sub(1, std::memory_order_seq_cst);
+    if (previous != 1) {
+      return;
+    }
+    if (!state_.closed.load(std::memory_order_seq_cst)) {
+      return;
+    }
+    if (state_.waiting.exchange(false, std::memory_order_seq_cst)) {
+      notify_eventfd(state_.item_event, 1);
+    }
+  }
 
 private:
-  std::atomic<std::uint64_t>& counter_;
+  MailBoxState<T>& state_;
 };
 
 /// Publishes value at the tail of the MPSC queue. Lock-free. Returns QueueError::Closed
 /// when the mailbox is closed (the value is then not published).
 template <typename T> [[nodiscard]] tl::expected<bool, QueueError> mpsc_try_push(MailBoxState<T>& state, T value) {
-  ActiveProducerGuard<T> producer{state.active_producers};
+  ActiveProducerGuard<T> producer{state};
   // seq_cst on the closed flag, the producer count and the waiting flag: the publish /
   // close and publish / sleep handshakes are store-buffering shapes, which acq_rel
   // alone does not order (Dekker)
