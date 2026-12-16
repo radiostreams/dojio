@@ -37,6 +37,7 @@
 #include <memory_resource>
 #include <mutex>
 #include <optional>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1348,6 +1349,35 @@ private:
 
   AtomicSharedValue<detail::MultiMailBoxState<T>> state_;
 };
+
+namespace effio {
+
+/// Splits a MultiMailBox into its producing and consuming halves for direct-style
+/// fiber code. The returned receiver dequeue() is fiber-aware: inside an effio fiber it
+/// suspends the fiber on the mailbox notification eventfd until an item arrives; on a
+/// plain OS thread it blocks that thread instead. Unlike RingEngine::register_mailbox(),
+/// which drains the mailbox through a callback continuation, this returns the
+/// direct-style sender/receiver pair. Both returned handles share the mailbox state and
+/// remain valid after a temporary mailbox handle is destroyed.
+/// @tparam T the item type
+/// @param mailbox the mailbox to split
+/// @return a tuple holding the sender and the receiver
+template <typename T>
+[[nodiscard]] std::tuple<MultiMailBoxSender<T>, MultiMailBoxReceiver<T>> register_mailbox(MultiMailBox<T>& mailbox) {
+  return {mailbox.sender_mailbox(), mailbox.receiver_mailbox()};
+}
+
+/// Rvalue overload: splits a temporary MultiMailBox. The returned sender and receiver
+/// keep the shared mailbox state alive after the temporary handle is destroyed.
+/// @tparam T the item type
+/// @param mailbox the mailbox to split
+/// @return a tuple holding the sender and the receiver
+template <typename T>
+[[nodiscard]] std::tuple<MultiMailBoxSender<T>, MultiMailBoxReceiver<T>> register_mailbox(MultiMailBox<T>&& mailbox) {
+  return register_mailbox(mailbox);
+}
+
+} // namespace effio
 
 /// @tparam T the item type
 /// @param options mailbox options; precondition: max_items > 0

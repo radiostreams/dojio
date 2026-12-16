@@ -37,6 +37,7 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -502,6 +503,37 @@ TEST_CASE("MailBox dequeue_for times out inside an effio fiber without blocking 
       });
     });
     return sibling_ran;
+  });
+  REQUIRE(result.has_value());
+  CHECK(*result);
+}
+
+TEST_CASE("effio::register_mailbox splits a MailBox into sender and fiber receiver") {
+  dojio::MailBox<std::uint64_t> mailbox = dojio::make_mailbox<std::uint64_t>();
+  auto [sender, receiver] = dojio::effio::register_mailbox(mailbox);
+  CHECK_THROWS_AS(dojio::effio::register_mailbox(mailbox), std::logic_error);
+
+  auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&] {
+    bool sibling_ran = false;
+    std::uint64_t received = 0;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        for (std::int32_t index = 0; index < 2; ++index) {
+          auto item = receiver.dequeue();
+          if (item.has_value()) {
+            received += *item;
+          }
+        }
+      });
+      sw.fork([&] {
+        sibling_ran = true;
+        dojio::effio::yield();
+        static_cast<void>(sender.try_enqueue(std::uint64_t{123}));
+        dojio::effio::yield();
+        static_cast<void>(sender.try_enqueue(std::uint64_t{123}));
+      });
+    });
+    return sibling_ran && received == 246;
   });
   REQUIRE(result.has_value());
   CHECK(*result);

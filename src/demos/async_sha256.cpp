@@ -16,6 +16,12 @@
 // memory are supported. The SHA-256 implementation itself is the header-only constexpr
 // one in sha256.hpp (with runtime hardware SHA-2 acceleration where supported).
 //
+// Every offload_on() call carries the sender of one shared reply MailBox<Result<ChunkDone>>
+// owned by the demo. Its receiver is registered once on the RingEngine with
+// MailBoxReceiver::register_with_engine(), so completed batches resume the per-file
+// pipeline on the RingEngine thread through a callback; the MultiActor itself is never
+// registered on the ring and has no shared output mailbox.
+//
 // The in-flight file budget is a dojio::Limiter (see <dojio/limiter.hpp>): one slot is
 // taken per file before its open and released after its close, bounding open files to
 // 2 * jobs. The registered buffer pool is sized to max(2 * max_in_flight, 2 *
@@ -96,6 +102,9 @@ struct ChunkDone {
   std::uint64_t total_size = 0;
   sha256::Sha256 sha;
 };
+
+/// Result envelope delivered by the MultiActor to the shared reply mailbox.
+using ChunkResult = dojio::Result<ChunkDone>;
 
 /// I/O and hashing metrics, shared by the engine thread (reads) and the actor workers
 /// (hashes). AtomicSharedValue makes the handle thread safe; every field is an atomic
@@ -180,10 +189,11 @@ inline constexpr std::size_t k_count = 2;
 /// RingEngine thread, so a SharedValue reference count is sufficient.
 struct DemoState {
   DemoState(std::uint32_t max_in_flight_value, dojio::RegisteredMemoryPool fixed_pool_value, MetricsValue metrics_value,
-            std::pmr::memory_resource* resource_value)
+            dojio::MailBoxSender<ChunkResult> result_sender_value, std::pmr::memory_resource* resource_value)
       : registered_pool(std::move(fixed_pool_value)),
         limiter(dojio::create_limiter(0, static_cast<std::int64_t>(max_in_flight_value), resource_value)),
-        metrics(std::move(metrics_value)), max_in_flight(max_in_flight_value), resource(resource_value) {
+        metrics(std::move(metrics_value)), result_sender(std::move(result_sender_value)),
+        max_in_flight(max_in_flight_value), resource(resource_value) {
     file_slots.resize(static_cast<std::size_t>(max_in_flight_value));
     free_file_slots.reserve(static_cast<std::size_t>(max_in_flight_value));
     for (std::uint32_t index = max_in_flight_value; index > 0; --index) {
@@ -197,6 +207,9 @@ struct DemoState {
   /// In-flight file counter: bounds the number of simultaneously open files.
   dojio::Limiter limiter;
   MetricsValue metrics;
+  /// Reply mailbox sender passed with every offloaded hash task; the matching receiver
+  /// is registered on the RingEngine and resumes the per-file pipeline in drive_file().
+  dojio::MailBoxSender<ChunkResult> result_sender;
   /// Fixed pool of recycled FileSlots (bounded to max_in_flight).
   std::vector<FileSlot> file_slots;
   std::vector<std::uint32_t> free_file_slots;
@@ -428,7 +441,7 @@ void drive_file(dojio::RingEngine& engine, DemoStateValue state, std::uint32_t f
     if (task.count > 0U) {
       task.sha = file.sha;
       file.flags.set(file_flag::k_hash_in_flight);
-      static_cast<void>(dojio::offload_on(engine, *demo.actor, std::move(task)));
+      static_cast<void>(dojio::offload_on(engine, *demo.actor, std::move(task), demo.result_sender));
     }
   }
 
@@ -565,6 +578,10 @@ void resume_traversal_if_paused(dojio::RingEngine& engine, DemoStateValue state)
 
 } // namespace
 
+/// Command-line entry point: parses options, creates the ring engine, registered pool,
+/// MultiActor and reply mailbox, runs the event loop until every file finished, then
+/// prints the metrics report. Returns 0 on success and 1 on argument/setup errors; file
+/// errors are reported on stderr and reflected in the exit status.
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
   cxxopts::Options options("demo_async_sha256",
                            "Asynchronously SHA-256 a directory tree through a dojio RingEngine and a MultiActor pool.");
@@ -624,7 +641,17 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
                             "demo_async_sha256: registered memory pool");
 
   MetricsValue metrics = MetricsValue::make();
-  DemoStateValue state = DemoStateValue::make(max_in_flight, std::move(fixed_pool), metrics, resource);
+  // Shared reply mailbox: MultiActor workers publish each batch's Result<ChunkDone> here
+  // and the engine-side callback below advances the corresponding file_slot.
+  auto result_mailbox = dojio::make_mailbox<ChunkResult>();
+  auto result_receiver = result_mailbox.receiver_mailbox();
+  if (!result_receiver.has_value()) {
+    fmt::print(stderr, "demo_async_sha256: cannot claim the result mailbox\n");
+    return 1;
+  }
+  dojio::MailBoxSender<ChunkResult> result_sender = result_mailbox.sender_mailbox();
+  DemoStateValue state =
+      DemoStateValue::make(max_in_flight, std::move(fixed_pool), metrics, std::move(result_sender), resource);
 
   double wall_seconds = 0.0;
   {
@@ -633,7 +660,6 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
     actor_options.nominal_threads = jobs;
     actor_options.max_threads = jobs;
     auto actor = dojio::make_multi_actor<ChunkTask, ChunkDone>(
-        dojio::make_multi_mailbox<ChunkTask>(),
         [metrics](ChunkTask task) -> ChunkDone {
           const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
           ChunkDone done{};
@@ -658,18 +684,23 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
 
     state->actor = &actor;
 
-    auto registration =
-        actor.register_results(*engine, [state](dojio::RingEngine& ring, dojio::Result<ChunkDone> result) {
-          if (!result.has_value()) {
+    // The reply mailbox item is already Result<ChunkDone>, so the engine registration
+    // wraps it once more: the outer Result is the mailbox close/cancel envelope and the
+    // inner Result is the processor's output. Unwrap both on the RingEngine thread before
+    // resuming the file pipeline.
+    auto registration = result_receiver->register_with_engine(
+        *engine, [state](dojio::RingEngine& ring, dojio::Result<ChunkResult> envelope) {
+          if (!envelope.has_value() || !envelope->has_value()) {
             state->flags.set(demo_flag::k_had_error);
             return;
           }
+          const ChunkDone& result = envelope->value();
           DemoStateValue local = state;
-          FileSlot& file = local->file_slots[static_cast<std::size_t>(result->file_slot)];
+          FileSlot& file = local->file_slots[static_cast<std::size_t>(result.file_slot)];
           file.flags.reset(file_flag::k_hash_in_flight);
-          file.sha = result->sha;
-          file.next_hash_offset += result->total_size;
-          drive_file(ring, local, result->file_slot);
+          file.sha = result.sha;
+          file.next_hash_offset += result.total_size;
+          drive_file(ring, local, result.file_slot);
         });
     if (!registration.has_value()) {
       fmt::print(stderr, "demo_async_sha256: cannot register the result mailbox\n");
@@ -702,7 +733,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
     const std::chrono::steady_clock::time_point process_stopped = std::chrono::steady_clock::now();
     wall_seconds = std::chrono::duration<double>(process_stopped - process_started).count();
 
-    registration->close();
+    state->result_sender.close();
     state->actor = nullptr;
   }
   // Destroy the RingEngine before state (and its RegisteredMemoryPool) so every pending

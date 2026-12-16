@@ -195,8 +195,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         LIBS dojio fmt::fmt Threads::Threads
     )
 
-    # MailBox (MPSC) and MultiActor exercise the mailbox drain through register_mailbox
-    # and the worker team, so they need a working eventfd and ring engine too
+    # MailBox (MPSC) exercises the mailbox drain through register_mailbox, and the
+    # MultiActor tests exercise the worker team and reply mailboxes; both need a working
+    # eventfd and ring engine
     dojio_add_test(dojio_mailbox_tests
         SOURCES "tests/entry_point_unit_test.cpp" "tests/test_mailbox.cpp"
         LIBS dojio fmt::fmt Threads::Threads

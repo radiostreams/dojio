@@ -761,3 +761,32 @@ TEST_CASE("MultiMailBox close wakes an effio fiber blocked in dequeue") {
   REQUIRE(result.has_value());
   CHECK(*result);
 }
+
+TEST_CASE("effio::register_mailbox splits a MultiMailBox into sender and fiber receiver") {
+  auto [sender, receiver] = dojio::effio::register_mailbox(dojio::make_multi_mailbox<std::uint64_t>());
+
+  auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&] {
+    bool sibling_ran = false;
+    std::uint64_t received = 0;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        for (std::int32_t index = 0; index < 2; ++index) {
+          auto item = receiver.dequeue();
+          if (item.has_value()) {
+            received += *item;
+          }
+        }
+      });
+      sw.fork([&] {
+        sibling_ran = true;
+        dojio::effio::yield();
+        static_cast<void>(sender.try_enqueue(std::uint64_t{456}));
+        dojio::effio::yield();
+        static_cast<void>(sender.try_enqueue(std::uint64_t{456}));
+      });
+    });
+    return sibling_ran && received == 912;
+  });
+  REQUIRE(result.has_value());
+  CHECK(*result);
+}

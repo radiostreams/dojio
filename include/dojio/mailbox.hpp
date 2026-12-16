@@ -35,6 +35,7 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -974,5 +975,40 @@ template <typename Callback>
   static_cast<void>(detail::arm_mailbox_receiver(engine, std::move(context)));
   return MailBoxSender<T>{mailbox_};
 }
+
+namespace effio {
+
+/// Splits a MailBox into its producing and consuming halves for direct-style fiber
+/// code. The returned receiver dequeue() is fiber-aware: inside an effio fiber it
+/// suspends the fiber on the mailbox notification eventfd until an item arrives; on a
+/// plain OS thread it blocks that thread instead. Unlike RingEngine::register_mailbox(),
+/// which drains the mailbox through a callback continuation, this returns the
+/// direct-style sender/receiver pair. Precondition: the mailbox's single-consumer side
+/// has not been claimed yet; the claim is taken by this call.
+/// @tparam T the item type
+/// @param mailbox the mailbox to split; the caller keeps ownership of the state through
+/// the returned handles for an lvalue argument
+/// @return a tuple holding the sender and the receiver
+/// @throws std::logic_error when the single-consumer side was already claimed (including
+/// by a previous register_mailbox() call)
+template <typename T>
+[[nodiscard]] std::tuple<MailBoxSender<T>, MailBoxReceiver<T>> register_mailbox(MailBox<T>& mailbox) {
+  tl::expected<MailBoxReceiver<T>, QueueError> receiver = mailbox.receiver_mailbox();
+  enforce_precondition(receiver.has_value());
+  return {mailbox.sender_mailbox(), std::move(*receiver)};
+}
+
+/// Rvalue overload: splits a temporary MailBox. The returned sender and receiver keep
+/// the shared mailbox state alive after the temporary handle is destroyed.
+/// @tparam T the item type
+/// @param mailbox the mailbox to split
+/// @return a tuple holding the sender and the receiver
+/// @throws std::logic_error when the single-consumer side was already claimed
+template <typename T>
+[[nodiscard]] std::tuple<MailBoxSender<T>, MailBoxReceiver<T>> register_mailbox(MailBox<T>&& mailbox) {
+  return register_mailbox(mailbox);
+}
+
+} // namespace effio
 
 } // namespace dojio

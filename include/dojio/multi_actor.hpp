@@ -38,6 +38,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <tl/expected.hpp>
@@ -53,11 +54,14 @@
 
 // MultiActor: a multi-threaded delegated actor.
 //
-// A MultiActor<In, Out> owns a team of worker threads, an incoming MultiMailBox<In> and
-// an outgoing MailBox<Out>. Every worker dequeues an In, runs the processor, and
-// publishes the Result<Out> into the outgoing mailbox. The outgoing mailbox is drained
-// by a RingEngine through register_mailbox(), so the user callback always runs on the
-// engine thread.
+// A MultiActor<In, Out> owns a team of worker threads and an incoming mailbox. Every
+// offload / enqueue call carries the MailBoxSender<Result<Out>> (or
+// MultiMailBoxSender<Result<Out>>) where the result must be delivered. Every worker
+// dequeues an input together with its reply sender, runs the processor, and publishes the
+// Result<Out> into that task's reply mailbox. There is no shared actor output mailbox and
+// no engine-side registration of the actor: the caller owns the reply mailbox and drains
+// or awaits it with the API of its choice (RingEngine callback, continuation, effio fiber
+// dequeue, ...).
 //
 // The processor is templated (no std::function): it may return Out or Result<Out> and is
 // invoked concurrently, so it must be safe for concurrent invocation. It is type-erased
@@ -68,21 +72,19 @@
 // never exceeds max_threads and workers spawned beyond nominal_threads retire after
 // staying idle for teardown_time. Threads are joined, never detached.
 //
-// Results: every accepted In produces exactly one Result<Out>. If the actor is closed
-// or destroyed before an item is processed, its processor is not invoked and the result
-// is Cancelled. A processor already running when destruction starts is allowed to
-// finish, but its output is replaced by Cancelled. All accepted results are published
-// before the outgoing mailbox is closed.
+// Results: every accepted input produces exactly one Result<Out> delivered to the reply
+// sender supplied with that input. If the actor is closed or destroyed before an item is
+// processed, its processor is not invoked and the reply is Cancelled. A processor already
+// running when destruction starts is allowed to finish, but its reply is replaced by
+// Cancelled.
 //
 // Lifetime: destroying the actor joins every worker, so it can block while a processor
-// is running and must not be done on the RingEngine thread. The outgoing MailBox state is
-// reference counted: results queued before the destruction stay drainable by the engine
-// after the MultiActor handle is gone.
+// is running and must not be done on the RingEngine thread. Reply mailbox state lives in
+// the caller-provided sender and remains valid after the MultiActor handle is gone.
 //
-// Threading: enqueue() / try_enqueue() / enqueue_with_continuation() / close() and the
-// outgoing mailbox registration are safe to call from any thread, except that
-// enqueue_with_continuation() must run on the thread owning the RingEngine (see
-// misc/DOJIO_USAGE_GUIDELINE.md, rule #3).
+// Threading: enqueue() / try_enqueue() / enqueue_with_continuation() / close() are safe
+// to call from any thread, except that enqueue_with_continuation() must run on the thread
+// owning the RingEngine (see misc/DOJIO_USAGE_GUIDELINE.md, rule #3).
 
 namespace dojio {
 
@@ -106,6 +108,9 @@ struct MultiActorOptions {
   std::uint32_t nominal_threads = 1;
   /// Idle duration after which a worker beyond nominal_threads retires.
   std::chrono::milliseconds teardown_time{5000};
+  /// Options of the actor's internal incoming mailbox (e.g. max_items to bound the
+  /// accepted work queue and apply backpressure).
+  MultiMailBoxOptions input_mailbox{};
 };
 
 namespace detail {
@@ -154,51 +159,73 @@ struct MultiActorWorker {
   bool retirable = false;
 };
 
+/// Reply sender accepted by a MultiActor task: a single-consumer MailBox sender or a
+/// multi-consumer MultiMailBox sender of Result<Out>. The variant keeps both senders
+/// inline (no per-task heap allocation); copying one only bumps its atomic reference
+/// count.
+template <typename Out>
+using ReplySenderVariant = std::variant<MailBoxSender<Result<Out>>, MultiMailBoxSender<Result<Out>>>;
+
+/// One unit of work carried through the actor's incoming mailbox: the user input and the
+/// mailbox sender where the worker must publish its Result<Out>.
+template <typename In, typename Out> struct ActorWork {
+  In value;                      ///< the user input to process
+  ReplySenderVariant<Out> reply; ///< where the worker publishes the Result<Out>
+};
+
+/// Delivers result to the task's reply mailbox. Dropping the result when the reply
+/// mailbox is closed is intentional: the caller no longer waits for it.
+/// @tparam Out the actor output type
+/// @param reply the task's reply sender
+/// @param result the result to deliver
+template <typename Out> void publish_result(ReplySenderVariant<Out>& reply, Result<Out> result) {
+  std::visit([&result](auto& sender) { static_cast<void>(sender.try_enqueue(std::move(result))); }, reply);
+}
+
 template <typename In, typename Out> class MultiActorState;
 
 template <typename In, typename Out> void worker_main(MultiActorState<In, Out>* state, MultiActorWorker* self);
 
-/// Shared state of a MultiActor. It outlives the public handle only through the outgoing
-/// mailbox state (which is reference counted separately), so the workers themselves hold
-/// a raw pointer: the destructor joins every worker before releasing the state.
+/// Shared state of a MultiActor. The workers hold a raw pointer to it and the actor
+/// destructor joins every worker before releasing the state.
 template <typename In, typename Out> class MultiActorState {
 public:
-  MultiActorState(MultiMailBoxReceiver<In> input_receiver, MailBoxSender<Result<Out>> output_sender,
+  MultiActorState(MultiMailBoxReceiver<ActorWork<In, Out>> input_receiver,
                   BoxPtr<ProcessorBase<In, Out>> processor_value, MultiActorOptions options_value)
-      : receiver(std::move(input_receiver)), output(std::move(output_sender)), processor(std::move(processor_value)),
-        options(options_value) {
+      : receiver(std::move(input_receiver)), processor(std::move(processor_value)), options(options_value) {
     enforce_invariant(static_cast<bool>(processor));
   }
 
   MultiActorState(const MultiActorState&) = delete;
   MultiActorState& operator=(const MultiActorState&) = delete;
 
-  /// Pushes a Cancelled result into the outgoing mailbox (the mailbox reports Closed
-  /// once the engine-side drain is gone, which is then ignored).
-  void publish_cancelled() {
-    static_cast<void>(output.try_enqueue(Result<Out>{tl::unexpected(ErrorCode{Cancelled{}})}));
+  /// Delivers a Cancelled result to the task's reply mailbox.
+  /// @param reply the task's reply sender
+  void publish_cancelled(ReplySenderVariant<Out>& reply) {
+    publish_result(reply, Result<Out>{tl::unexpected(ErrorCode{Cancelled{}})});
   }
 
   /// Runs the processor for one accepted input, replacing the output with Cancelled
   /// when stopping was requested before or during the computation.
-  void process_one(In value) {
+  /// @param work the input and its reply sender
+  void process_one(ActorWork<In, Out> work) {
     if (stopping.load(std::memory_order_acquire)) {
-      publish_cancelled();
+      publish_cancelled(work.reply);
       return;
     }
-    Result<Out> result = processor->process(std::move(value));
+    Result<Out> result = processor->process(std::move(work.value));
     if (stopping.load(std::memory_order_acquire)) {
-      publish_cancelled();
+      publish_cancelled(work.reply);
       return;
     }
-    static_cast<void>(output.try_enqueue(std::move(result)));
+    publish_result(work.reply, std::move(result));
   }
 
   /// Consumes every accepted input without invoking the processor, publishing one
   /// Cancelled result each. Used when stopping interrupts a worker.
   void drain_cancelled() {
     for (;;) {
-      tl::expected<std::optional<In>, QueueError> item = receiver.try_dequeue();
+      tl::expected<std::optional<ActorWork<In, Out>>, QueueError> item = receiver.try_dequeue();
       if (!item.has_value()) {
         return;
       }
@@ -207,12 +234,11 @@ public:
         std::this_thread::sleep_for(std::chrono::milliseconds{1});
         continue;
       }
-      publish_cancelled();
+      publish_cancelled(item->value().reply);
     }
   }
 
-  MultiMailBoxReceiver<In> receiver;
-  MailBoxSender<Result<Out>> output;
+  MultiMailBoxReceiver<ActorWork<In, Out>> receiver;
   BoxPtr<ProcessorBase<In, Out>> processor;
   MultiActorOptions options;
   /// Set by the destructor: interrupt the workers, cancel the accepted work, exit.
@@ -313,15 +339,11 @@ template <typename In, typename Out> void maybe_grow(MultiActorState<In, Out>* s
   }
 }
 
-/// Marks the worker finished (its last access to self) and lets the last worker close
-/// the outgoing mailbox once every result is published.
+/// Marks the worker finished (its last access to self).
 template <typename In, typename Out> void finish_worker(MultiActorState<In, Out>* state, MultiActorWorker* self) {
   self->finished.store(true, std::memory_order_release);
   state->finished_workers.fetch_add(1, std::memory_order_acq_rel);
-  const std::uint32_t remaining = state->live_workers.fetch_sub(1, std::memory_order_acq_rel);
-  if (remaining == 1) {
-    state->output.close();
-  }
+  static_cast<void>(state->live_workers.fetch_sub(1, std::memory_order_acq_rel));
 }
 
 /// The worker loop: consume input, process it, publish the result, request growth.
@@ -332,7 +354,8 @@ template <typename In, typename Out> void worker_main(MultiActorState<In, Out>* 
       break;
     }
     if (self->retirable) {
-      tl::expected<std::optional<In>, QueueError> item = state->receiver.dequeue_for(state->options.teardown_time);
+      tl::expected<std::optional<ActorWork<In, Out>>, QueueError> item =
+          state->receiver.dequeue_for(state->options.teardown_time);
       if (!item.has_value()) {
         break;
       }
@@ -350,7 +373,7 @@ template <typename In, typename Out> void worker_main(MultiActorState<In, Out>* 
       maybe_grow(state, self);
       continue;
     }
-    tl::expected<In, QueueError> item = state->receiver.dequeue();
+    tl::expected<ActorWork<In, Out>, QueueError> item = state->receiver.dequeue();
     if (!item.has_value()) {
       break;
     }
@@ -400,38 +423,42 @@ template <typename In, typename Out> class MultiActor;
 
 /// Creates a MultiActor processing In values into Out values.
 ///
-/// input is the incoming mailbox of the actor, typically created with
-/// make_multi_mailbox<In>(); the actor consumes it and exposes sender_mailbox() so other
-/// threads can submit work. processor is invoked as processor(In) and may return Out or
-/// Result<Out>. options configures the worker team.
-///
-/// The actor owns an outgoing MailBox<Out> (see output_mailbox()), drained by a
-/// RingEngine through register_mailbox().
+/// The actor owns its incoming mailbox (configured by MultiActorOptions::input_mailbox).
+/// Every enqueue / offload call supplies the reply mailbox sender where that task's
+/// Result<Out> must be delivered; there is no global actor output mailbox to register on
+/// a RingEngine. processor is invoked as processor(In) and may return Out or Result<Out>.
+/// options configures the worker team and its internal incoming mailbox.
 /// @tparam In the input type
 /// @tparam Out the output type
 /// @tparam Processor invocable as processor(In), returning Out or Result<Out>
-/// @param input the incoming mailbox (consumed by the actor)
-/// @param processor the processing function, invoked concurrently
+/// @param processor the processing function, invoked concurrently; it must be safe for
+/// concurrent invocation
 /// @param options worker team options; preconditions: 1 <= min_threads <= nominal_threads
-/// <= max_threads and teardown_time >= 0
+/// <= max_threads, teardown_time >= 0, and input_mailbox.max_items > 0
 /// @return the new MultiActor
+/// @throws std::logic_error when a precondition on options is violated
 template <typename In, typename Out, typename Processor>
-[[nodiscard]] MultiActor<In, Out> make_multi_actor(MultiMailBox<In> input, Processor&& processor,
+[[nodiscard]] MultiActor<In, Out> make_multi_actor(Processor&& processor,
                                                    MultiActorOptions options = MultiActorOptions{});
 
-/// The actor handle: a move-only owner of the worker team, the incoming mailbox and the
-/// outgoing result mailbox.
+/// The actor handle: a move-only owner of the worker team and the incoming mailbox.
 /// @tparam In the input type processed by the workers
-/// @tparam Out the output type published to the result mailbox
+/// @tparam Out the output type published to each task's reply mailbox
 template <typename In, typename Out> class MultiActor {
 public:
+  /// Move construction transfers the worker team, incoming mailbox and shared state;
+  /// the moved-from actor owns no team and is safe to destroy.
   MultiActor(MultiActor&&) noexcept = default;
+  /// Copying is disabled: a MultiActor owns a unique worker team and mailbox.
   MultiActor(const MultiActor&) = delete;
+  /// Copy assignment is disabled: a MultiActor owns a unique worker team and mailbox.
   MultiActor& operator=(const MultiActor&) = delete;
 
   /// Stops the team: closes the incoming mailbox, lets the workers drain the accepted
-  /// work normally, joins them, and closes the outgoing mailbox once every result is
-  /// published. Already-running processors are allowed to finish.
+  /// work normally and joins them. Already-running processors are allowed to finish.
+  /// Accepted work that was not processed, and work interrupted while stopping, is
+  /// delivered as Cancelled to its caller-provided reply mailbox. Requests already
+  /// pending on reply mailboxes remain valid after the actor is destroyed.
   ~MultiActor() { teardown(); }
 
   /// Move assignment tears the team of *this down before taking over the team of other;
@@ -441,81 +468,69 @@ public:
     if (this != &other) {
       teardown();
       input_ = std::move(other.input_);
-      output_ = std::move(other.output_);
       state_ = std::move(other.state_);
     }
     return *this;
   }
 
-  /// A copyable sender view over the incoming mailbox, for producers.
-  /// @return a sender handle over the incoming MultiMailBox
-  [[nodiscard]] MultiMailBoxSender<In> sender_mailbox() const { return input_.sender_mailbox(); }
-
-  /// The outgoing result mailbox: every accepted input produces one Result<Out>, with
-  /// processor failures and cancellations carried inside the result. Drain it on a
-  /// RingEngine with register_results() (or register_mailbox() directly, in which case
-  /// each item arrives as a Result<Result<Out>>).
-  /// @return a reference to the outgoing result MailBox
-  [[nodiscard]] MailBox<Result<Out>>& output_mailbox() noexcept { return output_; }
-
-  /// Registers the result mailbox on the engine: callback(RingEngine&, Result<Out>) is
-  /// invoked on the engine thread for every result, the terminal close reporting one
-  /// Cancelled result. Returns the mailbox sender.
-  /// @tparam Callback invocable as callback(RingEngine&, Result<Out>)
-  /// @param engine the ring draining the result mailbox
-  /// @param callback invoked once per result on the engine thread
-  /// @return the mailbox sender, or a QueueError when registration failed
-  template <typename Callback>
-  [[nodiscard]] tl::expected<MailBoxSender<Result<Out>>, QueueError> register_results(RingEngine& engine,
-                                                                                      Callback&& callback) {
-    static_assert(std::is_invocable_v<Callback&, RingEngine&, Result<Out>>,
-                  "the result callback must be invocable as callback(RingEngine&, Result<Out>)");
-    auto adapter = [cb = std::forward<Callback>(callback)](RingEngine& ring, Result<Result<Out>> envelope) mutable {
-      if (envelope.has_value()) {
-        cb(ring, std::move(*envelope));
-        return;
-      }
-      cb(ring, tl::unexpected(ErrorCode{Cancelled{}}));
-    };
-    return engine.register_mailbox(output_, std::move(adapter));
-  }
-
-  /// Enqueues an input value (blocking while a bounded incoming mailbox is full).
-  /// @param value the input to enqueue
-  /// @return void on success, or a QueueError (Closed / Full after timeout)
-  [[nodiscard]] tl::expected<void, QueueError> enqueue(In value) {
-    tl::expected<void, QueueError> result = input_.enqueue(std::move(value));
+  /// Enqueues an input value with its reply mailbox sender (blocking while a bounded
+  /// incoming mailbox is full). Every accepted input produces exactly one Result<Out>
+  /// delivered to reply. Callable from any thread; the reply sender is copied or moved
+  /// into the work item.
+  /// @tparam ReplySender MailBoxSender<Result<Out>> or MultiMailBoxSender<Result<Out>>;
+  /// any other sender type fails at compile time
+  /// @param value the input to enqueue (moved in)
+  /// @param reply sender of the mailbox receiving this task's Result<Out>
+  /// @return void on success, or QueueError::Closed when the incoming mailbox is closed
+  /// (or another QueueError reported by the mailbox)
+  template <typename ReplySender> [[nodiscard]] tl::expected<void, QueueError> enqueue(In value, ReplySender&& reply) {
+    tl::expected<void, QueueError> result =
+        input_.enqueue(make_work(std::move(value), std::forward<ReplySender>(reply)));
     request_growth();
     return result;
   }
 
-  /// Enqueues an input value without blocking (false when a bounded mailbox is full).
-  /// @param value the input to enqueue
-  /// @return true when enqueued, false when the bounded mailbox is full, or a QueueError
-  [[nodiscard]] tl::expected<bool, QueueError> try_enqueue(In value) {
-    tl::expected<bool, QueueError> result = input_.try_enqueue(std::move(value));
+  /// Enqueues an input value with its reply mailbox sender without blocking (false when
+  /// a bounded incoming mailbox is full). Callable from any thread.
+  /// @tparam ReplySender MailBoxSender<Result<Out>> or MultiMailBoxSender<Result<Out>>;
+  /// any other sender type fails at compile time
+  /// @param value the input to enqueue (moved in)
+  /// @param reply sender of the mailbox receiving this task's Result<Out>
+  /// @return true when enqueued, false when the bounded mailbox is full, or
+  /// QueueError::Closed when the incoming mailbox is closed
+  template <typename ReplySender>
+  [[nodiscard]] tl::expected<bool, QueueError> try_enqueue(In value, ReplySender&& reply) {
+    tl::expected<bool, QueueError> result =
+        input_.try_enqueue(make_work(std::move(value), std::forward<ReplySender>(reply)));
     request_growth();
     return result;
   }
 
-  /// Enqueues an input value through a RingEngine continuation. Returns the trigger
-  /// OperationId while waiting for a bounded mailbox to free a slot, or
-  /// k_invalid_operation_id when the item was enqueued inline.
+  /// Enqueues an input value with its reply mailbox sender through a RingEngine
+  /// continuation. Returns the trigger OperationId while waiting for a bounded mailbox
+  /// to free a slot, or k_invalid_operation_id when the item was enqueued inline.
+  /// Precondition: called from the thread owning engine. The continuation receives
+  /// QueueError::Closed when the enqueue fails or when the parked trigger is cancelled.
+  /// @tparam ReplySender MailBoxSender<Result<Out>> or MultiMailBoxSender<Result<Out>>;
+  /// any other sender type fails at compile time
   /// @tparam Continuation invocable as continuation(RingEngine&, tl::expected<void, QueueError>)
   /// @param engine the ring the continuation is parked on
-  /// @param value the input to enqueue
+  /// @param value the input to enqueue (moved in)
+  /// @param reply sender of the mailbox receiving this task's Result<Out>
   /// @param continuation invoked once the enqueue completes
   /// @return the OperationId of the parked trigger, or k_invalid_operation_id when inline
-  template <typename Continuation>
-  [[nodiscard]] OperationId enqueue_with_continuation(RingEngine& engine, In value, Continuation&& continuation) {
+  template <typename ReplySender, typename Continuation>
+  [[nodiscard]] OperationId enqueue_with_continuation(RingEngine& engine, In value, ReplySender&& reply,
+                                                      Continuation&& continuation) {
     const OperationId id =
-        input_.enqueue_with_continuation(engine, std::move(value), std::forward<Continuation>(continuation));
+        input_.enqueue_with_continuation(engine, make_work(std::move(value), std::forward<ReplySender>(reply)),
+                                         std::forward<Continuation>(continuation));
     request_growth();
     return id;
   }
 
   /// Number of inputs accepted and not consumed yet.
-  /// @return the number of queued inputs
+  /// @return the number of queued inputs (including the currently processing ones)
   [[nodiscard]] std::uint64_t pending_items() const { return input_.pending_items(); }
 
   /// Number of worker threads that are currently alive.
@@ -525,22 +540,46 @@ public:
   }
 
   /// True once the incoming mailbox was closed.
-  /// @return true when close() was called
+  /// @return true when close() was called or the actor was moved from
   [[nodiscard]] bool closed() const { return input_.closed(); }
 
-  /// Closes the incoming mailbox: no more input is accepted, the accepted work is
-  /// processed normally, and the outgoing mailbox is closed once every result is
-  /// published.
+  /// Closes the incoming mailbox: no more input is accepted and the accepted work is
+  /// processed normally. Each task's reply still goes to its caller-provided mailbox;
+  /// reply mailboxes are not closed by the actor. Idempotent.
   void close() { input_.close(); }
 
 private:
   template <typename InType, typename OutType, typename Processor>
-  friend MultiActor<InType, OutType> make_multi_actor(MultiMailBox<InType>, Processor&&, MultiActorOptions);
+  friend MultiActor<InType, OutType> make_multi_actor(Processor&&, MultiActorOptions);
 
-  MultiActor(MultiMailBox<In> input, BoxPtr<detail::ProcessorBase<In, Out>> processor, MultiActorOptions options)
-      : input_(std::move(input)), output_(make_mailbox<Result<Out>>()) {
-    auto state = AtomicSharedValue<detail::MultiActorState<In, Out>>::make(
-        input_.receiver_mailbox(), output_.sender_mailbox(), std::move(processor), options);
+  /// Wraps a user input and its reply sender into the internal work item.
+  /// @tparam ReplySender MailBoxSender<Result<Out>> or MultiMailBoxSender<Result<Out>>
+  /// @param value the user input (moved in)
+  /// @param reply the task's reply sender
+  /// @return the work item stored in the incoming mailbox
+  template <typename ReplySender>
+  [[nodiscard]] static detail::ActorWork<In, Out> make_work(In value, ReplySender&& reply) {
+    using CleanSender = std::remove_cvref_t<ReplySender>;
+    static_assert(std::is_same_v<CleanSender, MailBoxSender<Result<Out>>> ||
+                      std::is_same_v<CleanSender, MultiMailBoxSender<Result<Out>>>,
+                  "the reply sender must be a MailBoxSender<Result<Out>> or "
+                  "MultiMailBoxSender<Result<Out>>");
+    if constexpr (std::is_same_v<CleanSender, MailBoxSender<Result<Out>>>) {
+      return detail::ActorWork<In, Out>{
+          std::move(value), detail::ReplySenderVariant<Out>{std::in_place_index<0>, std::forward<ReplySender>(reply)}};
+    } else {
+      return detail::ActorWork<In, Out>{
+          std::move(value), detail::ReplySenderVariant<Out>{std::in_place_index<1>, std::forward<ReplySender>(reply)}};
+    }
+  }
+
+  /// Creates the internal incoming mailbox and the shared team state, then starts the
+  /// minimum worker threads. On thread creation failure the partially started team is
+  /// stopped and joined before rethrowing.
+  MultiActor(BoxPtr<detail::ProcessorBase<In, Out>> processor, MultiActorOptions options)
+      : input_(make_multi_mailbox<detail::ActorWork<In, Out>>(options.input_mailbox)) {
+    auto state = AtomicSharedValue<detail::MultiActorState<In, Out>>::make(input_.receiver_mailbox(),
+                                                                           std::move(processor), options);
     try {
       std::lock_guard<std::mutex> lock(state->workers_mutex);
       for (std::uint32_t index = 0; index < options.min_threads; index += 1) {
@@ -557,8 +596,8 @@ private:
     state_ = std::move(state);
   }
 
-  /// Stops and joins the worker team and closes the outgoing mailbox. Idempotent; used
-  /// by the destructor and before a move assignment takes another team over.
+  /// Stops and joins the worker team. Idempotent; used by the destructor and before a
+  /// move assignment takes another team over.
   void teardown() noexcept {
     if (!state_) {
       return;
@@ -566,7 +605,6 @@ private:
     state_->stopping.store(true, std::memory_order_release);
     state_->receiver.close();
     detail::join_workers(&*state_);
-    output_.close();
     state_ = AtomicSharedValue<detail::MultiActorState<In, Out>>{};
   }
 
@@ -578,14 +616,12 @@ private:
     detail::maybe_grow(&*state_, nullptr);
   }
 
-  MultiMailBox<In> input_;
-  MailBox<Result<Out>> output_;
+  MultiMailBox<detail::ActorWork<In, Out>> input_;
   AtomicSharedValue<detail::MultiActorState<In, Out>> state_;
 };
 
 template <typename In, typename Out, typename Processor>
-[[nodiscard]] MultiActor<In, Out> make_multi_actor(MultiMailBox<In> input, Processor&& processor,
-                                                   MultiActorOptions options) {
+[[nodiscard]] MultiActor<In, Out> make_multi_actor(Processor&& processor, MultiActorOptions options) {
   enforce_precondition(options.min_threads >= 1);
   enforce_precondition(options.min_threads <= options.nominal_threads);
   enforce_precondition(options.nominal_threads <= options.max_threads);
@@ -593,26 +629,34 @@ template <typename In, typename Out, typename Processor>
   using Model = detail::ProcessorModel<In, Out, std::remove_cvref_t<Processor>>;
   BoxPtr<Model> model = BoxPtr<Model>::make(std::forward<Processor>(processor));
   BoxPtr<detail::ProcessorBase<In, Out>> erased = std::move(model);
-  return MultiActor<In, Out>{std::move(input), std::move(erased), options};
+  return MultiActor<In, Out>{std::move(erased), options};
 }
 
 /// Offloads value onto destination: enqueues it into the actor's incoming mailbox
-/// without blocking the engine.
+/// without blocking the engine, with the reply mailbox sender that receives the task's
+/// Result<Out>.
 ///
 /// Returns the trigger OperationId while the enqueue waits for a bounded mailbox to free
 /// a slot (cancellable with RingEngine::cancel()), or k_invalid_operation_id when the
-/// value was enqueued inline. Every accepted value produces one Result<Out> in the
-/// actor's output mailbox; correlate concurrent requests with an identifier carried by
-/// In and Out.
+/// value was enqueued inline. Every accepted value produces one Result<Out> delivered to
+/// reply_sender.
 /// @tparam In the actor input type
 /// @tparam Out the actor output type
+/// @tparam ReplySender MailBoxSender<Result<Out>> or MultiMailBoxSender<Result<Out>>
 /// @param engine the ring the enqueue continuation is parked on
 /// @param destination the actor receiving the value
 /// @param value the input to offload
-/// @return the trigger OperationId, or k_invalid_operation_id when enqueued inline
-template <typename In, typename Out>
-[[nodiscard]] OperationId offload_on(RingEngine& engine, MultiActor<In, Out>& destination, In value) {
-  return destination.enqueue_with_continuation(engine, std::move(value),
+/// @param reply_sender sender of the mailbox receiving this task's Result<Out>; a
+/// sender whose item type is incompatible with Result<Out> fails at compile time
+/// @return the trigger OperationId, or k_invalid_operation_id when enqueued inline or
+/// refused because the actor is closed
+/// @note Precondition: called from the thread owning engine. If the reply mailbox is
+/// closed before the result is published, the result is silently dropped. Every
+/// accepted input produces exactly one Result<Out> delivered to reply_sender.
+template <typename In, typename Out, typename ReplySender>
+[[nodiscard]] OperationId offload_on(RingEngine& engine, MultiActor<In, Out>& destination, In value,
+                                     ReplySender&& reply_sender) {
+  return destination.enqueue_with_continuation(engine, std::move(value), std::forward<ReplySender>(reply_sender),
                                                [](RingEngine&, tl::expected<void, QueueError>) {});
 }
 
