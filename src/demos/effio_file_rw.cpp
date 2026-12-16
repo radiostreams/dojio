@@ -27,6 +27,7 @@
 #include <fmt/format.h>
 #include <random>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -75,6 +76,12 @@ bool reset_directory(const std::filesystem::path& path) {
 /// Name of the index-th file of a run.
 std::string file_name(std::int32_t index) { return fmt::format("file_{:04d}.bin", index); }
 
+/// Reports a failed serial step on path (with the current errno) and terminates.
+[[noreturn]] void fail_serial(std::string_view operation, const std::string& path) {
+  fmt::print(stderr, "serial: {} {}: {}\n", operation, path, std::error_code(errno, std::system_category()).message());
+  std::exit(1);
+}
+
 /// Writes the k_file_count files sequentially with blocking POSIX calls and
 /// returns the elapsed wall-clock time.
 std::chrono::nanoseconds run_serial(const std::filesystem::path& directory,
@@ -85,22 +92,16 @@ std::chrono::nanoseconds run_serial(const std::filesystem::path& directory,
     const std::int32_t fd =
         static_cast<std::int32_t>(::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, static_cast<mode_t>(0644)));
     if (fd < 0) {
-      fmt::print(stderr, "serial: open {}: {}\n", path, std::error_code(errno, std::system_category()).message());
-      std::exit(1);
+      fail_serial("open", path);
     }
     if (!write_all(fd, buffers[static_cast<std::size_t>(i)])) {
-      fmt::print(stderr, "serial: write {}: {}\n", path, std::error_code(errno, std::system_category()).message());
-      ::close(fd);
-      std::exit(1);
+      fail_serial("write", path);
     }
     if (::fsync(fd) != 0) {
-      fmt::print(stderr, "serial: fsync {}: {}\n", path, std::error_code(errno, std::system_category()).message());
-      ::close(fd);
-      std::exit(1);
+      fail_serial("fsync", path);
     }
     if (::close(fd) != 0) {
-      fmt::print(stderr, "serial: close {}: {}\n", path, std::error_code(errno, std::system_category()).message());
-      std::exit(1);
+      fail_serial("close", path);
     }
   }
   return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
@@ -215,10 +216,8 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
     fill_random(buffer, rng);
   }
 
-  fmt::print("dojio file write demo (effio)\n");
-  fmt::print("  base directory: {}\n", root.string());
-  fmt::print("  payload: {} files x {} MiB from {} random buffers\n", k_file_count, k_file_size / (1024ULL * 1024ULL),
-             k_file_count);
+  fmt::print("dojio effio file write: {} files x {} MiB under {}\n", k_file_count, k_file_size / (1024ULL * 1024ULL),
+             root.string());
 
   const auto serial_time = run_serial(serial_dir, buffers);
   const auto async_time = run_async(async_dir, std::move(buffers));
@@ -226,9 +225,9 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const double mib = static_cast<double>(k_file_count) * static_cast<double>(k_file_size) / (1024.0 * 1024.0);
   const double serial_s = static_cast<double>(serial_time.count()) / 1e9;
   const double async_s = static_cast<double>(async_time.count()) / 1e9;
-  fmt::print("  serial (blocking open/write/fsync/close):   {:8.3f} s  ({:8.1f} MiB/s)\n", serial_s, mib / serial_s);
-  fmt::print("  async  (FiberScheduler, all files concurrent): {:8.3f} s  ({:8.1f} MiB/s)\n", async_s, mib / async_s);
-  fmt::print("  speedup: {:.2f}x\n", serial_s / async_s);
+  fmt::print("  serial (blocking) {:8.3f} s ({:8.1f} MiB/s) | async (fibers) {:8.3f} s ({:8.1f} MiB/s) | speedup "
+             "{:.2f}x\n",
+             serial_s, mib / serial_s, async_s, mib / async_s, serial_s / async_s);
 
   std::error_code error;
   std::filesystem::remove_all(root, error);
