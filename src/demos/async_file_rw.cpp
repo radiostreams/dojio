@@ -8,7 +8,7 @@
 // buffers being pre-filled with a deterministic Mersenne twister. The demo reports
 // the wall-clock time of both runs and removes the test directory afterwards.
 //
-// usage: demo_file_rw [options]  (see --help; positional base_directory is accepted)
+// usage: demo_async_file_rw [options]  (see --help; positional base_directory is accepted)
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -178,7 +178,7 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
-  cxxopts::Options options("demo_file_rw",
+  cxxopts::Options options("demo_async_file_rw",
                            "Blocking POSIX file writes versus concurrent RingEngine writes of 40 files.");
   // clang-format off
   options.add_options()

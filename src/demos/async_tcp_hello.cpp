@@ -20,7 +20,7 @@
 // buffer memory is allocated on the I/O path and the layout is stable for the whole
 // run. Only the counters are shared, kept in a dojio::SharedValue.
 //
-// usage: demo_tcp_hello [options]  (see --help; positional clients/messages/port are accepted)
+// usage: demo_async_tcp_hello [options]  (see --help; positional clients/messages/port are accepted)
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -82,7 +82,7 @@ struct ClientCounters {
 
 /// CPU time of the calling thread, in seconds.
 double thread_cpu_seconds() {
-  struct timespec ts {};
+  struct timespec ts{};
   ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
   return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
@@ -220,7 +220,8 @@ void client_recv(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::int32_t
 } // namespace
 
 int main(int argc, char** argv) {
-  cxxopts::Options options("demo_tcp_hello", "Single-threaded TCP hello-world server with N multi-threaded clients.");
+  cxxopts::Options options("demo_async_tcp_hello",
+                           "Single-threaded TCP hello-world server with N multi-threaded clients.");
   // clang-format off
   options.add_options()
       ("c,clients", "Number of client threads", cxxopts::value<std::int32_t>()->default_value("4"), "N")

@@ -1,11 +1,11 @@
-// demo_find: an asynchronous, io_uring-driven recursive directory listing.
+// demo_async_find: an asynchronous, io_uring-driven recursive directory listing.
 //
 // Lists every entry under a root directory, depth-first and in order, like find(1),
 // but drives the traversal through a dojio::RingEngine (opendir + readdir) instead
 // of blocking POSIX calls. The traversal is asynchronous: after every getdents64 bulk
 // the listing resubmits itself, so the process() loop keeps making progress.
 //
-// usage: demo_find [OPTIONS] [PATH]
+// usage: demo_async_find [OPTIONS] [PATH]
 //   -L, --follow         follow symbolic links that point to directories
 //   --maxdepth N         descend at most N levels (0 lists PATH only)
 //   --type f|d|l         only report regular files (f), directories (d) or symlinks (l)
@@ -58,7 +58,8 @@ std::string basename_of(std::string_view path) { return std::filesystem::path(pa
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
-  cxxopts::Options options("demo_find", "Asynchronously list a directory tree depth-first through a dojio RingEngine.");
+  cxxopts::Options options("demo_async_find",
+                           "Asynchronously list a directory tree depth-first through a dojio RingEngine.");
   // clang-format off
   options.add_options()
       ("L,follow", "Follow symbolic links that point to directories")
@@ -87,7 +88,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   if (args.count("type") != 0) {
     const std::string type = args["type"].as<std::string>();
     if (!parse_type(type, type_filter)) {
-      fmt::print(stderr, "demo_find: invalid --type '{}' (expected f, d or l)\n", type);
+      fmt::print(stderr, "demo_async_find: invalid --type '{}' (expected f, d or l)\n", type);
       return 1;
     }
   }
@@ -102,7 +103,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   list_options.readdir.bulk_size = 64;
 
   auto engine = dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256}),
-                                      "demo_find: ring engine");
+                                      "demo_async_find: ring engine");
   std::pmr::pool_options pool_opts;
   pool_opts.largest_required_pool_block = 65536;
   std::pmr::unsynchronized_pool_resource pool(pool_opts, std::pmr::get_default_resource());
@@ -116,7 +117,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   // reported names are relative to it, so the demo prefixes its own root for display
   engine->submit(dojio::opendir(std::move(root_path)), [&](dojio::RingEngine& ring, dojio::OpenDirOp::result opened) {
     if (!opened.has_value()) {
-      fmt::print(stderr, "demo_find: {}: {}\n", root, dojio::detail::describe(opened.error()));
+      fmt::print(stderr, "demo_async_find: {}: {}\n", root, dojio::detail::describe(opened.error()));
       had_error = true;
       return;
     }
@@ -125,7 +126,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
         [&](dojio::RingEngine&, dojio::Result<dojio::DirRecursiveEntryOpt> result,
             dojio::RecursiveDirHandle&) -> dojio::OperationAction {
           if (!result.has_value()) {
-            fmt::print(stderr, "demo_find: {}: {}\n", root, dojio::detail::describe(result.error()));
+            fmt::print(stderr, "demo_async_find: {}: {}\n", root, dojio::detail::describe(result.error()));
             had_error = true;
             return dojio::OperationAction::Continue;
           }

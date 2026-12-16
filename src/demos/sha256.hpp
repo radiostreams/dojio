@@ -6,7 +6,7 @@
 //   static_assert(sha256::equals(sha256::to_hex(digest), "ba7816bf..."));
 //
 // and, at run time, the streaming Sha256 state is a plain value that can be copied
-// across threads (see demo_sha256.cpp, which copies the running state into every chunk
+// across threads (see async_sha256.cpp, which copies the running state into every chunk
 // task and back). It has no dependency on the rest of the demo and no dependency
 // beyond the standard library.
 //

@@ -1,4 +1,4 @@
-// demo_sha256: asynchronous recursive SHA-256 checksum of a directory tree.
+// demo_async_sha256: asynchronous recursive SHA-256 checksum of a directory tree.
 //
 // The traversal runs on a dojio::RingEngine (opendir + readdir_recursive), every regular
 // file is opened and read asynchronously with io_uring fixed-buffer reads
@@ -26,7 +26,7 @@
 // Output: one "path checksum" line per successfully hashed file on stdout. Errors and
 // the final performance report go to stderr, so stdout stays machine-readable.
 //
-// usage: demo_sha256 [OPTIONS] [PATH]
+// usage: demo_async_sha256 [OPTIONS] [PATH]
 //   -j, --jobs N       maximum number of checksum worker threads (default: all cores)
 //   -p, --pool-size N  registered chunk pool capacity in MiB (default: scaled to jobs)
 //   -h, --help         print this help and exit
@@ -285,7 +285,7 @@ void submit_chunk_read(dojio::RingEngine& engine, DemoStateValue state, std::uin
 
         if (!result.has_value()) {
           if (!current.flags.test(file_flag::k_failed)) {
-            fmt::print(stderr, "demo_sha256: {}: {}\n", current.path, dojio::detail::describe(result.error()));
+            fmt::print(stderr, "demo_async_sha256: {}: {}\n", current.path, dojio::detail::describe(result.error()));
             local->flags.set(demo_flag::k_had_error);
             current.flags.set(file_flag::k_failed);
           }
@@ -342,7 +342,7 @@ void request_chunk_read(dojio::RingEngine& engine, DemoStateValue state, std::ui
 
         if (!borrowed.has_value()) {
           if (!current.flags.test(file_flag::k_failed)) {
-            fmt::print(stderr, "demo_sha256: {}: {}\n", current.path, dojio::detail::describe(borrowed.error()));
+            fmt::print(stderr, "demo_async_sha256: {}: {}\n", current.path, dojio::detail::describe(borrowed.error()));
             local->flags.set(demo_flag::k_had_error);
             current.flags.set(file_flag::k_failed);
           }
@@ -469,7 +469,7 @@ void open_file(dojio::RingEngine& engine, DemoStateValue state, std::uint32_t fi
                   DemoStateValue local = state;
                   FileSlot& file = local->file_slots[static_cast<std::size_t>(file_slot)];
                   if (!opened_file.has_value()) {
-                    fmt::print(stderr, "demo_sha256: {}: {}\n", file.path,
+                    fmt::print(stderr, "demo_async_sha256: {}: {}\n", file.path,
                                dojio::detail::describe(opened_file.error()));
                     local->flags.set(demo_flag::k_had_error);
                     close_and_finish(open_ring, local, file_slot);
@@ -496,7 +496,8 @@ struct TraversalCallback {
                                     dojio::RecursiveDirHandle& handle) const {
     DemoStateValue local = state;
     if (!result.has_value()) {
-      fmt::print(stderr, "demo_sha256: {}: traversal: {}\n", local->root, dojio::detail::describe(result.error()));
+      fmt::print(stderr, "demo_async_sha256: {}: traversal: {}\n", local->root,
+                 dojio::detail::describe(result.error()));
       local->flags.set(demo_flag::k_had_error);
       return dojio::OperationAction::Continue;
     }
@@ -560,7 +561,7 @@ void resume_traversal_if_paused(dojio::RingEngine& engine, DemoStateValue state)
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
-  cxxopts::Options options("demo_sha256",
+  cxxopts::Options options("demo_async_sha256",
                            "Asynchronously SHA-256 a directory tree through a dojio RingEngine and a MultiActor pool.");
   // clang-format off
   options.add_options()
@@ -611,11 +612,11 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   std::pmr::string root_path(root.data(), root.size(), resource);
 
   auto engine = dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 1024}),
-                                      "demo_sha256: ring engine");
+                                      "demo_async_sha256: ring engine");
 
   dojio::RegisteredMemoryPool fixed_pool =
       dojio::result_or_fail(dojio::RegisteredMemoryPool::create(engine->ring(), k_chunk_size, pool_capacity),
-                            "demo_sha256: registered memory pool");
+                            "demo_async_sha256: registered memory pool");
 
   MetricsValue metrics = MetricsValue::make();
   DemoStateValue state = DemoStateValue::make(max_in_flight, std::move(fixed_pool), metrics, resource);
@@ -666,7 +667,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
           drive_file(ring, local, result->file_slot);
         });
     if (!registration.has_value()) {
-      fmt::print(stderr, "demo_sha256: cannot register the result mailbox\n");
+      fmt::print(stderr, "demo_async_sha256: cannot register the result mailbox\n");
       return 1;
     }
 
@@ -681,7 +682,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
     engine->submit(
         dojio::opendir(std::move(root_path)), [state](dojio::RingEngine& ring, dojio::OpenDirOp::result opened) {
           if (!opened.has_value()) {
-            fmt::print(stderr, "demo_sha256: {}: {}\n", state->root, dojio::detail::describe(opened.error()));
+            fmt::print(stderr, "demo_async_sha256: {}: {}\n", state->root, dojio::detail::describe(opened.error()));
             state->flags.set(demo_flag::k_had_error);
             state->flags.set(demo_flag::k_traversal_done);
             maybe_finish(ring, state);
@@ -718,7 +719,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
       hash_operations == 0 ? 0.0
                            : (static_cast<double>(hash_nanoseconds) / static_cast<double>(hash_operations)) / 1.0e3;
 
-  fmt::print(stderr, "demo_sha256 performance report\n");
+  fmt::print(stderr, "demo_async_sha256 performance report\n");
   fmt::print(stderr, "  files hashed          : {}\n", state->hashed_files);
   fmt::print(stderr, "  I/O read              : {:.2f} MiB in {} pread(2) operations\n", to_mebibytes(bytes_read),
              io_operations);

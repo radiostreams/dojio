@@ -90,7 +90,7 @@ struct RingEngineOptions {
 /// NOT THREAD SAFE: a RingEngine, and every object it hands out (operation ids, buffers
 /// borrowed from a pool created on it), must be used from a single thread. For
 /// multi-threaded share-nothing designs, create one RingEngine per thread (see the
-/// demo_tcp_hello demo).
+/// demo_async_tcp_hello demo).
 ///
 /// Usage: auto engine = RingEngine::create(RingEngineOptions{...}); check the returned
 /// tl::expected, then submit() registers an operation straight onto the underlying
