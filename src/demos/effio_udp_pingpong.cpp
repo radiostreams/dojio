@@ -1,4 +1,10 @@
-// UDP ping-pong demo, effio edition: two UDP sockets on 127.0.0.1 exchange datagrams
+// demo_effio_udp_pingpong: UDP ping-pong through a single FiberScheduler, effio edition.
+//
+// Demonstrates: datagram ping-pong written as plain while loops inside fibers —
+// window echo fibers running recv -> send while window ping fibers run
+// stamp -> send -> recv — with structured cancellation of the idle fibers at the end.
+//
+// Two UDP sockets on 127.0.0.1 exchange datagrams
 // through a single dojio::effio::FiberScheduler. Each datagram goes client -> server
 // -> client; the demo reports the round-trip latency distribution.
 //

@@ -1,12 +1,16 @@
-// Serial vs concurrent file-write demo.
+// demo_async_file_rw: serial vs concurrent file-write demo.
 //
-// Creates <base>/test_demo_file_rw/serial/ with 40 files of 4 MiB using classical
+// Demonstrates: the difference between classical blocking POSIX I/O and
+// callback-driven io_uring I/O on the same workload — writing many files to disk.
+//
+// Creates <base>/test_demo_file_rw/serial/ with 40 files of 16 MiB using classical
 // blocking POSIX open/write/fsync/close, one file after another. Then creates
 // <base>/test_demo_file_rw/async/ with the same 40 files by submitting the opens,
 // writes, fsyncs and closes to a single dojio::RingEngine so that all 40 files
-// progress concurrently. Every file is written from its own 4 MiB buffer, the 40
+// progress concurrently. Every file is written from its own 16 MiB buffer, the 40
 // buffers being pre-filled with a deterministic Mersenne twister. The demo reports
-// the wall-clock time of both runs and removes the test directory afterwards.
+// the wall-clock time of both runs (and the speedup) and removes the test directory
+// afterwards.
 //
 // usage: demo_async_file_rw [options]  (see --help; positional base_directory is accepted)
 

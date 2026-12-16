@@ -158,6 +158,12 @@ std::uint64_t StackPool::normalize_size(std::uint64_t requested) const noexcept 
   return ((base + page_size_ - 1U) / page_size_) * page_size_;
 }
 
+/// Allocates one guarded stack: an mmap of one guard page + usable_size bytes, with
+/// the bottom page mprotect(PROT_NONE).
+///
+/// SECURITY: the PROT_NONE guard page turns a stack overflow into an immediate
+/// SIGSEGV at the bottom of the stack instead of silently corrupting the adjacent
+/// mapping, so a runaway fiber is caught deterministically.
 PooledStack StackPool::allocate_guarded_stack(std::uint64_t usable_size) const {
   const std::uint64_t total = page_size_ + usable_size;
   // mmap takes a size_t length (C API boundary)

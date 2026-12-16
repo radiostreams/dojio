@@ -143,7 +143,7 @@ TEST_CASE("fiber TCP loopback echo with std::vector and RegisteredBuffer") {
     REQUIRE(listened.has_value());
 
     // discover the bound port via fstat-free getsockname through the C API
-    struct sockaddr_in sa {};
+    struct sockaddr_in sa{};
     socklen_t len = sizeof(sa);
     REQUIRE(::getsockname(lfd.value(), reinterpret_cast<struct sockaddr*>(&sa), &len) == 0);
     const std::uint16_t port = __builtin_bswap16(sa.sin_port);
@@ -205,7 +205,7 @@ TEST_CASE("fiber UDP loopback send_to/recv_from") {
     REQUIRE(rx.has_value());
     REQUIRE(tx.has_value());
     REQUIRE(dojio::effio::bind(*rx, dojio::Ipv4Endpoint::loopback(0)).has_value());
-    struct sockaddr_in sa {};
+    struct sockaddr_in sa{};
     socklen_t len = sizeof(sa);
     REQUIRE(::getsockname(rx->value(), reinterpret_cast<struct sockaddr*>(&sa), &len) == 0);
     const auto peer = dojio::Ipv4Endpoint{0x7F000001u, __builtin_bswap16(sa.sin_port)};

@@ -47,16 +47,20 @@ namespace dojio {
 ///
 /// The value is the raw result of the CQE, i.e. the negated errno (e.g. -ENOENT).
 struct IoError {
+  /// Raw CQE result: the negated errno (e.g. -ENOENT).
   std::int32_t value = 0;
 
   /// Human readable description of the mapped I/O code (implemented in the library).
+  /// @return the strerror-style description of the negated errno held in value
   [[nodiscard]] std::string message() const;
 
+  /// Value equality on the raw code.
   bool operator==(const IoError& other) const = default;
 };
 
 /// Tag carried by the ErrorCode variant when an operation was cancelled.
 struct Cancelled {
+  /// Value equality (all Cancelled tags compare equal).
   bool operator==(const Cancelled& other) const = default;
 };
 
@@ -70,10 +74,14 @@ template <typename T> using Result = tl::expected<T, ErrorCode>;
 namespace detail {
 
 /// Human readable description of an ErrorCode ("operation cancelled" for Cancelled).
+/// @param error the error code to describe
+/// @return a human readable description of error
 [[nodiscard]] std::string describe(const ErrorCode& error);
 
 /// Prints "{message}: {detail}" on stderr, then exits with EXIT_FAILURE.
 /// Implemented in the library, which owns the error formatting.
+/// @param message headline of the report printed on stderr
+/// @param detail additional detail (usually the error description) printed after message
 [[noreturn]] void fail(std::string_view message, std::string_view detail);
 
 } // namespace detail
@@ -84,6 +92,12 @@ namespace detail {
 /// Convenience for applications (and demos) whose only recovery from a failed
 /// operation is to report it and stop: it removes the repetitive
 /// "if (!r.has_value()) { print(r.error()); std::exit(1); }" boilerplate.
+/// @tparam T the success value type of the Result
+/// @param result the Result to unwrap
+/// @param message headline printed on stderr when result holds an error
+/// @return the value held by result
+/// On error: prints "{message}: {error description}" on stderr and exits with
+/// EXIT_FAILURE (this function does not return in that case).
 template <typename T> T result_or_fail(Result<T> result, std::string_view message) {
   if (!result.has_value()) {
     detail::fail(message, detail::describe(result.error()));
@@ -94,6 +108,12 @@ template <typename T> T result_or_fail(Result<T> result, std::string_view messag
 /// Same as above for the fallible creation functions of the library
 /// (RingEngine::create, RegisteredMemoryPool::create / borrow), which report a
 /// DojioError (opcode + message) instead of an ErrorCode.
+/// @tparam T the success value type of the expected
+/// @param result the expected to unwrap
+/// @param message headline printed on stderr when result holds an error
+/// @return the value held by result
+/// On error: prints "{message}: {error.message}" on stderr and exits with
+/// EXIT_FAILURE (this function does not return in that case).
 template <typename T> T result_or_fail(tl::expected<T, DojioError> result, std::string_view message) {
   if (!result.has_value()) {
     detail::fail(message, result.error().message);

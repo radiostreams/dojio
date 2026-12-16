@@ -48,8 +48,11 @@ namespace dojio::detail::context {
 /// Opaque saved stack pointer representing a suspended execution context.
 /// Zero-initialized Context is invalid.
 struct Context {
+  /// Saved stack pointer of the suspended context (nullptr when invalid).
   void* sp = nullptr;
 
+  /// True when the context holds a saved stack pointer.
+  /// @return true if sp is non-null (the context is usable), false otherwise
   [[nodiscard]] bool valid() const noexcept { return sp != nullptr; }
 };
 
@@ -81,12 +84,12 @@ struct StackBounds {
 
 /// Handle to a pooled stack owned by StackPool.
 struct PooledStack {
-  void* mapping_base = nullptr;  ///< base of mmap (starts at guard page)
-  void* usable_bottom = nullptr; ///< lowest usable byte (mapping_base + guard_size)
-  void* usable_top = nullptr;    ///< highest address (usable_bottom + usable_size)
-  std::uint64_t usable_size = 0;
-  std::uint64_t total_mapping_size = 0;
-  std::uint32_t valgrind_id = 0;
+  void* mapping_base = nullptr;         ///< base of mmap (starts at guard page)
+  void* usable_bottom = nullptr;        ///< lowest usable byte (mapping_base + guard_size)
+  void* usable_top = nullptr;           ///< highest address (usable_bottom + usable_size)
+  std::uint64_t usable_size = 0;        ///< usable byte size (usable_top - usable_bottom)
+  std::uint64_t total_mapping_size = 0; ///< whole mmap'ed range, guard page included
+  std::uint32_t valgrind_id = 0;        ///< Valgrind stack id (0 when not registered)
 };
 
 } // namespace dojio::detail::context
@@ -95,10 +98,17 @@ extern "C" {
 
 /// Suspends the current context and resumes `target`, delivering `data` to it.
 /// Returns a Transfer containing the context that later jumps back to us and its `data`.
+/// @param target the context to resume
+/// @param data opaque pointer delivered to the resumed context
+/// @return a Transfer with the context that jumped back to us and the data it passed
 dojio::detail::context::Transfer dojio_jump_context(dojio::detail::context::Context target, void* data) noexcept;
 
 /// Builds a fresh initial context at the top of `[stack_top - stack_size, stack_top)`.
 /// When first resumed via dojio_jump_context, `entry(Transfer)` is invoked on that stack.
+/// @param stack_top highest address of the stack region (the stack grows down from here)
+/// @param stack_size usable size of the stack region in bytes
+/// @param entry entry function invoked on the new stack at first resume; MUST never return
+/// @return the new Context, or an invalid Context (sp == nullptr) on failure
 dojio::detail::context::Context dojio_make_context(void* stack_top, std::uint64_t stack_size,
                                                    dojio::detail::context::EntryFn entry) noexcept;
 
@@ -137,11 +147,20 @@ struct SwitchState {
 /// whose stack metadata lives in `target_state`.
 /// Preserves per-fiber `errno`, runs ASan start/finish hooks, and inserts compiler
 /// memory barriers so C libraries and thread_local accesses stay 100% safe.
+/// @param current switch state of the currently running context
+/// @param target_state switch state (stack bounds, ASan fake stack) of the target context
+/// @param target_ctx the context to switch to
+/// @param data opaque pointer delivered to the target context
+/// @return a Transfer with the context that later switches back and its data
 [[gnu::noinline]] Transfer switch_context(SwitchState& current, SwitchState& target_state, Context target_ctx,
                                           void* data) noexcept;
 
 /// Final one-way switch OUT of a dying fiber trampoline (never returns to caller).
 /// Passes nullptr as ASan fake_stack_save so ASan frees the dying fiber's fake stack.
+/// @param target_state switch state of the context to switch to
+/// @param target_ctx the context to switch to
+/// @param data opaque pointer delivered to the target context
+/// Postcondition: this function never returns.
 [[noreturn]] [[gnu::noinline]] void switch_context_final(SwitchState& target_state, Context target_ctx,
                                                          void* data) noexcept;
 
@@ -150,6 +169,8 @@ struct SwitchState {
 /// new fiber, and records the caller's real stack bounds into `caller_state.bounds`
 /// (essential on the first switch out of the main OS thread, whose stack bounds are
 /// discovered here).
+/// @param caller_state switch state of the context that entered the new fiber; receives
+/// the caller's real stack bounds in its `bounds` member
 [[gnu::noinline]] void enter_new_context(SwitchState& caller_state) noexcept;
 
 /// Per-thread pool of mmap'd guarded stacks. NOT thread-safe (one per thread via thread_local).
@@ -162,7 +183,11 @@ struct SwitchState {
 ///   C-FFI fibers (e.g., 1 MiB) safely within the same scheduler.
 class StackPool {
 public:
+  /// Constructs the pool.
+  /// @param stack_size default usable stack size in bytes (see k_default_stack_size)
+  /// @param max_cached maximum number of default-sized stacks kept in the free list
   explicit StackPool(std::uint64_t stack_size = k_default_stack_size, std::uint32_t max_cached = 64);
+  /// Destroys the pool, releasing all cached stacks back to the OS.
   ~StackPool();
 
   StackPool(const StackPool&) = delete;
@@ -170,29 +195,41 @@ public:
 
   /// Updates the pool's default stack size (rounded up to OS page size, >= k_min_stack_size).
   /// Clears cached stacks of the old size so future acquire(0) calls return the new size.
+  /// @param stack_size the new default usable stack size in bytes
   void set_default_stack_size(std::uint64_t stack_size) noexcept;
 
   /// Updates the maximum number of cached default-sized stacks; unmaps excess cached stacks.
+  /// @param max_cached the new cache capacity
   void set_max_cached(std::uint32_t max_cached) noexcept;
 
   /// Acquires a guarded stack. `requested_size == 0` uses `stack_size()` (O(1) cached).
   /// Non-zero `requested_size` allocates a stack of at least `requested_size` bytes
   /// (rounded up to OS page size, >= k_min_stack_size).
+  /// @param requested_size usable size in bytes, or 0 for the pool default
+  /// @return the acquired PooledStack (guard page included in the mapping)
   [[nodiscard]] PooledStack acquire(std::uint64_t requested_size = 0);
 
   /// Returns a stack to the free list if its usable_size matches `stack_size()` and
   /// the cache is not full; otherwise munmaps it back to the OS immediately.
+  /// @param stack the stack previously returned by acquire()
   void release(PooledStack stack) noexcept;
 
   /// Releases all cached stacks back to the OS.
   void clear() noexcept;
 
+  /// @return the current default usable stack size in bytes
   [[nodiscard]] std::uint64_t stack_size() const noexcept { return stack_size_; }
+  /// @return the maximum number of cached default-sized stacks
   [[nodiscard]] std::uint32_t max_cached() const noexcept { return max_cached_; }
+  /// @return the number of stacks currently held in the free list
   [[nodiscard]] std::uint64_t cached_count() const noexcept;
 
 private:
+  /// @param requested requested usable size in bytes
+  /// @return requested rounded up to OS page size and clamped to >= k_min_stack_size
   [[nodiscard]] std::uint64_t normalize_size(std::uint64_t requested) const noexcept;
+  /// @param usable_size normalized usable size in bytes
+  /// @return a freshly mmap'd guard-paged stack of that usable size
   [[nodiscard]] PooledStack allocate_guarded_stack(std::uint64_t usable_size) const;
 
   std::uint64_t stack_size_ = k_default_stack_size;
@@ -202,6 +239,7 @@ private:
 };
 
 /// Returns the thread-local default StackPool.
+/// @return reference to the calling thread's StackPool instance
 [[nodiscard]] StackPool& thread_stack_pool();
 
 } // namespace dojio::detail::context

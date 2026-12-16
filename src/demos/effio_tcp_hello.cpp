@@ -1,4 +1,9 @@
-// Single-threaded TCP hello-world server with N multi-threaded clients, effio edition.
+// demo_effio_tcp_hello: single-threaded TCP hello-world server with N multi-threaded
+// clients, effio edition.
+//
+// Demonstrates: the same share-nothing multi-engine TCP design as
+// demo_async_tcp_hello, but with the server written as plain recv -> send while loops
+// inside fibers (structured concurrency via Switch) instead of nested callbacks.
 //
 // One server thread owns a dojio::RingEngine, a single listening socket on
 // 127.0.0.1:<base_port> and a dojio::RegisteredMemoryPool of fixed buffers; inside
@@ -68,7 +73,7 @@ struct ClientCounters {
 
 /// CPU time of the calling thread, in seconds.
 double thread_cpu_seconds() {
-  struct timespec ts {};
+  struct timespec ts{};
   ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
   return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }

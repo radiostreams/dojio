@@ -74,13 +74,18 @@ namespace dojio::effio {
 /// Generational identifier of a live fiber inside a FiberScheduler.
 /// Packed as 44-bit slot index + 20-bit generation by dojio::detail::SlotTable.
 struct FiberId {
+  /// Raw packed identifier (44-bit slot index + 20-bit generation, like OperationId).
   std::uint64_t value = 0;
+  /// Value equality on the packed identifier.
   constexpr bool operator==(const FiberId&) const = default;
+  /// True when the id is not the invalid (zero) id.
+  /// @return true when value != 0
   [[nodiscard]] constexpr bool valid() const noexcept { return value != 0; }
 };
 
 /// Scheduler configuration.
 struct SchedulerOptions {
+  /// Options of the underlying RingEngine (ring entries, SQPOLL, ...).
   RingEngineOptions ring{};
   /// Default usable stack size in bytes for every fiber spawned under this
   /// scheduler (rounded up to OS page size, >= k_min_stack_size). Can be
@@ -106,11 +111,17 @@ struct YieldEffect {
 /// result_type is true when the fiber was already cancelled before submission
 /// (no SQE was submitted), and false when the operation was submitted and completed.
 struct SubmitIoEffect {
+  /// Wakes a fiber parked on this effect (scheduler + fiber id).
   using WakeFn = void (*)(void* scheduler, FiberId fiber_id) noexcept;
+  /// Submits the type-erased operation to the engine and arms the wake callback.
   using SubmitFn = OperationId (*)(RingEngine& engine, void* op_ptr, void* result_slot_ptr, WakeFn wake_fn,
                                    void* scheduler, FiberId fiber_id);
+  /// Submission function: moves *op_ptr into a ring operation and stores the result
+  /// into *result_slot_ptr on completion, then calls wake_fn.
   SubmitFn submit_fn = nullptr;
+  /// Pointer to the operation object living on the suspended fiber's stack.
   void* op_ptr = nullptr;
+  /// Pointer to the std::optional<Op::result> slot on the suspended fiber's stack.
   void* result_slot_ptr = nullptr;
   using result_type = bool;
 };
@@ -129,6 +140,8 @@ struct SuspendEffect {
     ResumeFn resume_fn = nullptr;
 
     /// Attempts to wake the parked fiber. Returns true iff the fiber was actually woken.
+    /// @param cancelled true when the wake is a cancellation wake
+    /// @return true when the fiber was actually woken
     bool wake(bool cancelled = false) const noexcept {
       if (resume_fn != nullptr) {
         return resume_fn(scheduler, fiber_id, cancelled);
@@ -212,13 +225,19 @@ struct FiberOptions {
 /// dispatches completions back to the suspended fibers. Single-threaded.
 class FiberScheduler {
 public:
+  /// Creates a scheduler driving engine; applies options.stack_size and
+  /// options.max_cached_stacks to the thread-local stack pool (restored on destruction).
   FiberScheduler(RingEngine& engine, SchedulerOptions options);
+  /// Restores the thread-local stack pool settings saved at construction.
   ~FiberScheduler();
 
   FiberScheduler(const FiberScheduler&) = delete;
   FiberScheduler& operator=(const FiberScheduler&) = delete;
 
   /// Runs fn as the root fiber and returns its value after every fiber finished.
+  /// @tparam Fn the root body callable type
+  /// @param fn the root fiber body
+  /// @return fn's return value (rethrows the root fiber's exception if it threw)
   template <typename Fn> auto run_root(Fn&& fn) -> std::invoke_result_t<std::decay_t<Fn>&> {
     using R = std::invoke_result_t<std::decay_t<Fn>&>;
     FiberScheduler* const prev_sched = detail::current_scheduler();
@@ -264,6 +283,11 @@ public:
   }
 
   /// Spawns a child fiber attached to sw (queued; starts on the next scheduler pass).
+  /// @tparam Fn the fiber body callable type
+  /// @param opts per-fiber options (stack size)
+  /// @param fn the fiber body
+  /// @param sw the Switch the fiber is attached to
+  /// @return the FiberId of the new fiber
   template <typename Fn> FiberId fork_fiber(FiberOptions opts, Fn&& fn, Switch* sw) {
     const FiberId id = fibers_.reserve_id();
     detail::FiberNode* raw_node = nullptr;
@@ -294,12 +318,15 @@ public:
   void run_loop();
 
   /// Requests cooperative cancellation of a fiber (idempotent).
+  /// @param id the fiber to cancel
   void cancel_fiber(FiberId id);
 
   /// True when the currently running fiber or its Switch chain has been cancelled.
+  /// @return true when a cancellation is pending on the running fiber or its Switch chain
   [[nodiscard]] bool current_fiber_cancelled() const noexcept;
 
   /// The fiber currently running on this thread (nullptr outside a fiber).
+  /// @return the running FiberNode, or nullptr on the native stack
   [[nodiscard]] detail::FiberNode* running_node() const noexcept { return running_node_; }
 
 private:
@@ -345,6 +372,11 @@ private:
 };
 
 /// Runs fn as the root fiber on an existing RingEngine; returns fn's value.
+/// @tparam Fn the root body callable type
+/// @param engine the RingEngine driving the scheduler
+/// @param fn the root fiber body
+/// @param options scheduler options
+/// @return fn's return value
 template <typename Fn> auto run(RingEngine& engine, Fn&& fn, SchedulerOptions options = SchedulerOptions{}) {
   FiberScheduler sched{engine, options};
   return sched.run_root(std::forward<Fn>(fn));
@@ -352,6 +384,10 @@ template <typename Fn> auto run(RingEngine& engine, Fn&& fn, SchedulerOptions op
 
 /// Creates a RingEngine with options.ring, runs fn as the root fiber, and returns
 /// fn's value (or a DojioError when the ring cannot be created).
+/// @tparam Fn the root body callable type
+/// @param options scheduler options (including the ring options)
+/// @param fn the root fiber body
+/// @return fn's return value, or a DojioError when the ring cannot be created
 template <typename Fn>
 auto run(SchedulerOptions options, Fn&& fn) -> tl::expected<std::invoke_result_t<std::decay_t<Fn>&>, DojioError> {
   auto engine = RingEngine::create(options.ring);
@@ -368,6 +404,7 @@ auto run(SchedulerOptions options, Fn&& fn) -> tl::expected<std::invoke_result_t
 }
 
 /// True when the current fiber (or its Switch chain) has been cancelled.
+/// @return true when a cancellation is pending on the current fiber or its Switch chain
 [[nodiscard]] inline bool check_cancelled() {
   auto* sched = detail::current_scheduler();
   return sched != nullptr && sched->current_fiber_cancelled();
@@ -378,6 +415,10 @@ auto run(SchedulerOptions options, Fn&& fn) -> tl::expected<std::invoke_result_t
 /// Submits any Dojio OperationType to the active FiberScheduler's RingEngine and
 /// suspends the current fiber until the CQE completes, returning Op::result by
 /// value. Zero heap allocation: the completion is stored on the fiber's stack.
+/// @tparam Op the OperationType being submitted
+/// @param op the operation to submit (moved in)
+/// @return Op::result (the value, or an ErrorCode), or Cancelled when the fiber was
+/// already cancelled before submission
 template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::result submit(Op op) {
   using CleanOp = std::remove_cvref_t<Op>;
   using Res = typename CleanOp::result;
@@ -414,6 +455,8 @@ template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::resu
 }
 
 /// Timer overload: suspends the fiber until the duration has elapsed.
+/// @param duration the time to sleep
+/// @return TimeoutResult on success, or Cancelled when the fiber was cancelled
 [[nodiscard]] inline Result<TimeoutResult> sleep(Timer::Duration duration) {
   if (check_cancelled()) {
     return tl::unexpected(Cancelled{});
@@ -449,69 +492,195 @@ inline void yield() { effio::perform(YieldEffect{}); }
 
 // --- Direct-style wrappers for all Dojio operations ---
 
+/// openat(2) relative to dirfd; suspends the fiber until the open completes.
+/// @param dirfd directory fd the path is relative to (AT_FDCWD for the cwd)
+/// @param path path of the file to open
+/// @param flags open(2) flags
+/// @param mode permission bits used when O_CREAT is set
+/// @return OpenAtOp::result (the new fd, or an ErrorCode)
 inline auto open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags, std::uint32_t mode = 0644U) {
   return submit(dojio::open_at(dirfd, path, flags, mode));
 }
 /// open(2) relative to the current working directory; delegates to effio::open_at.
+/// @param path path of the file to open
+/// @param flags open(2) flags
+/// @param mode permission bits used when O_CREAT is set
+/// @return OpenAtOp::result
 inline auto open(std::string_view path, std::int32_t flags, std::uint32_t mode = 0644U) {
   return dojio::effio::open_at(FileDescriptor{k_at_fdcwd}, path, flags, mode);
 }
+/// read(2) at the current file position; suspends the fiber until the read completes.
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to read from
+/// @param buffer destination buffer
+/// @return ReadOp<Buffer>::result
 template <BufferLike Buffer> auto read(FileDescriptor fd, Buffer buffer) {
   return submit(dojio::read(fd, std::move(buffer)));
 }
+/// pread(2) at an explicit offset; suspends the fiber until the read completes.
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to read from
+/// @param offset absolute file offset
+/// @param buffer destination buffer
+/// @return PreadOp<Buffer>::result
 template <BufferLike Buffer> auto pread(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
   return submit(dojio::pread(fd, offset, std::move(buffer)));
 }
+/// write(2) at the current file position; suspends the fiber until the write completes.
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to write to
+/// @param buffer bytes to write
+/// @return WriteOp<Buffer>::result
 template <BufferLike Buffer> auto write(FileDescriptor fd, Buffer buffer) {
   return submit(dojio::write(fd, std::move(buffer)));
 }
+/// pwrite(2) at an explicit offset; suspends the fiber until the write completes.
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to write to
+/// @param offset absolute file offset
+/// @param buffer bytes to write
+/// @return PwriteOp<Buffer>::result
 template <BufferLike Buffer> auto pwrite(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
   return submit(dojio::pwrite(fd, offset, std::move(buffer)));
 }
+/// fsync(2) (fdatasync(2) when use_datasync); suspends the fiber until the sync completes.
+/// @param fd file descriptor to synchronize
+/// @param use_datasync true for fdatasync(2) semantics
+/// @return FsyncOp::result
 inline auto fsync(FileDescriptor fd, bool use_datasync = false) { return submit(dojio::fsync(fd, use_datasync)); }
+/// ftruncate(2); suspends the fiber until the truncate completes.
+/// @param fd file descriptor to truncate
+/// @param length new length in bytes
+/// @return FtruncateOp::result
 inline auto ftruncate(FileDescriptor fd, std::uint64_t length) { return submit(dojio::ftruncate(fd, length)); }
+/// fstat(2) via statx; suspends the fiber until the stat completes.
+/// @param fd file descriptor to stat
+/// @return FstatOp::result
 inline auto fstat(FileDescriptor fd) { return submit(dojio::fstat(fd)); }
+/// close(2); suspends the fiber until the close completes.
+/// @param fd file descriptor to close
+/// @return CloseOp::result
 inline auto close(FileDescriptor fd) { return submit(dojio::close(fd)); }
+/// mkdirat(2) relative to dirfd; suspends the fiber until the mkdir completes.
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the directory to create
+/// @param mode permission bits
+/// @return MkdirAtOp::result
 inline auto mkdir_at(FileDescriptor dirfd, std::string_view path, std::uint32_t mode = 0755U) {
   return submit(dojio::mkdir_at(dirfd, path, mode));
 }
 /// mkdir(2) relative to the current working directory; delegates to effio::mkdir_at.
+/// @param path path of the directory to create
+/// @param mode permission bits
+/// @return MkdirAtOp::result
 inline auto mkdir(std::string_view path, std::uint32_t mode = 0755U) {
   return dojio::effio::mkdir_at(FileDescriptor{k_at_fdcwd}, path, mode);
 }
+/// unlinkat(2) relative to dirfd; suspends the fiber until the unlink completes.
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the entry to remove
+/// @param flags unlinkat(2) flags
+/// @return UnlinkAtOp::result
 inline auto unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0) {
   return submit(dojio::unlink_at(dirfd, std::move(path), flags));
 }
 /// unlink(2) relative to the current working directory; delegates to effio::unlink_at.
+/// @param path path of the entry to remove
+/// @param flags unlinkat(2) flags
+/// @return UnlinkAtOp::result
 inline auto unlink(std::string path, std::uint32_t flags = 0) {
   return dojio::effio::unlink_at(FileDescriptor{k_at_fdcwd}, std::move(path), flags);
 }
+/// unlinkat(2) with AT_REMOVEDIR relative to dirfd; suspends the fiber until the rmdir completes.
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the directory to remove
+/// @return UnlinkAtOp::result
 inline auto rmdir_at(FileDescriptor dirfd, std::string path) { return submit(dojio::rmdir_at(dirfd, std::move(path))); }
 /// rmdir(2) relative to the current working directory; delegates to effio::rmdir_at.
+/// @param path path of the directory to remove
+/// @return UnlinkAtOp::result
 inline auto rmdir(std::string path) { return dojio::effio::rmdir_at(FileDescriptor{k_at_fdcwd}, std::move(path)); }
+/// pipe2(2); suspends the fiber until the pipe is created.
+/// @param flags pipe2(2) flags
+/// @return PipeOp::result
 inline auto pipe(std::int32_t flags = 0) { return submit(dojio::pipe(flags)); }
+/// bind(2) to an IPv4 endpoint; suspends the fiber until the bind completes.
+/// @param fd socket to bind
+/// @param endpoint IPv4 address and port
+/// @return BindOp::result
 inline auto bind(FileDescriptor fd, Ipv4Endpoint endpoint) { return submit(dojio::bind(fd, endpoint)); }
+/// bind(2) to an IPv6 endpoint; suspends the fiber until the bind completes.
+/// @param fd socket to bind
+/// @param endpoint IPv6 address and port
+/// @return BindOp::result
 inline auto bind(FileDescriptor fd, Ipv6Endpoint endpoint) { return submit(dojio::bind(fd, endpoint)); }
+/// listen(2); suspends the fiber until the listen completes.
+/// @param fd socket to mark passive
+/// @param backlog pending connection queue length
+/// @return ListenOp::result
 inline auto listen(FileDescriptor fd, std::int32_t backlog) { return submit(dojio::listen(fd, backlog)); }
+/// accept(2); suspends the fiber until a connection is accepted.
+/// @param fd listening socket
+/// @param flags accept4(2) flags
+/// @return AcceptOp::result
 inline auto accept(FileDescriptor fd, std::int32_t flags = 0) { return submit(dojio::accept(fd, flags)); }
+/// connect(2) to an IPv4 endpoint; suspends the fiber until the connect completes.
+/// @param fd socket to connect
+/// @param endpoint IPv4 address and port of the peer
+/// @return ConnectOp::result
 inline auto connect(FileDescriptor fd, Ipv4Endpoint endpoint) { return submit(dojio::connect(fd, endpoint)); }
+/// connect(2) to an IPv6 endpoint; suspends the fiber until the connect completes.
+/// @param fd socket to connect
+/// @param endpoint IPv6 address and port of the peer
+/// @return ConnectOp::result
 inline auto connect(FileDescriptor fd, Ipv6Endpoint endpoint) { return submit(dojio::connect(fd, endpoint)); }
+/// send(2) on a connected socket; suspends the fiber until the send completes.
+/// @tparam Buffer a BufferLike container
+/// @param fd connected socket
+/// @param buffer bytes to send
+/// @param flags send(2) flags
+/// @return SendOp<Buffer>::result
 template <BufferLike Buffer> auto send(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return submit(dojio::send(fd, std::move(buffer), flags));
 }
+/// recv(2) on a connected socket; suspends the fiber until the receive completes.
+/// @tparam Buffer a BufferLike container
+/// @param fd connected socket
+/// @param buffer destination buffer
+/// @param flags recv(2) flags
+/// @return RecvOp<Buffer>::result
 template <BufferLike Buffer> auto recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return submit(dojio::recv(fd, std::move(buffer), flags));
 }
+/// sendmsg(2) to a peer endpoint on an unconnected socket; suspends the fiber until done.
+/// @tparam Buffer a BufferLike container
+/// @param fd datagram socket
+/// @param buffer bytes to send
+/// @param peer destination endpoint
+/// @param flags sendmsg(2) flags
+/// @return SendToOp<Buffer>::result
 template <BufferLike Buffer> auto send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, std::int32_t flags = 0) {
   return submit(dojio::send_to(fd, std::move(buffer), peer, flags));
 }
+/// recvmsg(2) on an unconnected socket; suspends the fiber until a datagram arrives.
+/// @tparam Buffer a BufferLike container
+/// @param fd datagram socket
+/// @param buffer destination buffer
+/// @param flags recvmsg(2) flags
+/// @return RecvFromOp<Buffer>::result
 template <BufferLike Buffer> auto recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return submit(dojio::recv_from(fd, std::move(buffer), flags));
 }
 
 #if defined(__linux__)
 /// Opens a directory for streaming with DirStream (openat(2) with O_DIRECTORY).
+/// @param path path of the directory to open, relative to the cwd
+/// @return a DirHandle, or an ErrorCode
 inline Result<DirHandle> open_dir(std::string_view path) { return submit(dojio::opendir(std::pmr::string{path})); }
+/// openat(2)-relative overload of open_dir.
+/// @param parent directory fd the path is relative to
+/// @param path path of the directory to open
+/// @return a DirHandle, or an ErrorCode
 inline Result<DirHandle> open_dir(FileDescriptor parent, std::string_view path) {
   return submit(dojio::opendir(parent, std::pmr::string{path}));
 }
@@ -521,6 +690,9 @@ inline Result<DirHandle> open_dir(FileDescriptor parent, std::string_view path) 
 /// submitting a fresh ReadDirOp only when the bulk is exhausted.
 class DirStream {
 public:
+  /// @param handle the directory handle to stream from (moved in)
+  /// @param options listing options (bulk size, dot entries)
+  /// @param resource memory resource for the getdents64 buffer
   DirStream(DirHandle handle, ReaddirOptions options = {},
             std::pmr::memory_resource* resource = std::pmr::new_delete_resource())
       : handle_(std::move(handle)), options_(options), resource_(resource) {}
@@ -529,6 +701,7 @@ public:
   DirStream& operator=(const DirStream&) = delete;
 
   /// Returns the next entry, or std::nullopt at end-of-directory, or an ErrorCode.
+  /// @return the next entry, std::nullopt at end-of-directory, or an ErrorCode
   Result<DirEntryOpt> next() {
     for (;;) {
       // drain the buffered bulk without suspending
@@ -583,6 +756,11 @@ private:
     std::optional<Result<DirEntryOpt>> out;
   };
 
+  /// SubmitIoEffect submit function for one readdir bulk inside DirStream::next(): submits
+  /// the ReadDirOp, moves the handle back into the stream on completion, stores the
+  /// delivered entry (or end / error) in the fetch slot, consumes the delivered entry from
+  /// the handle's cursor (so the next drain resumes on the following one) and wakes the
+  /// fiber.
   static OperationId k_dir_submit_fn_impl(RingEngine& engine, void* raw_op, void* raw_fetch,
                                           SubmitIoEffect::WakeFn wake_fn, void* sched, FiberId fid) {
     auto* op = static_cast<ReadDirOp*>(raw_op);
@@ -656,6 +834,10 @@ inline DirEntryGenerator make_opendir_generator(DirHandle handle, ReaddirOptions
 /// Opens a directory and returns a lazy generator over its entries. Open errors are
 /// returned directly in the Result; readdir errors are emitted as a final generated
 /// item whose Result is unexpected. The action is started lazily on begin().
+/// @param path path of the directory to open, relative to the cwd
+/// @param options listing options
+/// @param resource memory resource for the getdents64 buffer
+/// @return the lazy DirEntryGenerator, or an ErrorCode when the open failed
 inline Result<DirEntryGenerator>
 opendir_generator(std::string_view path, ReaddirOptions options = {},
                   std::pmr::memory_resource* resource = std::pmr::new_delete_resource()) {
@@ -667,6 +849,11 @@ opendir_generator(std::string_view path, ReaddirOptions options = {},
 }
 
 /// Descriptor-relative overload of opendir_generator (openat(2) semantics).
+/// @param parent directory fd the path is relative to
+/// @param path path of the directory to open
+/// @param options listing options
+/// @param resource memory resource for the getdents64 buffer
+/// @return the lazy DirEntryGenerator, or an ErrorCode when the open failed
 inline Result<DirEntryGenerator>
 opendir_generator(FileDescriptor parent, std::string_view path, ReaddirOptions options = {},
                   std::pmr::memory_resource* resource = std::pmr::new_delete_resource()) {
@@ -700,6 +887,10 @@ public:
   ~Switch() noexcept { unlink_from_parent(); }
 
   /// Runs fn(Switch&) inside a structured scope on the current fiber scheduler.
+  /// @tparam Fn the scope body callable, invoked as fn(Switch&) -> R
+  /// @param fn the scope body
+  /// @return fn's return value (rethrows the body's or a child's exception)
+  /// Precondition: called inside a fiber (a FiberScheduler is installed on this thread).
   template <typename Fn> static auto run(Fn&& fn) -> std::invoke_result_t<std::decay_t<Fn>&, Switch&> {
     using R = std::invoke_result_t<std::decay_t<Fn>&, Switch&>;
     enforce_precondition(detail::current_scheduler() != nullptr);
@@ -743,9 +934,16 @@ public:
   }
 
   /// Spawns a child fiber attached to this Switch (scheduler default stack size).
+  /// The fiber starts on the next scheduler pass and is cancelled by cancel().
+  /// @tparam Fn the fiber body callable type
+  /// @param fn the fiber body
   template <typename Fn> void fork(Fn&& fn) { fork(FiberOptions{}, std::forward<Fn>(fn)); }
 
-  /// Spawns a child fiber attached to this Switch with custom FiberOptions.
+  /// Spawns a child fiber attached to this Switch with custom FiberOptions
+  /// (e.g. a larger stack for C-FFI work).
+  /// @tparam Fn the fiber body callable type
+  /// @param opts per-fiber options (stack size)
+  /// @param fn the fiber body
   template <typename Fn> void fork(FiberOptions opts, Fn&& fn) { sched_.fork_fiber(opts, std::forward<Fn>(fn), this); }
 
   /// Requests cancellation of this Switch and all child fibers / child switches (idempotent).
@@ -765,6 +963,7 @@ public:
   }
 
   /// True once cancellation has been requested on this Switch or any ancestor.
+  /// @return true when cancel() was called on this Switch or an ancestor
   [[nodiscard]] bool is_cancelled() const noexcept {
     for (const Switch* s = this; s != nullptr; s = s->parent_) {
       if (s->cancelled_) {
@@ -873,6 +1072,7 @@ public:
   Promise(const Promise&) = delete;
   Promise& operator=(const Promise&) = delete;
 
+  /// @param value the value to deliver to every awaiting fiber
   void resolve(T value) {
     if (resolved_) {
       return;
@@ -887,6 +1087,7 @@ public:
 
   /// Returns the value immediately if resolved, otherwise parks the fiber.
   /// Returns tl::unexpected(Cancelled{}) when woken by cancellation.
+  /// @return the resolved value, or Cancelled when the wait was cancelled
   Result<T> await() {
     if (resolved_) {
       return value_;
@@ -931,6 +1132,7 @@ public:
     waiters_.clear();
   }
 
+  /// @return void once resolved, or Cancelled when the wait was cancelled
   Result<void> await() {
     if (resolved_) {
       return {};
@@ -972,6 +1174,7 @@ public:
     return true;
   }
 
+  /// @return void once a permit was acquired, or Cancelled when the wait was cancelled
   Result<void> acquire() {
     while (count_ == 0) {
       const bool cancelled = effio::perform(SuspendEffect{&register_waiter, this});
@@ -1035,6 +1238,7 @@ public:
   Mutex& operator=(const Mutex&) = delete;
 
   /// Acquires the mutex, parking the fiber while held. Use lock() for RAII.
+  /// @return void once acquired, or Cancelled when the wait was cancelled
   Result<void> acquire() { return sem_.acquire(); }
   void release() noexcept { sem_.release(); }
 
@@ -1048,6 +1252,7 @@ public:
 
   /// RAII acquisition: parks until the mutex is free, returns Result<LockGuard>
   /// (or tl::unexpected(Cancelled{}) if cancelled while waiting).
+  /// @return a LockGuard holding the mutex, or Cancelled when the wait was cancelled
   [[nodiscard]] Result<LockGuard> lock() {
     Result<void> r = acquire();
     if (!r.has_value()) {
@@ -1072,6 +1277,11 @@ inline void LockGuard::release() noexcept {
 /// Runs fn_a and fn_b concurrently; waits for both; returns both results
 /// (std::pair<RA, RB> when both are non-void, the non-void result when one is void,
 /// or void when both are void). If either throws, the other is cancelled and awaited.
+/// @tparam FnA the first callable type
+/// @tparam FnB the second callable type
+/// @param fn_a the first concurrent body
+/// @param fn_b the second concurrent body
+/// @return both results (see above for the exact shape)
 template <typename FnA, typename FnB> auto both(FnA&& fn_a, FnB&& fn_b) {
   using RA = std::invoke_result_t<std::decay_t<FnA>&>;
   using RB = std::invoke_result_t<std::decay_t<FnB>&>;
@@ -1111,6 +1321,11 @@ template <typename FnA, typename FnB> auto both(FnA&& fn_a, FnB&& fn_b) {
 
 /// Races two fibers returning T; cancels the loser (its pending OperationId is
 /// cancelled and awaited) and returns the winner's result.
+/// @tparam FnA the first callable type
+/// @tparam FnB the second callable type
+/// @param fn_a the first raced body
+/// @param fn_b the second raced body
+/// @return the winner's result
 template <typename FnA, typename FnB>
 auto first(FnA&& fn_a, FnB&& fn_b)
     -> std::common_type_t<std::invoke_result_t<std::decay_t<FnA>&>, std::invoke_result_t<std::decay_t<FnB>&>> {
@@ -1130,6 +1345,10 @@ auto first(FnA&& fn_a, FnB&& fn_b)
 
 /// Races fn against a timer: returns fn's result, or tl::unexpected(Cancelled{})
 /// when the timeout expires first.
+/// @tparam Fn the raced callable type
+/// @param duration the timeout
+/// @param fn the body raced against the timer
+/// @return fn's result, or Cancelled when the timeout expired first
 template <typename Fn>
 auto with_timeout(Timer::Duration duration, Fn&& fn) -> Result<std::invoke_result_t<std::decay_t<Fn>&>> {
   using T = std::invoke_result_t<std::decay_t<Fn>&>;

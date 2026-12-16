@@ -1,4 +1,9 @@
-// UDP ping-pong demo: two UDP sockets on 127.0.0.1 exchange datagrams through a
+// demo_async_udp_pingpong: UDP ping-pong through a single RingEngine, callback edition.
+//
+// Demonstrates: send_to / recv_from datagram operations on one engine, with a window
+// of in-flight datagrams and per-datagram latency measurement.
+//
+// Two UDP sockets on 127.0.0.1 exchange datagrams through a
 // single dojio::RingEngine. Each datagram goes client -> server -> client; the demo
 // reports the round-trip latency distribution.
 //

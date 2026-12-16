@@ -256,6 +256,11 @@ RegisteredMemoryPool::Impl::Impl(std::int32_t ring_fd, std::uint64_t buffer_size
   head_.store(pack_head(0U, static_cast<std::uint16_t>(count_), 0U), std::memory_order_release);
 }
 
+/// Destroys the pool implementation. Invariant: every chunk was returned and no
+/// borrow_with_continuation() waiter is parked (violations terminate, the destructor
+/// being noexcept). Unregisters the fixed buffers, munmaps the backing memory and
+/// closes the duplicated ring fd, in that order (the registration must be dropped before
+/// the mapping it points into is released).
 RegisteredMemoryPool::Impl::~Impl() {
   // Invariant: the pool cannot be destroyed while a RegisteredBuffer is active or a
   // borrow_with_continuation() waiter is still parked. (The destructor is noexcept, so
@@ -285,6 +290,13 @@ RegisteredMemoryPool::Impl::~Impl() {
 #endif
 }
 
+/// Lock-free pop of the free-index stack (optimization: no mutex, no allocation): a
+/// tagged head packs the top index, the available count and a wrap-around tag, so the
+/// CAS loop is ABA-safe without a freelist of its own. InitialLoadOrder is seq_cst when
+/// the caller pairs with release()'s seq_cst publication (the waiter wakeup handshake).
+/// @tparam InitialLoadOrder memory order of the first head_ load
+/// @param index receives the popped chunk index on success
+/// @return true when a chunk was acquired, false when the pool is empty
 template <std::memory_order InitialLoadOrder> bool RegisteredMemoryPool::Impl::acquire(std::uint64_t& index) noexcept {
   std::uint64_t old_head = head_.load(InitialLoadOrder);
   while (true) {
@@ -303,6 +315,12 @@ template <std::memory_order InitialLoadOrder> bool RegisteredMemoryPool::Impl::a
   }
 }
 
+/// Lock-free push of a chunk back onto the free-index stack (optimization: O(1),
+/// thread safe). On Linux the head update is seq_cst and is followed by
+/// notify_one_waiter(), pairing with register_waiter_or_acquire()'s seq_cst
+/// registration so a parked waiter is never left asleep after a release (lost-wakeup
+/// freedom on weakly ordered architectures).
+/// @param index the chunk index to return (must be currently borrowed)
 void RegisteredMemoryPool::Impl::release(std::uint64_t index) noexcept {
   // invariant: the index is valid and the chunk is currently borrowed (returning the
   // same buffer twice is a bug: the free stack would then hold more indices than the
@@ -375,6 +393,13 @@ void RegisteredMemoryPool::Impl::notify_one_waiter() noexcept {
   }
 }
 
+/// Registers a borrow waiter (lazily creating the EFD_SEMAPHORE wake eventfd) and
+/// retries the lock-free acquire: returns Acquired when a chunk was claimed (the
+/// waiter registration is then rolled back), Parked with the event fd when the pool is
+/// still empty, or Error with the errno when the eventfd could not be created.
+/// @param already_active true when the caller already holds an active_waiters_ slot
+/// @param out_index receives the chunk index when the status is Acquired
+/// @return the ParkResult describing the outcome
 RegisteredMemoryPool::ParkResult
 RegisteredMemoryPool::Impl::register_waiter_or_acquire(bool already_active, std::uint64_t& out_index) noexcept {
   std::int32_t err = 0;
@@ -477,6 +502,15 @@ RegisteredMemoryPool::Impl& RegisteredMemoryPool::impl() const noexcept {
   return *impl_;
 }
 
+/// Creates the pool: duplicates the ring fd (close-on-exec), mmap's the backing memory
+/// page-aligned, rounds every chunk up to a cache-line stride, and on Linux registers
+/// the chunks as io_uring fixed buffers (a sandbox/EPERM refusal downgrades the pool to
+/// plain mmap'ed memory instead of failing). Every failure path releases what was
+/// already acquired and reports a DojioError with the captured errno.
+/// @param ring the io_uring instance the fixed buffers are registered on
+/// @param buffer_size size in bytes of each chunk (precondition: > 0)
+/// @param count number of chunks (precondition: > 0 and <= 65535, the 16-bit fixed-buffer index)
+/// @return the pool, or a DojioError (opcode + message) on failure
 tl::expected<RegisteredMemoryPool, DojioError>
 RegisteredMemoryPool::create(detail::IoUring& ring, std::uint64_t buffer_size, std::uint64_t count) {
   enforce_precondition(buffer_size > 0 && count > 0);

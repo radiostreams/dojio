@@ -93,8 +93,11 @@ enum class DirEntryType : std::uint8_t {
 /// readdir_recursive path buffer) and is only valid for the duration of the callback
 /// invocation that received it: copy it if it must outlive the callback.
 struct DirEntry {
+  /// Entry name (last path segment only for readdir, relative path for readdir_recursive).
   std::string_view name;
+  /// Inode number of the entry.
   std::uint64_t inode = 0;
+  /// Kind of the entry (DT_* value).
   DirEntryType type = DirEntryType::Unknown;
 };
 
@@ -125,19 +128,32 @@ struct DirHandleImpl;
 /// Returns the number of bytes held by the bulk (0 at end of directory) or a negated
 /// errno. Implemented in the library (src/dojio/dir.cpp); shared by the asynchronous
 /// ReaddirAction and the synchronous dojio::blocking::readdir path.
+/// @param handle the directory handle whose buffer to fill
+/// @param entries number of records the buffer must hold
+/// @param resource memory resource the buffer is allocated from
+/// @return bytes held by the bulk (0 at end of directory), or negated errno
 std::int32_t fetch_dir_bulk(DirHandle& handle, std::uint64_t entries, std::pmr::memory_resource* resource);
 
 /// getdents64(2) wrapper, implemented in the library (src/dojio/dir.cpp). Returns
 /// the number of bytes read (positive), 0 at end of directory, or a negated errno.
+/// @param fd directory descriptor
+/// @param buffer destination buffer
+/// @param size capacity of the buffer in bytes
+/// @return bytes read (0 at end of directory), or negated errno
 std::int32_t getdents64_fd(FileDescriptor fd, std::byte* buffer, std::uint64_t size);
 
 /// open(2) flags used by opendir (O_RDONLY | O_DIRECTORY | O_CLOEXEC), implemented in
 /// the library so the POSIX <fcntl.h> constants stay out of the public header.
+/// @return the combined open(2) flags for opening a directory
 std::int32_t open_directory_flags();
 
 /// Parses the linux_dirent64 record at buffer[cursor], advances cursor past it and
 /// fills out (name views buffer). Returns false at the end of buffer or on a
 /// malformed record. Implemented in the library.
+/// @param buffer the getdents64 bulk to parse
+/// @param cursor in/out parse offset, advanced past the parsed record
+/// @param out the parsed entry (name views buffer)
+/// @return true when an entry was parsed, false at end of buffer or malformed record
 bool parse_dir_entry(std::span<const std::byte> buffer, std::uint64_t& cursor, struct DirEntry& out);
 
 } // namespace detail
@@ -157,28 +173,39 @@ bool parse_dir_entry(std::span<const std::byte> buffer, std::uint64_t& cursor, s
 /// public header.
 class DirHandle {
 public:
+  /// Default construction: an invalid handle (valid() == false).
   DirHandle();
   /// Adopts an already opened directory descriptor. The handle implementation is
   /// allocated from resource (the global allocator by default); the getdents64 scratch
   /// buffer is allocated later, from the resource passed to readdir.
+  /// @param fd the directory descriptor to adopt
+  /// @param resource memory resource the handle implementation is allocated from
   explicit DirHandle(FileDescriptor fd, std::pmr::memory_resource* resource = std::pmr::new_delete_resource());
+  /// Move transfers the descriptor and the buffered bulk; the source becomes invalid.
   DirHandle(DirHandle&& other) noexcept;
+  /// Move assignment closes the currently held descriptor (if any), then takes over
+  /// other's.
   DirHandle& operator=(DirHandle&& other) noexcept;
   DirHandle(const DirHandle&) = delete;
   DirHandle& operator=(const DirHandle&) = delete;
+  /// Destruction closes the directory descriptor with close(2).
   ~DirHandle();
 
   /// True when the handle wraps a valid (non negative) directory descriptor.
+  /// @return true if the handle owns a directory descriptor
   [[nodiscard]] bool valid() const noexcept;
   /// The wrapped directory descriptor.
+  /// @return the directory fd
   [[nodiscard]] FileDescriptor fd() const noexcept;
   /// True when the last bulk still holds entries that have not been yielded (the entry
   /// at the parse cursor included, so a paused listing reports true).
+  /// @return true when unparsed entries remain in the current bulk
   [[nodiscard]] bool has_pending_entries() const noexcept;
 
   /// Parses the next entry from the unparsed tail of the last getdents64 bulk (no
   /// syscall, no filtering). Returns std::nullopt when the tail is exhausted.
   /// Used by effio::DirStream to drain a buffered bulk without suspending.
+  /// @return the next pending entry, or std::nullopt when the bulk tail is exhausted
   [[nodiscard]] DirEntryOpt parse_next_pending() {
     DirEntry entry{};
     std::uint64_t cursor = this->cursor();
@@ -197,20 +224,27 @@ private:
   /// Allocates (or reuses) the getdents64 buffer for a bulk of up to `entries`
   /// records. Keeps the pending tail when one is present, so a paused listing
   /// resumes exactly where it stopped.
+  /// @param entries number of records the buffer must hold
+  /// @param resource memory resource the buffer is allocated from
   void reserve_buffer(std::uint64_t entries, std::pmr::memory_resource* resource);
 
   /// One readdir step: hands the pending bytes back when the current bulk is not
   /// exhausted, otherwise runs getdents64(2) into the buffer. Returns the number of
   /// bytes available (positive), 0 at end of directory, or a negated errno.
+  /// @return bytes available (0 at end of directory), or negated errno
   std::int32_t execute_readdir();
 
   /// Parse offset inside the current bulk.
+  /// @return the current parse offset
   [[nodiscard]] std::uint64_t cursor() const noexcept;
   /// Moves the parse offset (used to commit an accepted entry).
+  /// @param cursor the new parse offset
   void set_cursor(std::uint64_t cursor) noexcept;
   /// Number of valid bytes in the current bulk (0 at end of directory).
+  /// @return the filled byte count of the current bulk
   [[nodiscard]] std::uint64_t filled() const noexcept;
   /// View of the bytes filled by the last getdents64(2) call.
+  /// @return a span over the filled bytes of the current bulk
   [[nodiscard]] std::span<const std::byte> filled_span() const noexcept;
 
   BoxPtr<detail::DirHandleImpl> impl_;
@@ -227,8 +261,13 @@ struct OpenDirOp {
 };
 
 /// Constructs an OpenDirOp opening path relative to the current working directory.
+/// @param path path of the directory to open, relative to the cwd
+/// @return the OpenDirOp ready to submit
 inline OpenDirOp opendir(std::pmr::string path);
 /// Constructs an OpenDirOp opening path relative to dirfd (openat(2) semantics).
+/// @param parent directory fd the path is relative to (AT_FDCWD for the cwd)
+/// @param path path of the directory to open
+/// @return the OpenDirOp ready to submit
 inline OpenDirOp opendir(FileDescriptor parent, std::pmr::string path);
 
 /// A directory entry yielded by readdir.
@@ -265,6 +304,10 @@ struct ReadDirOp {
 };
 
 /// Constructs a ReadDirOp from an existing DirHandle (moved in).
+/// @param handle the directory handle to list (moved into the operation)
+/// @param options listing options (bulk size, dot entries); precondition: bulk_size > 0
+/// @param resource memory resource the getdents64 buffer is allocated from
+/// @return the ReadDirOp ready to submit
 inline ReadDirOp readdir(DirHandle handle, ReaddirOptions options = {},
                          std::pmr::memory_resource* resource = std::pmr::new_delete_resource());
 
@@ -288,9 +331,13 @@ namespace detail {
 /// Single-shot action backing opendir: openat(2) with O_DIRECTORY.
 template <typename Callback> class OpenDirAction final : public ActionBase {
 public:
+  /// @param id the OperationId of the action
+  /// @param op the opendir operation to own
+  /// @param callback the completion handler
   OpenDirAction(OperationId id, OpenDirOp op, Callback callback)
       : ActionBase(id, false), op_(std::move(op)), callback_(std::move(callback)) {}
 
+  /// @param out the SQE mirror to fill
   void fill(Sqe& out) override {
     out.opcode = static_cast<std::uint8_t>(IoOp::OpenAt);
     out.fd = op_.parent.value();
@@ -299,6 +346,8 @@ public:
     out.len = 0;
   }
 
+  /// @param engine the RingEngine owning this action
+  /// @param res the raw CQE result
   void complete(RingEngine& engine, std::int32_t res) override {
     if (res < 0) {
       callback_(engine, OpenDirOp::result(tl::unexpected(IoError{res})));
@@ -328,19 +377,29 @@ private:
 /// progress in between.
 template <typename Callback> class ReaddirAction final : public ActionBase {
 public:
+  /// @param id the OperationId of the action
+  /// @param op the readdir operation to own (its DirHandle is moved in)
+  /// @param callback the per-entry completion handler
   ReaddirAction(OperationId id, ReadDirOp op, Callback callback)
       : ActionBase(id, false), op_(std::move(op)), callback_(std::move(callback)) {
     op_.handle.reserve_buffer(op_.options.bulk_size, op_.resource);
   }
 
+  /// @return true (readdir always runs inline)
   [[nodiscard]] bool is_inline() const override { return true; }
 
+  /// @return bytes fetched by the getdents64 bulk (0 at end of directory), or negated errno
   std::int32_t execute_inline() override {
     return detail::fetch_dir_bulk(op_.handle, op_.options.bulk_size, op_.resource);
   }
 
+  /// @param out unused (readdir is inline)
   void fill(Sqe&) override { unreachable(); }
 
+  /// Enumerates the whole current bulk: invokes the callback once per entry (committing
+  /// the parse cursor only for accepted entries, so Stop / move-out pauses on the current
+  /// entry), reports end-of-directory once, and resubmits a fresh readdir for the next
+  /// bulk so other I/O progresses in between.
   void complete(RingEngine& engine, std::int32_t res) override {
     if (res == -ECANCELED) {
       callback_(engine, ReadDirOp::result(tl::unexpected(Cancelled{})));
@@ -391,6 +450,8 @@ private:
 
 } // namespace detail
 
+/// @param path path of the directory to open, relative to the cwd
+/// @return the OpenDirOp ready to submit
 inline OpenDirOp opendir(std::pmr::string path) {
   OpenDirOp op;
   op.parent = FileDescriptor{k_at_fdcwd};
@@ -399,6 +460,9 @@ inline OpenDirOp opendir(std::pmr::string path) {
   return op;
 }
 
+/// @param parent directory fd the path is relative to
+/// @param path path of the directory to open
+/// @return the OpenDirOp ready to submit
 inline OpenDirOp opendir(FileDescriptor parent, std::pmr::string path) {
   OpenDirOp op;
   op.parent = parent;
@@ -407,6 +471,10 @@ inline OpenDirOp opendir(FileDescriptor parent, std::pmr::string path) {
   return op;
 }
 
+/// @param handle the directory handle to list (moved in)
+/// @param options listing options; precondition: bulk_size > 0
+/// @param resource memory resource for the getdents64 buffer
+/// @return the ReadDirOp ready to submit
 inline ReadDirOp readdir(DirHandle handle, ReaddirOptions options, std::pmr::memory_resource* resource) {
   enforce_precondition(options.bulk_size > 0);
   ReadDirOp op;
@@ -418,12 +486,20 @@ inline ReadDirOp readdir(DirHandle handle, ReaddirOptions options, std::pmr::mem
 
 // Out-of-line definitions of the RingEngine directory submit overloads declared in
 // <dojio/ring_engine.hpp>. They live here because they need the directory actions.
+/// @tparam Callback invocable as callback(RingEngine&, OpenDirOp::result)
+/// @param op the opendir operation to submit
+/// @param callback completion handler receiving the DirHandle or an ErrorCode
+/// @return the OperationId of the submitted action
 template <typename Callback> OperationId RingEngine::submit(OpenDirOp op, Callback callback) {
   static_assert(std::is_invocable_v<Callback&, RingEngine&, typename OpenDirOp::result>,
                 "callback must be invocable as callback(RingEngine&, OpenDirOp::result)");
   return emplace_action<detail::OpenDirAction<Callback>>(std::move(op), std::move(callback));
 }
 
+/// @tparam Callback invocable as callback(RingEngine&, ReadDirOp::result) returning OperationAction
+/// @param op the readdir operation to submit
+/// @param callback invoked once per entry
+/// @return the OperationId of the submitted action
 template <typename Callback> OperationId RingEngine::submit(ReadDirOp op, Callback callback) {
   static_assert(std::is_invocable_r_v<OperationAction, Callback&, RingEngine&, typename ReadDirOp::result>,
                 "readdir callback must return OperationAction as callback(RingEngine&, ReadDirOp::result)");
@@ -454,14 +530,20 @@ struct RecursiveDirAccess;
 /// detail::RecursiveDirHandleImpl.
 class RecursiveDirHandle {
 public:
+  /// Default construction: an invalid handle (valid() == false).
   RecursiveDirHandle();
+  /// Move transfers the walk state; the source becomes invalid.
   RecursiveDirHandle(RecursiveDirHandle&& other) noexcept;
+  /// Move assignment drops the current walk state, then takes over other's.
   RecursiveDirHandle& operator=(RecursiveDirHandle&& other) noexcept;
   RecursiveDirHandle(const RecursiveDirHandle&) = delete;
   RecursiveDirHandle& operator=(const RecursiveDirHandle&) = delete;
+  /// Destruction releases the walk state (the in-flight operations keep it alive
+  /// through their own SharedValue reference).
   ~RecursiveDirHandle();
 
   /// True when the handle carries a live walk state (false once moved from).
+  /// @return true when the handle is valid
   [[nodiscard]] bool valid() const noexcept;
 
 private:
@@ -484,6 +566,10 @@ public:
   RecursiveCallbackBase& operator=(const RecursiveCallbackBase&) = delete;
   virtual ~RecursiveCallbackBase() = default;
 
+  /// @param engine the ring the walk runs on
+  /// @param result the entry being delivered (or an error, or std::nullopt at the end)
+  /// @param handle the live walk handle (may be moved out to pause)
+  /// @return Continue to keep walking, Stop to end the walk
   virtual OperationAction invoke(RingEngine& engine, Result<DirRecursiveEntryOpt> result,
                                  RecursiveDirHandle& handle) = 0;
 };
@@ -492,6 +578,10 @@ template <typename Callback> class RecursiveCallbackModel final : public Recursi
 public:
   explicit RecursiveCallbackModel(Callback callback) : callback_(std::move(callback)) {}
 
+  /// @param engine the ring the walk runs on
+  /// @param result the entry being delivered
+  /// @param handle the live walk handle
+  /// @return whatever the stored callback returns
   OperationAction invoke(RingEngine& engine, Result<DirRecursiveEntryOpt> result, RecursiveDirHandle& handle) override {
     return callback_(engine, std::move(result), handle);
   }
@@ -502,6 +592,12 @@ private:
 
 /// Starts (or resumes) a recursive walk. Takes ownership of the type-erased callback.
 /// Implemented in the library (src/dojio/dir.cpp), where the walk state and driver live.
+/// @param engine the ring the walk runs on
+/// @param start the open point (a DirHandle) or a paused walk (a RecursiveDirHandle)
+/// @param options walk options (readdir options, follow_symlinks, max_depth)
+/// @param resource memory resource backing the walk state
+/// @param callback the type-erased user callback
+/// @return the OperationId of the first submitted operation
 OperationId readdir_recursive_start(RingEngine& engine, std::variant<DirHandle, RecursiveDirHandle> start,
                                     ReaddirRecursiveOptions options, std::pmr::memory_resource* resource,
                                     BoxPtr<RecursiveCallbackBase> callback);
@@ -525,6 +621,15 @@ OperationId readdir_recursive_start(RingEngine& engine, std::variant<DirHandle, 
 /// identifies the first submitted operation, or k_invalid_operation_id when resuming
 /// reached a synchronous end; the walk resubmits its operations, so it is driven by
 /// engine.process() until the callback receives std::nullopt.
+/// @tparam Callback invocable as callback(RingEngine&, Result<DirRecursiveEntryOpt>, RecursiveDirHandle&)
+/// returning OperationAction
+/// @param engine the ring the walk runs on
+/// @param start the open point (a DirHandle) or a paused walk (a RecursiveDirHandle)
+/// @param options walk options (readdir options, follow_symlinks, max_depth)
+/// @param resource memory resource backing the walk state and the callback model
+/// @param callback invoked once per entry (and once with std::nullopt at the end)
+/// @return the OperationId of the first submitted operation, or k_invalid_operation_id
+/// when resuming reached a synchronous end
 template <typename Callback>
 OperationId readdir_recursive(RingEngine& engine, std::variant<DirHandle, RecursiveDirHandle> start,
                               ReaddirRecursiveOptions options, std::pmr::memory_resource* resource, Callback callback) {

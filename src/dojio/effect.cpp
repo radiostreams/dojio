@@ -119,6 +119,10 @@ void check_pending_unwind() {
   }
 }
 
+/// Entry trampoline of every fresh segment (asm EntryFn; never returns).
+/// Runs the segment's body on its new guarded stack, classifies the outcome
+/// (Returned / Unwound / Threw) into yield_status, then performs the final one-way
+/// switch back to the caller (handler loop).
 void segment_entry_trampoline(context::Transfer incoming) noexcept {
   auto* seg = static_cast<FiberSegment*>(incoming.data);
   seg->caller_ctx = incoming.from;

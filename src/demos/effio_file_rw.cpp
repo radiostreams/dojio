@@ -1,4 +1,8 @@
-// Serial vs concurrent file-write demo, effio edition.
+// demo_effio_file_rw: serial vs concurrent file-write demo, effio edition.
+//
+// Demonstrates: direct-style (stackful) asynchronous I/O — 40 fibers each running plain
+// sequential open -> pwrite -> fsync -> close code on one FiberScheduler, with no
+// nested callbacks, versus the same workload with blocking POSIX calls.
 //
 // Creates <base>/test_demo_file_rw/serial/ with 40 files of 16 MiB using classical
 // blocking POSIX open/write/fsync/close, one file after another. Then creates

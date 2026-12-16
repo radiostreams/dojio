@@ -66,6 +66,9 @@ inline constexpr std::int32_t k_mkdir_recursive_dir_check_flags = static_cast<st
 
 /// Strips the trailing '/' of a directory path, keeping the root "/" intact. The
 /// result is allocated from resource.
+/// @param path the path to normalize
+/// @param resource memory resource the result is allocated from
+/// @return path without trailing slashes ("/" stays "/")
 inline std::pmr::string normalize_dir_path(std::string_view path, std::pmr::memory_resource* resource) {
   std::pmr::string normalized{path, resource};
   while (normalized.size() > 1 && normalized.back() == '/') {
@@ -77,6 +80,9 @@ inline std::pmr::string normalize_dir_path(std::string_view path, std::pmr::memo
 /// Lexical parent of an already normalized path: "" when the path is a single
 /// relative component (its parent is the current directory) and "/" for a top-level
 /// absolute component. The result is allocated from resource.
+/// @param path the normalized path whose parent is wanted
+/// @param resource memory resource the result is allocated from
+/// @return the lexical parent of path ("" or "/" in the boundary cases)
 inline std::pmr::string parent_dir_path(std::string_view path, std::pmr::memory_resource* resource) {
   if (path.size() <= 1) {
     return std::pmr::string{resource};
@@ -95,6 +101,9 @@ inline std::pmr::string parent_dir_path(std::string_view path, std::pmr::memory_
 /// excluding the base (the root "/" or the implicit current directory), mirroring
 /// Path::ancestors() with its terminator dropped. path must already be normalized;
 /// every stored string is allocated from resource.
+/// @param path the normalized path to decompose
+/// @param resource memory resource the result and its strings are allocated from
+/// @return the candidate directories of path, deepest first
 inline std::pmr::vector<std::pmr::string> dir_ancestors(std::pmr::string path, std::pmr::memory_resource* resource) {
   std::pmr::vector<std::pmr::string> ancestors{resource};
   std::pmr::string current = std::move(path);
@@ -123,6 +132,10 @@ template <typename Callback> struct MkdirRecursiveState {
 };
 
 /// Reports the final outcome of a mkdir_recursive() chain.
+/// @tparam Callback the user callback type stored in the state
+/// @param engine the ring the operation ran on
+/// @param state the shared chain state holding the callback
+/// @param result the final outcome to deliver to the callback
 template <typename Callback>
 void mkdir_recursive_finish(RingEngine& engine, const SharedValue<MkdirRecursiveState<Callback>>& state,
                             Result<void> result) {
@@ -136,6 +149,11 @@ void mkdir_recursive_create_next(RingEngine& engine, SharedValue<MkdirRecursiveS
 /// opening it with O_DIRECTORY (an atomic kernel check), then closes the descriptor
 /// and resumes the chain. A non-directory entry fails the whole operation with the
 /// original EEXIST.
+/// @tparam Callback the user callback type stored in the state
+/// @param engine the ring to submit the check operations to
+/// @param state the shared chain state
+/// @param path the existing entry to confirm as a directory
+/// @param mkdir_error the original EEXIST error to report if the check fails
 template <typename Callback>
 void mkdir_recursive_check_dir(RingEngine& engine, SharedValue<MkdirRecursiveState<Callback>> state,
                                std::pmr::string path, ErrorCode mkdir_error) {
@@ -154,6 +172,9 @@ void mkdir_recursive_check_dir(RingEngine& engine, SharedValue<MkdirRecursiveSta
 
 /// Creates the collected missing directories, shallowest first. A concurrent creator
 /// that won the race (EEXIST) is accepted when it produced a directory.
+/// @tparam Callback the user callback type stored in the state
+/// @param engine the ring to submit the mkdir_at operations to
+/// @param state the shared chain state holding the uncreated list
 template <typename Callback>
 void mkdir_recursive_create_next(RingEngine& engine, SharedValue<MkdirRecursiveState<Callback>> state) {
   if (state->create_index == 0) {
@@ -185,6 +206,9 @@ void mkdir_recursive_create_next(RingEngine& engine, SharedValue<MkdirRecursiveS
 ///  - EEXIST is only accepted after confirming the entry is a directory;
 ///  - any other error (e.g. EACCES, ENOTDIR) fails immediately, so the error is not
 ///    masked by a spurious directory check.
+/// @tparam Callback the user callback type stored in the state
+/// @param engine the ring to submit the probing mkdir_at operations to
+/// @param state the shared chain state holding the ancestor list
 template <typename Callback>
 void mkdir_recursive_descend(RingEngine& engine, SharedValue<MkdirRecursiveState<Callback>> state) {
   if (state->index >= state->ancestors.size()) {
@@ -265,6 +289,14 @@ void mkdir_recursive_descend(RingEngine& engine, SharedValue<MkdirRecursiveState
 /// Example:
 ///   dojio::mkdir_recursive(engine, "/tmp/dojio/a/b/c", 0755,
 ///                          [](dojio::RingEngine&, dojio::Result<void> r) { ... });
+/// @tparam Callback invocable as callback(RingEngine&, Result<void>)
+/// @param engine the ring the chained mkdir_at / open_at operations run on
+/// @param dirfd directory fd the path is relative to (AT_FDCWD for the cwd)
+/// @param path the directory path to create recursively
+/// @param mode permission bits of every created directory
+/// @param callback invoked exactly once with the final Result<void>
+/// @param resource pmr resource backing every string/vector of the chain; must
+/// outlive the operation
 template <typename Callback>
 void mkdir_recursive(RingEngine& engine, FileDescriptor dirfd, std::string_view path, std::uint32_t mode,
                      Callback callback, std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
@@ -291,6 +323,12 @@ void mkdir_recursive(RingEngine& engine, FileDescriptor dirfd, std::string_view 
 /// Recursively creates path relative to the current working directory (mkdir(2)
 /// semantics); see the FileDescriptor overload for the mkdirat(2) semantics and the
 /// memory resource contract.
+/// @tparam Callback invocable as callback(RingEngine&, Result<void>)
+/// @param engine the ring the chained operations run on
+/// @param path the directory path to create recursively, relative to the cwd
+/// @param mode permission bits of every created directory
+/// @param callback invoked exactly once with the final Result<void>
+/// @param resource pmr resource backing the chain; must outlive the operation
 template <typename Callback>
 void mkdir_recursive(RingEngine& engine, std::string_view path, std::uint32_t mode, Callback callback,
                      std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {

@@ -80,42 +80,151 @@ struct RecvFromInternalResult {
 
 // --- File operations -------------------------------------------------------
 
+/// Blocking openat(2) wrapper.
+/// @param dirfd directory fd the path is relative to (or AT_FDCWD semantics via FileDescriptor)
+/// @param path path of the file to open
+/// @param flags open(2) flags (O_RDONLY, O_WRONLY, O_CREAT, ...)
+/// @param mode permission bits used when O_CREAT is set
+/// @return OpenAtResult holding the new FileDescriptor, or an ErrorCode (negated errno)
 [[nodiscard]] Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
                                                     std::uint32_t mode);
+/// Blocking mkdirat(2) wrapper.
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the directory to create
+/// @param mode permission bits of the new directory
+/// @return void on success, or an ErrorCode (negated errno, e.g. -EEXIST)
 [[nodiscard]] Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, std::uint32_t mode);
+/// Blocking unlinkat(2) wrapper (unlink or rmdir depending on flags).
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the entry to remove
+/// @param flags unlinkat(2) flags (0 for a file, AT_REMOVEDIR for a directory)
+/// @return void on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, std::uint32_t flags);
+/// Blocking rmdir wrapper (unlinkat with AT_REMOVEDIR).
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the directory to remove
+/// @return void on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<void> rmdir_at_internal(FileDescriptor dirfd, std::string path);
-/// Returns the number of bytes read, or the mapped I/O code (Option A: the caller
-/// rebuilds the typed ReadResult<Buffer>).
+/// Blocking read(2) wrapper.
+/// @param fd file descriptor to read from
+/// @param buffer writable view of the destination buffer
+/// @return the number of bytes read, or an ErrorCode (negated errno); the caller
+/// rebuilds the typed ReadResult<Buffer>
 [[nodiscard]] Result<std::uint64_t> read_internal(FileDescriptor fd, MutableBufferView buffer);
+/// Blocking pread(2) wrapper.
+/// @param fd file descriptor to read from
+/// @param buffer writable view of the destination buffer
+/// @param offset absolute file offset to read from
+/// @return the number of bytes read, or an ErrorCode (negated errno)
 [[nodiscard]] Result<std::uint64_t> pread_internal(FileDescriptor fd, MutableBufferView buffer, std::uint64_t offset);
+/// Blocking write(2) wrapper.
+/// @param fd file descriptor to write to
+/// @param buffer view of the bytes to write
+/// @return the number of bytes written, or an ErrorCode (negated errno)
 [[nodiscard]] Result<std::uint64_t> write_internal(FileDescriptor fd, ConstBufferView buffer);
+/// Blocking pwrite(2) wrapper.
+/// @param fd file descriptor to write to
+/// @param buffer view of the bytes to write
+/// @param offset absolute file offset to write to
+/// @return the number of bytes written, or an ErrorCode (negated errno)
 [[nodiscard]] Result<std::uint64_t> pwrite_internal(FileDescriptor fd, ConstBufferView buffer, std::uint64_t offset);
+/// Blocking ftruncate(2) wrapper.
+/// @param fd file descriptor to truncate
+/// @param length new length of the file in bytes
+/// @return FtruncateResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<FtruncateResult> ftruncate_internal(FileDescriptor fd, std::uint64_t length);
+/// Blocking fstat(2) wrapper.
+/// @param fd file descriptor to stat
+/// @return FstatResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<FstatResult> fstat_internal(FileDescriptor fd);
+/// Blocking fsync(2)/fdatasync(2) wrapper.
+/// @param fd file descriptor to synchronize
+/// @param use_datasync true to issue fdatasync(2) instead of fsync(2)
+/// @return FsyncResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<FsyncResult> fsync_internal(FileDescriptor fd, bool use_datasync);
+/// Blocking pipe(2) wrapper.
+/// @param flags pipe2(2) flags (e.g. O_CLOEXEC)
+/// @return PipeResult holding the read and write ends, or an ErrorCode (negated errno)
 [[nodiscard]] Result<PipeResult> pipe_internal(std::int32_t flags);
+/// Blocking close(2) wrapper.
+/// @param fd file descriptor to close
+/// @return CloseResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<CloseResult> close_internal(FileDescriptor fd);
 
 // --- Socket operations -----------------------------------------------------
 
+/// Blocking listen(2) wrapper.
+/// @param fd listening socket
+/// @param backlog maximum length of the pending connection queue
+/// @return ListenResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<ListenResult> listen_internal(FileDescriptor fd, std::int32_t backlog);
+/// Blocking accept4(2) wrapper.
+/// @param fd listening socket
+/// @param flags accept4(2) flags (e.g. SOCK_CLOEXEC)
+/// @return AcceptResult holding the new connection fd, or an ErrorCode (negated errno)
 [[nodiscard]] Result<AcceptResult> accept_internal(FileDescriptor fd, std::int32_t flags);
+/// Blocking bind(2) wrapper for an IPv4 endpoint.
+/// @param fd socket to bind
+/// @param endpoint IPv4 address and port to bind to
+/// @return BindResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<BindResult> bind_internal(FileDescriptor fd, Ipv4Endpoint endpoint);
+/// Blocking bind(2) wrapper for an IPv6 endpoint.
+/// @param fd socket to bind
+/// @param endpoint IPv6 address and port to bind to
+/// @return BindResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<BindResult> bind_internal(FileDescriptor fd, Ipv6Endpoint endpoint);
+/// Blocking connect(2) wrapper for an IPv4 endpoint.
+/// @param fd socket to connect
+/// @param endpoint IPv4 address and port of the peer
+/// @return ConnectResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<ConnectResult> connect_internal(FileDescriptor fd, Ipv4Endpoint endpoint);
+/// Blocking connect(2) wrapper for an IPv6 endpoint.
+/// @param fd socket to connect
+/// @param endpoint IPv6 address and port of the peer
+/// @return ConnectResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<ConnectResult> connect_internal(FileDescriptor fd, Ipv6Endpoint endpoint);
+/// Blocking send(2) wrapper on a connected socket.
+/// @param fd connected socket
+/// @param buffer view of the bytes to send
+/// @param flags send(2) flags
+/// @return the number of bytes sent, or an ErrorCode (negated errno)
 [[nodiscard]] Result<std::uint64_t> send_internal(FileDescriptor fd, ConstBufferView buffer, std::int32_t flags);
+/// Blocking recv(2) wrapper on a connected socket.
+/// @param fd connected socket
+/// @param buffer writable view of the destination buffer
+/// @param flags recv(2) flags
+/// @return the number of bytes received, or an ErrorCode (negated errno)
 [[nodiscard]] Result<std::uint64_t> recv_internal(FileDescriptor fd, MutableBufferView buffer, std::int32_t flags);
+/// Blocking sendto(2) wrapper on a datagram socket.
+/// @param fd datagram socket
+/// @param buffer view of the bytes to send
+/// @param peer destination endpoint
+/// @param flags sendto(2) flags
+/// @return the number of bytes sent, or an ErrorCode (negated errno)
 [[nodiscard]] Result<std::uint64_t> send_to_internal(FileDescriptor fd, ConstBufferView buffer, IpEndpoint peer,
                                                      std::int32_t flags);
+/// Blocking recvfrom(2) wrapper on a datagram socket.
+/// @param fd datagram socket
+/// @param buffer writable view of the destination buffer
+/// @param flags recvfrom(2) flags
+/// @return the received byte count and the peer endpoint, or an ErrorCode (negated errno)
 [[nodiscard]] Result<RecvFromInternalResult> recv_from_internal(FileDescriptor fd, MutableBufferView buffer,
                                                                 std::int32_t flags);
 
 // --- Directory operations (Linux) ------------------------------------------
 
 #if defined(__linux__)
+/// Blocking opendir wrapper (opens the directory for reading).
+/// @param parent directory fd the path is relative to
+/// @param path path of the directory to open
+/// @return DirHandle on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<DirHandle> opendir_internal(FileDescriptor parent, std::pmr::string path);
+/// Blocking getdents64-based readdir step.
+/// @param handle handle returned by opendir_internal
+/// @param options which entry fields to fill
+/// @param resource memory resource used to allocate the returned entry name
+/// @return the next ReaddirEntry, or an ErrorCode (negated errno); end of directory
+/// is reported as a ReaddirEntry with an empty name
 [[nodiscard]] Result<ReaddirEntry> readdir_internal(DirHandle& handle, ReaddirOptions options,
                                                     std::pmr::memory_resource* resource);
 #endif

@@ -74,13 +74,17 @@ namespace detail {
 /// Creates the eventfd the limiter waiters park on: EFD_CLOEXEC | EFD_SEMAPHORE, so
 /// every read consumes exactly one notification. Returns the descriptor, or a negative
 /// value on failure.
+/// @return the new eventfd descriptor, or a negative errno-style value on failure
 [[nodiscard]] std::int32_t create_limiter_eventfd();
 /// Writes count notification tokens into the eventfd in a single write(2). A failed
 /// write would strand a claimed waiter, so it is enforced (a loud termination) rather
 /// than silently dropped; the function is noexcept so the enforcement can never throw
 /// out of a ring callback.
+/// @param fd eventfd created by create_limiter_eventfd()
+/// @param count number of tokens to write
 void notify_limiter_eventfd(std::int32_t fd, std::uint64_t count) noexcept;
 /// Closes an eventfd created by create_limiter_eventfd().
+/// @param fd the eventfd to close
 void close_limiter_eventfd(std::int32_t fd);
 
 /// Number of bytes of the eventfd counter read by the parked waiters (a single
@@ -130,6 +134,9 @@ struct LimiterState {
 /// returns false when the counter already sits on the bound and the operation must park.
 /// The counter is atomic, but the state is only touched from the owning engine thread
 /// for now.
+/// @param state the shared limiter state
+/// @param increment true to increment, false to decrement
+/// @return true when the change was applied, false when the bound blocked it
 [[nodiscard]] inline bool limiter_try_change(LimiterState& state, bool increment) noexcept {
   for (;;) {
     std::int64_t current = state.value.load(std::memory_order_acquire);
@@ -179,6 +186,8 @@ template <typename Callback> struct LimiterWaiter {
 /// Removes the wakeup registration of a waiter whose trigger failed without consuming a
 /// token (read error, cancellation, submit failure). Precondition: the handle is not
 /// empty.
+/// @tparam Callback the callback type stored in the waiter
+/// @param waiter the waiter whose registration to roll back
 template <typename Callback> void rollback_waiter(const SharedValue<LimiterWaiter<Callback>>& waiter) noexcept {
   LimiterState& state = *waiter->state_;
   if (waiter->increment) {
@@ -198,6 +207,9 @@ template <typename Callback> void park_waiter(RingEngine& engine, SharedValue<Li
 /// Registers the eventfd trigger of a parked waiter. Rolls the registration back and
 /// drops the waiter if the RingEngine refuses the submission, so that no exception ever
 /// escapes a ring callback.
+/// @tparam Callback the callback type stored in the waiter
+/// @param engine the ring to submit the eventfd read to
+/// @param waiter the parked waiter to arm
 template <typename Callback>
 void submit_waiter_trigger(RingEngine& engine, SharedValue<LimiterWaiter<Callback>> waiter) {
   const std::int32_t event_fd = waiter->state_->wake_event;
@@ -218,6 +230,9 @@ void submit_waiter_trigger(RingEngine& engine, SharedValue<LimiterWaiter<Callbac
 /// Drives a parked waiter: performs the change when the bound now allows it (the
 /// callback ran when this returns true), reparking it otherwise. A waiter woken after
 /// close() is dropped without invoking its callback.
+/// @tparam Callback the callback type stored in the waiter
+/// @param engine the ring the waiter was parked on
+/// @param waiter the woken waiter to drive
 template <typename Callback> void drive_waiter(RingEngine& engine, SharedValue<LimiterWaiter<Callback>> waiter) {
   if (waiter->state_->closed) {
     return;
@@ -230,6 +245,9 @@ template <typename Callback> void drive_waiter(RingEngine& engine, SharedValue<L
 }
 
 /// Registers waiter and arms its eventfd trigger.
+/// @tparam Callback the callback type stored in the waiter
+/// @param engine the ring to park the waiter on
+/// @param waiter the waiter to register and arm
 template <typename Callback> void park_waiter(RingEngine& engine, SharedValue<LimiterWaiter<Callback>> waiter) {
   LimiterState& state = *waiter->state_;
   if (waiter->increment) {
@@ -242,6 +260,12 @@ template <typename Callback> void park_waiter(RingEngine& engine, SharedValue<Li
 
 /// Runs the change inline when the bound allows it, invoking the callback on the stack
 /// without allocating. Returns false when the operation must park instead.
+/// @tparam Callback invocable as callback(RingEngine&)
+/// @param engine the ring the callback receives
+/// @param state the shared limiter state
+/// @param increment true to increment, false to decrement
+/// @param callback invoked inline on success
+/// @return true when the change was applied and the callback ran, false to park
 template <typename Callback>
 [[nodiscard]] bool limiter_try_inline(RingEngine& engine, LimiterState& state, bool increment, Callback& callback) {
   if (!limiter_try_change(state, increment)) {
@@ -278,6 +302,9 @@ public:
   /// While the counter is below max the increment is performed inline and the callback
   /// runs before this function returns; otherwise the callback is deferred and runs
   /// from RingEngine::process() / poll() once a decrement frees a slot.
+  /// @tparam Callback invocable as callback(RingEngine&)
+  /// @param engine the ring owning the limiter
+  /// @param callback invoked once the increment has been applied
   template <typename Callback> void increment_and_do(RingEngine& engine, Callback&& callback) {
     if (!state_ || state_->closed) {
       return;
@@ -296,6 +323,9 @@ public:
   /// While the counter is above min the decrement is performed inline and the callback
   /// runs before this function returns; otherwise the callback is deferred and runs
   /// from RingEngine::process() / poll() once an increment frees a slot.
+  /// @tparam Callback invocable as callback(RingEngine&)
+  /// @param engine the ring owning the limiter
+  /// @param callback invoked once the decrement has been applied
   template <typename Callback> void decrement_and_do(RingEngine& engine, Callback&& callback) {
     if (!state_ || state_->closed) {
       return;
@@ -330,9 +360,11 @@ public:
   }
 
   /// True once close() was called; a moved-from handle reports true.
+  /// @return true when the limiter is closed or the handle is empty
   [[nodiscard]] bool closed() const noexcept { return !state_ || state_->closed; }
 
   /// Current value of the counter, 0 when the handle is empty (moved-from).
+  /// @return the current counter value
   [[nodiscard]] std::int64_t value() const noexcept {
     return state_ ? state_->value.load(std::memory_order_relaxed) : 0;
   }
@@ -348,6 +380,10 @@ private:
 /// Creates a limiter whose counter is bounded to [min, max] (min <= max, enforced) and
 /// starts at min. resource is the std::pmr memory resource backing the shared state and
 /// the parked continuation states.
+/// @param min inclusive lower bound of the counter (initial value)
+/// @param max inclusive upper bound of the counter
+/// @param resource pmr resource backing the shared state (must not be null)
+/// @return the new Limiter handle
 [[nodiscard]] inline Limiter create_limiter(std::int64_t min = 0, std::int64_t max = 1024,
                                             std::pmr::memory_resource* resource = std::pmr::new_delete_resource()) {
   enforce_precondition(resource != nullptr);

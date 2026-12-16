@@ -76,6 +76,7 @@ public:
   using id_type = Id;
   static constexpr Id k_invalid_id{0};
 
+  /// @param initial_capacity optional capacity reservation for the slot vector (0 = none)
   explicit SlotTable(std::uint32_t initial_capacity = 0) {
     if (initial_capacity > 0) {
       slots_.reserve(static_cast<std::size_t>(initial_capacity));
@@ -90,6 +91,7 @@ public:
   /// immediately so it cannot be handed out twice.
   ///
   /// Precondition: the table has not reached its maximum size (2^44 slots).
+  /// @return the Id of the reserved slot (packed index + generation)
   [[nodiscard]] Id reserve_id() {
     std::uint64_t index = 0;
     if (free_head_ == k_no_free) {
@@ -108,6 +110,8 @@ public:
   }
 
   /// Stores value in the slot previously reserved with reserve_id().
+  /// @param id the Id returned by reserve_id() for this slot
+  /// @param value the value to move into the slot
   void assign(Id id, T value) {
     const std::optional<std::size_t> index = index_for(id);
     enforce_invariant(index.has_value() && !slots_[*index].value.has_value());
@@ -115,6 +119,8 @@ public:
   }
 
   /// Inserts value in a fresh slot and returns its Id.
+  /// @param value the value to store
+  /// @return the Id of the new slot
   [[nodiscard]] Id insert(T value) {
     const Id id = reserve_id();
     assign(id, std::move(value));
@@ -123,6 +129,10 @@ public:
 
   /// Invokes fn with the value stored in id and returns true. Returns false without
   /// invoking fn when id is stale, reserved or unassigned.
+  /// @tparam Fn callable invoked as fn(T&) on the stored value
+  /// @param id the Id to look up
+  /// @param fn callable invoked with a mutable reference to the stored value
+  /// @return true when id is live and fn was invoked, false otherwise
   template <typename Fn> bool visit(Id id, Fn&& fn) {
     const std::optional<std::size_t> index = index_for(id);
     if (!index.has_value() || !slots_[*index].value.has_value()) {
@@ -134,6 +144,10 @@ public:
 
   /// Invokes fn with the value stored in id and returns true. Returns false without
   /// invoking fn when id is stale, reserved or unassigned.
+  /// @tparam Fn callable invoked as fn(const T&) on the stored value
+  /// @param id the Id to look up
+  /// @param fn callable invoked with a const reference to the stored value
+  /// @return true when id is live and fn was invoked, false otherwise
   template <typename Fn> bool visit(Id id, Fn&& fn) const {
     const std::optional<std::size_t> index = index_for(id);
     if (!index.has_value() || !slots_[*index].value.has_value()) {
@@ -145,6 +159,8 @@ public:
 
   /// Invokes fn(id, value) for every currently assigned slot.
   /// Precondition: fn must not insert into or clear the table while iterating.
+  /// @tparam Fn callable invoked as fn(Id, T&) for each assigned slot
+  /// @param fn callable receiving the Id and a mutable reference to each stored value
   template <typename Fn> void for_each(Fn&& fn) {
     for (std::size_t i = 0; i < slots_.size(); ++i) {
       if (slots_[i].value.has_value()) {
@@ -154,6 +170,8 @@ public:
   }
 
   /// True when id currently holds a value.
+  /// @param id the Id to test
+  /// @return true when id is live and its slot holds a value
   [[nodiscard]] bool contains(Id id) const noexcept {
     const std::optional<std::size_t> index = index_for(id);
     return index.has_value() && slots_[*index].value.has_value();
@@ -162,12 +180,16 @@ public:
   /// Intrusive FIFO link stored in the slot of id, or k_invalid_id when id
   /// is stale or has no link. The MPMC queue threads its items through this link, so a
   /// slot table doubles as an O(1) intrusive FIFO.
+  /// @param id the Id whose link to read
+  /// @return the linked Id, or k_invalid_id when id is stale or unlinked
   [[nodiscard]] Id link(Id id) const noexcept {
     const std::optional<std::size_t> index = index_for(id);
     return index.has_value() ? slots_[*index].next : k_invalid_id;
   }
 
   /// Sets the intrusive FIFO link of the slot of id. Precondition: id is live.
+  /// @param id the Id whose link to set
+  /// @param next the Id to link to (k_invalid_id to unlink)
   void set_link(Id id, Id next) {
     const std::optional<std::size_t> index = index_for(id);
     enforce_precondition(index.has_value());
@@ -176,6 +198,8 @@ public:
 
   /// Removes and returns the value of id, recycling its slot. An empty optional is
   /// returned when id is stale or was never assigned.
+  /// @param id the Id to take
+  /// @return the value moved out of the slot, or std::nullopt when id is stale/unassigned
   [[nodiscard]] std::optional<T> take(Id id) {
     const std::optional<std::size_t> index = index_for(id);
     if (!index.has_value()) {
@@ -188,6 +212,7 @@ public:
 
   /// Frees a slot reserved with reserve_id() without ever assigning it, e.g. when
   /// the value construction fails. A stale id is ignored.
+  /// @param id the Id of the slot to free
   void erase(Id id) noexcept {
     const std::optional<std::size_t> index = index_for(id);
     if (index.has_value()) {
@@ -195,7 +220,9 @@ public:
     }
   }
 
+  /// @return the number of currently reserved (active) slots
   [[nodiscard]] std::uint64_t size() const noexcept { return active_count_; }
+  /// @return true when no slot is currently reserved
   [[nodiscard]] bool empty() const noexcept { return active_count_ == 0; }
 
   /// Drops every slot. The backing storage keeps its capacity.

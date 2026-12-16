@@ -50,9 +50,12 @@ enum class ErrorOpcode : std::uint32_t {
 /// through a tl::expected: the opcode of the failing operation and a
 /// human-readable message (including the errno description).
 struct DojioError {
+  /// Which library operation failed.
   ErrorOpcode opcode = ErrorOpcode::IoUringSetup;
+  /// Human-readable message, including the errno description when relevant.
   std::string message;
 
+  /// Value equality on (opcode, message).
   bool operator==(const DojioError& other) const = default;
 };
 

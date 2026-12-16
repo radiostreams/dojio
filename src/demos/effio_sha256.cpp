@@ -1,5 +1,10 @@
 // demo_effio_sha256: recursive streaming SHA-256 of a directory tree, effio edition.
 //
+// Demonstrates: one fiber per file on a FiberScheduler, with fixed-buffer preads from
+// a RegisteredMemoryPool, large chunks offloaded to a MultiActor worker pool while the
+// next pread is already in flight, and semaphores bounding open files / buffers —
+// all in direct style, without callback state machines.
+//
 // Each regular file is hashed by its own fiber: the fiber opens the file, issues
 // fixed-buffer preads from a dojio::RegisteredMemoryPool and offloads chunks larger
 // than 16 KiB to a dojio::MultiActor worker pool while the next pread is already in

@@ -190,6 +190,14 @@ std::int32_t open_directory_flags() {
          static_cast<std::int32_t>(O_CLOEXEC);
 }
 
+/// Parses one linux_dirent64 record from a kernel-written getdents64(2) buffer.
+///
+/// SECURITY: the buffer content is produced by the kernel but its length is trusted
+/// only up to `buffer.size()`: every read is bounds-checked (header fit, d_reclen
+/// fit, NUL scan bounded by d_reclen) before the record is accepted, so a malformed
+/// or truncated bulk yields false instead of an out-of-bounds access. On success
+/// `cursor` is advanced past the record and `out` is filled; out.name views the buffer
+/// (no copy).
 bool parse_dir_entry(std::span<const std::byte> buffer, std::uint64_t& cursor, DirEntry& out) {
   constexpr std::size_t header_size = offsetof(LinuxDirent64, d_name);
   if (cursor + static_cast<std::uint64_t>(header_size) > static_cast<std::uint64_t>(buffer.size())) {
@@ -476,6 +484,12 @@ OperationId recursive_advance(RingEngine& engine, SharedValue<RecursiveDriver> d
 
 } // namespace
 
+/// Starts (DirHandle alternative) or resumes (RecursiveDirHandle alternative) a
+/// recursive walk: builds the walk state from the open point, wraps it with the
+/// type-erased callback in a RecursiveDriver, then either submits the first readdir
+/// bulk (fresh walk) or re-enters the advance loop (resumed walk). Returns the first
+/// submitted OperationId, or k_invalid_operation_id when the resume reached a
+/// synchronous end.
 OperationId readdir_recursive_start(RingEngine& engine, std::variant<DirHandle, RecursiveDirHandle> start,
                                     ReaddirRecursiveOptions options, std::pmr::memory_resource* resource,
                                     BoxPtr<RecursiveCallbackBase> callback) {

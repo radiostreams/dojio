@@ -1,4 +1,9 @@
-// Inter-thread and inter-fiber effio ping-pong demo.
+// effio_demo_interthread: inter-thread and inter-fiber effio ping-pong demo.
+//
+// Demonstrates: the fiber-aware MailBox — dequeue() inside an effio fiber suspends the
+// fiber on the notification eventfd through the scheduler's RingEngine instead of
+// blocking the OS thread — both between two threads (two schedulers, two engines) and
+// between two fibers of one scheduler.
 //
 // Two scenarios exchange sequence numbers through the same pair of
 // MailBox<std::uint64_t> instances:

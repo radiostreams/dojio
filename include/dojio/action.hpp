@@ -62,31 +62,70 @@ inline constexpr char k_empty_path[] = "";
 // out of the public headers.
 
 /// listen(2) wrapper returning the raw result code (negated errno on failure).
+/// @param fd socket to mark passive
+/// @param backlog pending connection queue length
+/// @return 0 on success, negated errno on failure
 std::int32_t listen_fd(FileDescriptor fd, std::int32_t backlog);
 /// bind(2) wrapper returning the raw result code (negated errno on failure).
+/// @param fd socket to bind
+/// @param addr pointer to the sockaddr to bind to
+/// @param addr_len size of the sockaddr in bytes
+/// @return 0 on success, negated errno on failure
 std::int32_t bind_fd(FileDescriptor fd, const void* addr, std::uint32_t addr_len);
 /// ftruncate(2) wrapper returning the raw result code (negated errno on failure).
+/// @param fd file descriptor to truncate
+/// @param length new length in bytes
+/// @return 0 on success, negated errno on failure
 std::int32_t ftruncate_fd(FileDescriptor fd, std::uint64_t length);
 /// pipe2(2) wrapper writing the two descriptors into fds; raw result code (negated errno on failure).
+/// @param fds output array receiving the read and write descriptors
+/// @param flags pipe2(2) flags
+/// @return 0 on success, negated errno on failure
 std::int32_t pipe_fd(std::int32_t* fds, std::int32_t flags);
 /// mkdirat(2) wrapper returning the raw result code (negated errno on failure).
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the directory to create
+/// @param mode permission bits of the new directory
+/// @return 0 on success, negated errno on failure
 std::int32_t mkdirat_fd(FileDescriptor dirfd, const char* path, std::uint32_t mode);
 /// unlinkat(2) wrapper (flags carries AT_REMOVEDIR to remove a directory); raw
 /// result code (negated errno on failure).
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the entry to remove
+/// @param flags 0 for a file, AT_REMOVEDIR for a directory
+/// @return 0 on success, negated errno on failure
 std::int32_t unlinkat_fd(FileDescriptor dirfd, const char* path, std::uint32_t flags);
 /// Reads the kernel-filled statx buffer and returns the equivalent struct stat.
+/// @param data pointer to the statx buffer filled by the kernel
+/// @param size size of the buffer in bytes
+/// @return the decoded struct stat
 [[nodiscard]] struct stat statx_to_stat(const void* data, std::uint64_t size);
 /// sendmsg(2) wrapper used by the inline path of SendToOp; raw result code (negated
 /// errno on failure). The msghdr is rebuilt from the scratch because the inline path
 /// never goes through Action::fill_sqe.
+/// @param fd datagram socket
+/// @param scratch msghdr scratch holding the destination address
+/// @param buf bytes to send
+/// @param len number of bytes to send
+/// @param flags sendmsg(2) flags
+/// @return the number of bytes sent, or negated errno on failure
 std::int32_t sendmsg_fd(FileDescriptor fd, MsgScratch& scratch, const void* buf, std::uint64_t len,
                         std::uint32_t flags);
 /// recvmsg(2) wrapper used by the inline path of RecvFromOp; raw result code (negated
 /// errno on failure). Writes the received peer address length back into
 /// scratch.msg.msg_namelen so the completion can decode the peer endpoint.
+/// @param fd datagram socket
+/// @param scratch msghdr scratch receiving the peer address
+/// @param buf destination buffer
+/// @param capacity capacity of the destination buffer in bytes
+/// @param flags recvmsg(2) flags
+/// @return the number of bytes received, or negated errno on failure
 std::int32_t recvmsg_fd(FileDescriptor fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags);
 /// Converts a sockaddr_in / sockaddr_in6 into an IpEndpoint. Implemented in the
 /// library, where the C socket types are available.
+/// @param addr pointer to the sockaddr to convert
+/// @param addr_len size of the sockaddr in bytes
+/// @return the equivalent IpEndpoint
 [[nodiscard]] IpEndpoint sockaddr_to_ip_endpoint(const void* addr, std::uint32_t addr_len);
 
 } // namespace detail
@@ -97,9 +136,14 @@ std::int32_t recvmsg_fd(FileDescriptor fd, MsgScratch& scratch, void* buf, std::
 /// the library copies it onto the real kernel SQE, so no io_uring type appears here.
 class ActionBase {
 public:
+  /// Stores the operation id and whether the action is a timer (whose -ETIME
+  /// completion means "fired", not an error).
+  /// @param id the OperationId of the submitted operation
+  /// @param timer true when the action is a timer
   explicit ActionBase(OperationId id, bool timer) : id_(id), timer_(timer) {}
   virtual ~ActionBase() = default;
 
+  /// @return the OperationId of this action
   [[nodiscard]] OperationId id() const { return id_; }
 
   /// True when the operation is executed synchronously by the RingEngine when the
@@ -107,23 +151,31 @@ public:
   /// Action decides this at submission time (see compute_inline): an operation with
   /// an io_uring opcode is inline only when the ring does not expose it (or when the
   /// build simulates an old kernel, see DOJIO_FORCE_LINUX_OLD_KERNEL).
+  /// @return true when the operation runs inline
   [[nodiscard]] virtual bool is_inline() const { return false; }
 
   /// Executes an inline operation, returning the raw result code.
+  /// @return the raw syscall result (negated errno on failure)
   virtual std::int32_t execute_inline() { return -ENOSYS; }
 
   /// Fills the caller-provided SQE mirror from the stored operation.
+  /// @param out the SQE mirror to fill
   virtual void fill(Sqe& out) = 0;
 
   /// Dispatches the completion to the callback. engine is the RingEngine that owns the
   /// action, res is the raw CQE result.
+  /// @param engine the RingEngine owning this action
+  /// @param res the raw CQE result (negated errno on failure)
   virtual void complete(RingEngine& engine, std::int32_t res) = 0;
 
   /// True once the operation's SQE has been written into the kernel submission queue.
+  /// @return true after set_sqe_submitted() was called
   [[nodiscard]] bool sqe_submitted() const { return sqe_submitted_; }
+  /// Marks the SQE as written into the kernel submission queue.
   void set_sqe_submitted() { sqe_submitted_ = true; }
 
   /// True for timer operations, whose -ETIME completion means "fired".
+  /// @return true when this action is a timer
   [[nodiscard]] bool is_timer() const { return timer_; }
 
 private:
@@ -141,19 +193,35 @@ private:
 /// buffer) or an ErrorCode.
 template <typename Op, typename Callback> class Action final : public ActionBase {
 public:
+  /// The decayed operation type.
   using Operation = std::remove_cvref_t<Op>;
   // the buffer type is detected from the operation: std::monostate when the operation
   // declares no `buffer` member
+  /// The caller buffer type carried by the operation (std::monostate when none).
   using Buffer = operation_buffer_t<Operation>;
+  /// The success value type delivered to the callback.
   using Value = typename Operation::result_value;
+  /// The full result type delivered to the callback (tl::expected<Value, ErrorCode>).
   using ResultType = typename Operation::result;
 
+  /// Takes ownership of the operation and the callback; computes at construction
+  /// whether the operation runs inline (no kernel opcode available) or on the ring.
+  /// @param id the OperationId of the submitted operation
+  /// @param op the operation to own (its buffer travels with it)
+  /// @param callback the completion handler
+  /// @param timer true when the action is a timer
+  /// @param capabilities the probed ring opcode capabilities
   Action(OperationId id, Operation op, Callback callback, bool timer, OpCapabilities capabilities)
       : ActionBase(id, timer), op_(std::move(op)), callback_(std::move(callback)),
         inline_(compute_inline(capabilities)) {}
 
+  /// @return true when this action runs inline
   [[nodiscard]] bool is_inline() const override { return inline_; }
 
+  /// Executes the operation synchronously (the syscall-backed fallback used when the
+  /// ring does not expose the opcode): dispatches on the operation type to the matching
+  /// detail::*_fd wrapper and returns the raw result code.
+  /// @return the raw syscall result (negated errno on failure)
   std::int32_t execute_inline() override {
     if constexpr (std::is_same_v<Operation, ListenOp>) {
       return detail::listen_fd(op_.fd, op_.backlog);
@@ -180,8 +248,11 @@ public:
     }
   }
 
+  /// @param out the SQE mirror to fill
   void fill(Sqe& out) override { fill_sqe(out); }
 
+  /// @param engine the RingEngine owning this action
+  /// @param res the raw CQE result
   void complete(RingEngine& engine, std::int32_t res) override {
     if (res == -ECANCELED) {
       callback_(engine, ResultType(tl::unexpected(Cancelled{})));
@@ -203,6 +274,7 @@ public:
 private:
   /// Number of bytes held by the buffer: what a write-like operation sends. Only the
   /// operations that declare a `buffer` member may reach this.
+  /// @return buffer.size() * sizeof(Buffer::value_type), in bytes
   std::uint64_t buffer_bytes() const {
     static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
     return static_cast<std::uint64_t>(op_.buffer.size()) * sizeof(typename Buffer::value_type);
@@ -211,6 +283,7 @@ private:
   /// Number of bytes an operation may have the kernel write into the buffer: the whole
   /// capacity of a registered chunk (its length is set to the transferred byte count at
   /// completion), the current size of a regular container.
+  /// @return the writable capacity of the buffer in bytes
   std::uint64_t buffer_capacity_bytes() const {
     static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
     if constexpr (std::is_same_v<Buffer, RegisteredBuffer>) {
@@ -222,12 +295,16 @@ private:
 
   /// Records the number of bytes the kernel transferred into a read-like buffer, when
   /// the buffer type supports it (std::vector, RegisteredBuffer).
+  /// @param size the transferred byte count
   void resize_received(std::uint64_t size) {
     if constexpr (requires { op_.buffer.resize(std::size_t{}); }) {
       op_.buffer.resize(static_cast<std::size_t>(size));
     }
   }
 
+  /// @param sqe the SQE mirror to fill
+  /// @param fixed true to also set the fixed-buffer index (RegisteredBuffer)
+  /// @param kernel_writes true when the kernel writes into the buffer (len = capacity)
   void set_buffer(Sqe& sqe, bool fixed, bool kernel_writes) {
     static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
     sqe.addr = detail::uring_cast<std::uintptr_t>(op_.buffer.data());
@@ -242,6 +319,10 @@ private:
   /// Wires the embedded msghdr scratch of a SendToOp / RecvFromOp: msg_name at the
   /// sockaddr_storage, one iovec at the caller buffer. Called from fill_sqe, once the
   /// action sits at its stable address, so the interior pointers stay valid.
+  /// @param msg the msghdr scratch to wire
+  /// @param data pointer to the caller buffer
+  /// @param bytes buffer length in bytes
+  /// @param recv true for a receive (msg_namelen set to the address capacity)
   void fill_msg_scratch(MsgScratch& msg, void* data, std::uint64_t bytes, bool recv) {
     msg.msg.msg_name = detail::uring_cast<std::uintptr_t>(msg.addr.data());
     if (recv) {
@@ -257,6 +338,9 @@ private:
     msg.iov.len = bytes;
   }
 
+  /// Fills the SQE mirror with the per-operation fields (opcode, fd, pointers, flags);
+  /// the library copies it onto the kernel SQE with detail::copy_sqe.
+  /// @param sqe the SQE mirror to fill
   void fill_sqe(Sqe& sqe) {
     if constexpr (std::is_same_v<Operation, OpenAtOp>) {
       sqe.opcode = static_cast<std::uint8_t>(IoOp::OpenAt);
@@ -392,6 +476,8 @@ private:
   /// Dispatcher run at submission time: a syscall-backed operation goes to the
   /// io_uring submission queue when the ring exposes its opcode, and is executed
   /// synchronously (inline) when it does not.
+  /// @param capabilities the probed ring opcode capabilities
+  /// @return true when the operation must run inline
   static bool compute_inline(OpCapabilities capabilities) {
     // DOJIO_FORCE_LINUX_OLD_KERNEL forces the inline path so it is covered on a recent
     // kernel (see the dojio_old_linux_compat_tests target).
@@ -423,6 +509,11 @@ private:
     }
   }
 
+  /// Builds the operation result_value from the raw CQE result: res is the transferred
+  /// byte count for I/O operations, the new descriptor for open/accept, 0 for the rest.
+  /// Read-like operations also resize their buffer to the transferred byte count.
+  /// @param res the raw CQE result
+  /// @return the operation result value
   Value make_value(std::int32_t res) {
     const auto size = static_cast<std::uint64_t>(res);
     if constexpr (std::is_same_v<Operation, ReadOp<Buffer>>) {

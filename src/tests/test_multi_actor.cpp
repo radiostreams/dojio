@@ -294,7 +294,9 @@ TEST_CASE("close drains the accepted work but cancels queued work on destruction
   }
   REQUIRE(poll_until(*engine, [&started] { return started.load(); }, std::chrono::seconds{5}));
 
-  { ValueActor owned = std::move(actor); } // destructor: stops the worker, cancels everything still queued
+  {
+    ValueActor owned = std::move(actor);
+  } // destructor: stops the worker, cancels everything still queued
 
   // k_total per-item results plus the terminal Cancelled produced by the mailbox close
   REQUIRE(poll_until(

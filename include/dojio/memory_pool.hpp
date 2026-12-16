@@ -54,11 +54,13 @@ namespace dojio {
 class RingEngine;
 
 /// Cache line size used to align the pool chunks (64 bytes).
+/// @return the cache line size in bytes (64)
 [[nodiscard]] std::uint64_t cache_line_size() noexcept;
 
 /// Page size of the running system (sysconf(_SC_PAGESIZE)), cached in a function-local
 /// static variable (thread-safe C++11 initialization); the returned value is stable for
 /// the lifetime of the process. Falls back to 4096 when sysconf(3) fails.
+/// @return the OS page size in bytes (4096 on failure)
 [[nodiscard]] std::uint64_t page_size() noexcept;
 
 class RegisteredBuffer;
@@ -111,18 +113,31 @@ public:
   /// registration fails. Nothing is left registered on the ring in that case.
   /// On non-Linux platforms the ring file descriptor duplication and the
   /// registration are skipped (and cannot fail).
+  /// @param ring the io_uring instance the fixed buffers are registered on
+  /// @param buffer_size size in bytes of each chunk (each RegisteredBuffer capacity)
+  /// @param count number of chunks (maximum number of simultaneously borrowed buffers)
+  /// @return the pool on success, or a DojioError (opcode + message) on failure
   static tl::expected<RegisteredMemoryPool, DojioError> create(detail::IoUring& ring, std::uint64_t buffer_size,
                                                                std::uint64_t count);
 
+  /// Move transfers the ownership of the mapping, the duplicated ring fd and the
+  /// fixed-buffer registration; borrowed buffers stay valid (they reference the
+  /// implementation, not the handle).
   RegisteredMemoryPool(RegisteredMemoryPool&& other) noexcept;
+  /// Move assignment releases the current pool first (its invariant requires every
+  /// buffer to have been returned), then takes over other's.
   RegisteredMemoryPool& operator=(RegisteredMemoryPool&& other) noexcept;
   RegisteredMemoryPool(const RegisteredMemoryPool&) = delete;
   RegisteredMemoryPool& operator=(const RegisteredMemoryPool&) = delete;
+  /// Destroys the pool: unregisters the fixed buffers, unmaps the memory and closes
+  /// the duplicated ring fd. Terminates the program if a buffer is still borrowed
+  /// or a waiter still parked (enforced invariant).
   ~RegisteredMemoryPool();
 
   /// Borrows a buffer of buffer_size() bytes.
   /// Returns a DojioError (opcode MemoryPoolExhausted) when the pool is
   /// exhausted, instead of throwing.
+  /// @return a RegisteredBuffer holding a chunk, or a DojioError when the pool is empty
   [[nodiscard]] tl::expected<RegisteredBuffer, DojioError> borrow();
 
 #if defined(__linux__)
@@ -140,20 +155,32 @@ public:
   /// (the destructor terminates otherwise, matching active buffers).
   ///
   /// Defined in <dojio/ring_engine.hpp>.
+  /// @tparam Callback invocable as callback(RingEngine&, Result<RegisteredBuffer>)
+  /// @param engine the ring used to park the waiter eventfd read when the pool is empty
+  /// @param callback invoked exactly once with the borrowed buffer, an error, or Cancelled
+  /// @return k_invalid_operation_id when the buffer was delivered inline, else the
+  /// OperationId of the parked waiter (cancellable via RingEngine::cancel)
   template <typename Callback> OperationId borrow_with_continuation(RingEngine& engine, Callback&& callback);
 #endif
 
+  /// Size in bytes of each chunk (the buffer_size passed to create()).
+  /// @return the chunk size in bytes
   [[nodiscard]] std::uint64_t buffer_size() const noexcept;
 
+  /// Total number of chunks in the pool (the count passed to create()).
+  /// @return the total chunk count
   [[nodiscard]] std::uint64_t capacity() const noexcept;
 
   /// Number of buffers currently borrowed.
+  /// @return capacity() - available()
   [[nodiscard]] std::uint64_t active_count() const noexcept;
 
   /// Number of buffers available for borrowing.
+  /// @return the number of free chunks
   [[nodiscard]] std::uint64_t available() const noexcept;
 
   /// Base address of the whole registered memory region (page aligned).
+  /// @return the base pointer of the mmap'ed region
   [[nodiscard]] std::byte* base() const noexcept;
 
 private:
@@ -192,6 +219,7 @@ private:
     WaiterGuard& operator=(const WaiterGuard&) = delete;
     ~WaiterGuard();
 
+    /// @return the pool implementation this guard is attached to (nullptr when disarmed)
     [[nodiscard]] Impl* impl() const noexcept { return impl_; }
     /// Rolls back both unnotified_waiters_ (if any) and active_waiters_, then disarms.
     void abandon() noexcept;
@@ -204,7 +232,14 @@ private:
     Impl* impl_ = nullptr;
   };
 
+  /// @param pool the pool implementation to borrow from
+  /// @param out the buffer to fill on success
+  /// @return true when a chunk was claimed into out, false when the pool is exhausted
   [[nodiscard]] static bool try_borrow_impl(Impl& pool, RegisteredBuffer& out) noexcept;
+  /// @param pool the pool implementation to register the waiter on / borrow from
+  /// @param already_active true when the caller already holds the pool lock context
+  /// @param out the buffer to fill when a chunk is available immediately
+  /// @return the ParkResult describing whether a chunk was claimed or a waiter registered
   [[nodiscard]] static ParkResult register_waiter_or_borrow(Impl& pool, bool already_active,
                                                             RegisteredBuffer& out) noexcept;
 
@@ -216,6 +251,7 @@ private:
   explicit RegisteredMemoryPool(std::unique_ptr<Impl> impl) noexcept;
 
   /// The pool implementation. Precondition: the pool is not moved-from.
+  /// @return a reference to the pimpl implementation
   [[nodiscard]] Impl& impl() const noexcept;
 
   std::unique_ptr<Impl> impl_;
@@ -237,32 +273,44 @@ private:
 /// has exclusive ownership and must not be mutated concurrently from multiple threads.
 class RegisteredBuffer {
 public:
+  /// Element type of the buffer, always std::byte.
   using value_type = std::byte;
 
+  /// Default construction: an empty (moved-from) buffer.
   RegisteredBuffer() = default;
+  /// Move takes over the chunk; the source becomes empty.
   RegisteredBuffer(RegisteredBuffer&& other) noexcept;
+  /// Move assignment returns the currently held chunk to the pool first, then takes
+  /// over other's.
   RegisteredBuffer& operator=(RegisteredBuffer&& other) noexcept;
   RegisteredBuffer(const RegisteredBuffer&) = delete;
   RegisteredBuffer& operator=(const RegisteredBuffer&) = delete;
+  /// Destruction atomically returns the chunk to its pool.
   ~RegisteredBuffer();
 
   /// Data pointer of the buffer. Precondition: the buffer is not empty (not moved-from).
+  /// @return pointer to the first byte of the chunk
   [[nodiscard]] std::byte* data() const;
   /// Number of bytes currently in the buffer: the total length appended to it, or the
   /// number of bytes received into it (0 for an empty / moved-from buffer).
+  /// @return the current length in bytes
   [[nodiscard]] std::uint64_t size() const;
   /// Maximum number of bytes the buffer can hold (the size of its pool chunk).
+  /// @return the chunk capacity in bytes
   [[nodiscard]] std::uint64_t capacity() const;
 
   /// Appends bytes at the end of the buffer.
   /// Precondition: the buffer is not empty and size() + bytes.size() <= capacity().
+  /// @param bytes the bytes to append
   void append(std::span<const std::byte> bytes);
   /// Appends text at the end of the buffer (same capacity precondition).
+  /// @param text the text to append
   void append(std::string_view text);
 
   /// Sets the number of bytes held by the buffer, e.g. the length of a received
   /// payload. The content is left untouched.
   /// Precondition: size <= capacity().
+  /// @param size the new length in bytes
   void resize(std::uint64_t size);
 
   /// Resets the number of bytes held by the buffer to 0, so that the next append()
@@ -270,8 +318,11 @@ public:
   void clear();
 
   /// Index of the buffer in the io_uring fixed buffer table.
+  /// @return the fixed-buffer index of this chunk
   [[nodiscard]] std::uint16_t index() const noexcept { return static_cast<std::uint16_t>(index_); }
 
+  /// True when the buffer holds a chunk (false when empty / moved-from).
+  /// @return true if the buffer owns a pool chunk
   [[nodiscard]] explicit operator bool() const { return impl_ != nullptr; }
 
 private:

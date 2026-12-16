@@ -46,6 +46,10 @@ namespace detail {
 /// Both types must be trivially copyable and of the same size. This is how the library
 /// views io_uring ABI data (kernel `__u64` address fields, the mmap'd ring pages)
 /// through a different type.
+/// @tparam To the trivially copyable target type
+/// @tparam From the trivially copyable source type (same size as To)
+/// @param from the value whose object representation is reinterpreted
+/// @return from, reinterpreted as a To
 template <typename To, typename From> [[nodiscard]] constexpr To uring_cast(From from) noexcept {
   static_assert(std::is_trivially_copyable_v<From>, "uring_cast requires a trivially copyable source");
   static_assert(std::is_trivially_copyable_v<To>, "uring_cast requires a trivially copyable target");
@@ -140,6 +144,9 @@ public:
 
   /// Creates a box whose object is allocated from the default resource
   /// (std::pmr::new_delete_resource()) and constructed with the given arguments.
+  /// @tparam Args constructor argument types of T
+  /// @param args arguments forwarded to the T constructor
+  /// @return a BoxPtr owning the new object
   template <typename... Args> [[nodiscard]] static BoxPtr make(Args&&... args) {
     std::pmr::polymorphic_allocator<T> allocator{};
     return make_with_allocator(allocator, std::forward<Args>(args)...);
@@ -148,6 +155,10 @@ public:
   /// Creates a box whose object is allocated from allocator and constructed with
   /// the remaining arguments. On constructor failure the storage is returned to
   /// the allocator and the exception is propagated.
+  /// @tparam Args constructor argument types of T
+  /// @param allocator the pmr allocator the object is allocated from
+  /// @param args arguments forwarded to the T constructor
+  /// @return a BoxPtr owning the new object, allocated from allocator
   template <typename... Args>
   [[nodiscard]] static BoxPtr make_with_allocator(std::pmr::polymorphic_allocator<T>& allocator, Args&&... args) {
     T* ptr = allocator.allocate(1);
@@ -161,14 +172,18 @@ public:
   }
 
   /// Pointer to the boxed object, nullptr when the box is empty (moved-from).
+  /// @return the boxed pointer, or nullptr when empty
   [[nodiscard]] T* get() const noexcept { return ptr_; }
 
   /// Reference to the boxed object. Precondition: the box is not empty.
+  /// @return a reference to the boxed object
   [[nodiscard]] T& operator*() const noexcept { return *ptr_; }
 
   /// Pointer to the boxed object. Precondition: the box is not empty.
+  /// @return a pointer to the boxed object
   [[nodiscard]] T* operator->() const noexcept { return ptr_; }
 
+  /// @return true when the box owns an object
   [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
   /// Destroys and deallocates the boxed object; the box becomes empty.
@@ -186,6 +201,7 @@ public:
   }
 
   /// The allocator stored in the box, used for allocation and deallocation.
+  /// @return a copy of the stored pmr allocator
   [[nodiscard]] std::pmr::polymorphic_allocator<T> get_allocator() const noexcept { return allocator_; }
 
 private:
@@ -224,6 +240,8 @@ struct SharedControl {
 
 /// Offset of the boxed object inside a SharedValue allocation, rounded up so the object
 /// is correctly aligned after the control header.
+/// @tparam T the boxed object type
+/// @return the byte offset of the object within the allocation
 template <typename T> [[nodiscard]] constexpr std::size_t shared_object_offset() noexcept {
   return (sizeof(SharedControl) + alignof(T) - 1U) / alignof(T) * alignof(T);
 }
@@ -304,6 +322,8 @@ public:
     return *this;
   }
 
+  /// Copy shares the boxed object: the reference count is incremented (non-atomically;
+  /// SharedValue is not thread safe).
   SharedValue(const SharedValue& other) noexcept : control_(other.control_), ptr_(other.ptr_) {
     if (control_ != nullptr) {
       control_->count += 1;
@@ -327,6 +347,9 @@ public:
 
   /// Creates an object in a single allocation from std::pmr::new_delete_resource(),
   /// constructed with the given arguments.
+  /// @tparam Args constructor argument types of T
+  /// @param args arguments forwarded to the T constructor
+  /// @return a SharedValue owning the new object with use_count() == 1
   template <typename... Args> [[nodiscard]] static SharedValue make(Args&&... args) {
     return make_with_allocator(std::pmr::new_delete_resource(), std::forward<Args>(args)...);
   }
@@ -334,6 +357,8 @@ public:
   /// Creates an object in a single allocation from std::pmr::new_delete_resource(),
   /// move constructed from value. Unlike the variadic overload it also accepts a braced
   /// initializer list.
+  /// @param value the value to move into the allocation
+  /// @return a SharedValue owning the new object with use_count() == 1
   [[nodiscard]] static SharedValue make(T&& value) {
     return make_with_allocator(std::pmr::new_delete_resource(), std::move(value));
   }
@@ -343,6 +368,10 @@ public:
   /// is the std::pmr memory resource the single allocation is made from (e.g.
   /// std::pmr::new_delete_resource(), a monotonic resource or a pool). On constructor
   /// failure the storage is returned to the resource and the exception is propagated.
+  /// @tparam Args constructor argument types of T
+  /// @param resource the pmr memory resource the single allocation is made from (must not be null)
+  /// @param args arguments forwarded to the T constructor
+  /// @return a SharedValue owning the new object with use_count() == 1
   template <typename... Args>
   [[nodiscard]] static SharedValue make_with_allocator(std::pmr::memory_resource* resource, Args&&... args) {
     return build(resource, std::forward<Args>(args)...);
@@ -351,30 +380,40 @@ public:
   /// Same as the variadic make_with_allocator(), the boxed object being move
   /// constructed from value. Unlike the variadic overload it also accepts a braced
   /// initializer list.
+  /// @param resource the pmr memory resource the single allocation is made from (must not be null)
+  /// @param value the value to move into the allocation
+  /// @return a SharedValue owning the new object with use_count() == 1
   [[nodiscard]] static SharedValue make_with_allocator(std::pmr::memory_resource* resource, T&& value) {
     return build(resource, std::move(value));
   }
 
   /// Pointer to the boxed object, nullptr when the box is empty (moved-from).
+  /// @return the boxed pointer, or nullptr when empty
   [[nodiscard]] T* get() const noexcept { return ptr_; }
 
   /// Reference to the boxed object. Precondition: the box is not empty.
+  /// @return a reference to the boxed object
   [[nodiscard]] T& operator*() const noexcept { return *ptr_; }
 
   /// Pointer to the boxed object. Precondition: the box is not empty.
+  /// @return a pointer to the boxed object
   [[nodiscard]] T* operator->() const noexcept { return ptr_; }
 
+  /// @return true when the box owns an object
   [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
   /// Number of SharedValue sharing the boxed object (0 when empty).
+  /// @return the current reference count, or 0 when empty
   [[nodiscard]] std::uint64_t use_count() const noexcept { return control_ != nullptr ? control_->count : 0; }
 
   /// The memory resource the single allocation came from (nullptr when empty).
+  /// @return the pmr memory resource passed to make_with_allocator(), or nullptr when empty
   [[nodiscard]] std::pmr::memory_resource* resource() const noexcept {
     return control_ != nullptr ? control_->resource : nullptr;
   }
 
   /// The allocator of the memory resource the object was allocated from.
+  /// @return a polymorphic_allocator bound to the recorded memory resource
   [[nodiscard]] std::pmr::polymorphic_allocator<T> get_allocator() const noexcept {
     return std::pmr::polymorphic_allocator<T>{resource()};
   }
@@ -396,6 +435,10 @@ private:
 
   /// Allocates the single region holding the reference count, the memory resource and
   /// the object, and constructs the object with the given arguments.
+  /// @tparam Args constructor argument types of T
+  /// @param resource memory resource the region is allocated from (must not be null)
+  /// @param args arguments forwarded to the T constructor
+  /// @return a SharedValue owning the new allocation
   template <typename... Args>
   [[nodiscard]] static SharedValue build(std::pmr::memory_resource* resource, Args&&... args) {
     constexpr std::size_t offset = detail::shared_object_offset<T>();

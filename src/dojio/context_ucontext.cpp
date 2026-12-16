@@ -73,6 +73,9 @@ void ucontext_trampoline(std::uint32_t hi, std::uint32_t lo) {
 
 extern "C" {
 
+/// ucontext(3) implementation of the context switch ABI: suspends the caller
+/// (saved into a ucontext on its own stack) and resumes `target`, delivering `data`.
+/// Returns the Transfer of the context that later jumps back.
 dojio::detail::context::Transfer dojio_jump_context(dojio::detail::context::Context target, void* data) noexcept {
   using namespace dojio::detail::context;
   // the caller's ucontext lives on the caller's own stack: swapcontext returns into
@@ -86,6 +89,9 @@ dojio::detail::context::Transfer dojio_jump_context(dojio::detail::context::Cont
   return g_pending_transfer;
 }
 
+/// Builds a fresh ucontext-backed context at the top of [stack_top - stack_size,
+/// stack_top): a UContextRecord is stored at the top of the region and the rest is
+/// given to the ucontext as its stack. When first resumed, `entry(Transfer)` runs.
 dojio::detail::context::Context dojio_make_context(void* stack_top, std::uint64_t stack_size,
                                                    dojio::detail::context::EntryFn entry) noexcept {
   using namespace dojio::detail::context;

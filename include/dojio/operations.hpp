@@ -179,6 +179,11 @@ struct OpenAtOp {
 
 /// Constructs an OpenAtOp operation with openat(2) semantics (path relative to dirfd).
 /// This is the only OpenAtOp factory; the file-descriptor-less variant is open().
+/// @param dirfd directory fd the path is relative to (AT_FDCWD for the cwd)
+/// @param path path of the file to open
+/// @param flags open(2) flags (O_RDONLY, O_WRONLY, O_CREAT, ...)
+/// @param mode permission bits used when O_CREAT is set
+/// @return the OpenAtOp ready to submit
 inline OpenAtOp open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
                         std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
   return OpenAtOp{dirfd, std::string{path}, flags, mode};
@@ -186,6 +191,10 @@ inline OpenAtOp open_at(FileDescriptor dirfd, std::string_view path, std::int32_
 
 /// Constructs an OpenAtOp operation with open(2) semantics (path relative to the
 /// current working directory); delegates to open_at(AT_FDCWD, ...).
+/// @param path path of the file to open, relative to the cwd
+/// @param flags open(2) flags
+/// @param mode permission bits used when O_CREAT is set
+/// @return the OpenAtOp ready to submit
 inline OpenAtOp open(std::string_view path, std::int32_t flags, std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
   return open_at(FileDescriptor{k_at_fdcwd}, path, flags, mode);
 }
@@ -207,6 +216,10 @@ struct MkdirAtOp {
 
 /// Constructs a MkdirAtOp operation with mkdirat(2) semantics (path relative to dirfd).
 /// This is the only MkdirAtOp factory; the file-descriptor-less variant is mkdir().
+/// @param dirfd directory fd the path is relative to (AT_FDCWD for the cwd)
+/// @param path path of the directory to create
+/// @param mode permission bits of the new directory
+/// @return the MkdirAtOp ready to submit
 inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string_view path,
                           std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
   return MkdirAtOp{dirfd, std::string{path}, mode};
@@ -214,6 +227,9 @@ inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string_view path,
 
 /// Constructs a MkdirAtOp operation with mkdir(2) semantics (path relative to the
 /// current working directory); delegates to mkdir_at(AT_FDCWD, ...).
+/// @param path path of the directory to create, relative to the cwd
+/// @param mode permission bits of the new directory
+/// @return the MkdirAtOp ready to submit
 inline MkdirAtOp mkdir(std::string_view path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
   return mkdir_at(FileDescriptor{k_at_fdcwd}, path, mode);
 }
@@ -237,24 +253,36 @@ struct UnlinkAtOp {
 
 /// Constructs an UnlinkAtOp removing a file relative to dirfd (unlinkat(2)
 /// semantics).
+/// @param dirfd directory fd the path is relative to (AT_FDCWD for the cwd)
+/// @param path path of the entry to remove
+/// @param flags unlinkat(2) flags (0 for a file, AT_REMOVEDIR for a directory)
+/// @return the UnlinkAtOp ready to submit
 inline UnlinkAtOp unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0) {
   return UnlinkAtOp{dirfd, std::move(path), flags};
 }
 
 /// Constructs an UnlinkAtOp removing a file relative to the current working
 /// directory (unlink(2) semantics); delegates to unlink_at(AT_FDCWD, ...).
+/// @param path path of the entry to remove, relative to the cwd
+/// @param flags unlinkat(2) flags (0 for a file, AT_REMOVEDIR for a directory)
+/// @return the UnlinkAtOp ready to submit
 inline UnlinkAtOp unlink(std::string path, std::uint32_t flags = 0) {
   return unlink_at(FileDescriptor{k_at_fdcwd}, std::move(path), flags);
 }
 
 /// Constructs an UnlinkAtOp removing an empty directory relative to dirfd
 /// (unlinkat(2) with AT_REMOVEDIR semantics).
+/// @param dirfd directory fd the path is relative to (AT_FDCWD for the cwd)
+/// @param path path of the directory to remove
+/// @return the UnlinkAtOp ready to submit
 inline UnlinkAtOp rmdir_at(FileDescriptor dirfd, std::string path) {
   return UnlinkAtOp{dirfd, std::move(path), k_at_removedir};
 }
 
 /// Constructs an UnlinkAtOp removing an empty directory relative to the current
 /// working directory (rmdir(2) semantics); delegates to rmdir_at(AT_FDCWD, ...).
+/// @param path path of the directory to remove, relative to the cwd
+/// @return the UnlinkAtOp ready to submit
 inline UnlinkAtOp rmdir(std::string path) { return rmdir_at(FileDescriptor{k_at_fdcwd}, std::move(path)); }
 
 /// Reads from fd at the current file position (read(2) semantics). The result returns the
@@ -267,6 +295,10 @@ template <class Buffer> struct ReadOp {
 };
 
 /// Constructs a ReadOp operation (read at the current file position).
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to read from
+/// @param buffer destination buffer
+/// @return the ReadOp ready to submit
 template <BufferLike Buffer> ReadOp<Buffer> read(FileDescriptor fd, Buffer buffer) {
   return ReadOp<Buffer>{fd, std::move(buffer)};
 }
@@ -282,6 +314,11 @@ template <class Buffer> struct PreadOp {
 };
 
 /// Constructs a PreadOp operation (read at an explicit offset).
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to read from
+/// @param offset absolute file offset to read from
+/// @param buffer destination buffer
+/// @return the PreadOp ready to submit
 template <BufferLike Buffer> PreadOp<Buffer> pread(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
   return PreadOp<Buffer>{fd, offset, std::move(buffer)};
 }
@@ -296,6 +333,10 @@ template <class Buffer> struct WriteOp {
 };
 
 /// Constructs a WriteOp operation (write at the current file position).
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to write to
+/// @param buffer bytes to write
+/// @return the WriteOp ready to submit
 template <BufferLike Buffer> WriteOp<Buffer> write(FileDescriptor fd, Buffer buffer) {
   return WriteOp<Buffer>{fd, std::move(buffer)};
 }
@@ -311,6 +352,11 @@ template <class Buffer> struct PwriteOp {
 };
 
 /// Constructs a PwriteOp operation (write at an explicit offset).
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to write to
+/// @param offset absolute file offset to write to
+/// @param buffer bytes to write
+/// @return the PwriteOp ready to submit
 template <BufferLike Buffer> PwriteOp<Buffer> pwrite(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
   return PwriteOp<Buffer>{fd, offset, std::move(buffer)};
 }
@@ -327,6 +373,9 @@ struct FtruncateOp {
 };
 
 /// Constructs a FtruncateOp operation (ftruncate(2) semantics).
+/// @param fd file descriptor to truncate
+/// @param length new length in bytes
+/// @return the FtruncateOp ready to submit
 inline FtruncateOp ftruncate(FileDescriptor fd, std::uint64_t length) { return FtruncateOp{fd, length}; }
 
 /// Creates a pipe (pipe2(2) semantics). The two descriptors are written into the
@@ -342,6 +391,8 @@ struct PipeOp {
 };
 
 /// Constructs a PipeOp operation (pipe2(2) semantics); flags are the pipe2(2) flags.
+/// @param flags pipe2(2) flags (e.g. O_CLOEXEC)
+/// @return the PipeOp ready to submit
 inline PipeOp pipe(std::int32_t flags = 0) { return PipeOp{flags}; }
 
 /// Stats fd (fstat(2) semantics) through IORING_OP_STATX with AT_EMPTY_PATH.
@@ -356,6 +407,8 @@ struct FstatOp {
 };
 
 /// Constructs an FstatOp operation (fstat(2) semantics).
+/// @param fd file descriptor to stat
+/// @return the FstatOp ready to submit
 inline FstatOp fstat(FileDescriptor fd) { return FstatOp{fd}; }
 
 /// Closes fd (close(2) semantics).
@@ -366,6 +419,8 @@ struct CloseOp {
 };
 
 /// Constructs a CloseOp operation.
+/// @param fd file descriptor to close
+/// @return the CloseOp ready to submit
 inline CloseOp close(FileDescriptor fd) { return CloseOp{fd}; }
 
 /// Marks a socket as passive (listen(2) semantics).
@@ -380,6 +435,9 @@ struct ListenOp {
 };
 
 /// Constructs a ListenOp operation (listen(2) semantics).
+/// @param fd socket to mark passive
+/// @param backlog pending connection queue length
+/// @return the ListenOp ready to submit
 inline ListenOp listen(FileDescriptor fd, std::int32_t backlog) { return ListenOp{fd, backlog}; }
 
 /// Accepts a connection on a listening socket (accept(2) semantics). Completes with the
@@ -395,6 +453,9 @@ struct AcceptOp {
 };
 
 /// Constructs an AcceptOp operation.
+/// @param fd listening socket
+/// @param flags accept4(2) flags (e.g. SOCK_CLOEXEC)
+/// @return the AcceptOp ready to submit
 inline AcceptOp accept(FileDescriptor fd, std::int32_t flags = 0) { return AcceptOp{fd, flags, 0}; }
 
 /// Sends the buffer on a connected socket (send(2) semantics). The result returns the
@@ -408,6 +469,11 @@ template <class Buffer> struct SendOp {
 };
 
 /// Constructs a SendOp operation (send(2) semantics on a connected socket).
+/// @tparam Buffer a BufferLike container
+/// @param fd connected socket
+/// @param buffer bytes to send
+/// @param flags send(2) flags
+/// @return the SendOp ready to submit
 template <BufferLike Buffer> SendOp<Buffer> send(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return SendOp<Buffer>{fd, flags, std::move(buffer)};
 }
@@ -423,6 +489,11 @@ template <class Buffer> struct RecvOp {
 };
 
 /// Constructs a RecvOp operation (recv(2) semantics on a connected socket).
+/// @tparam Buffer a BufferLike container
+/// @param fd connected socket
+/// @param buffer destination buffer
+/// @param flags recv(2) flags
+/// @return the RecvOp ready to submit
 template <BufferLike Buffer> RecvOp<Buffer> recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return RecvOp<Buffer>{fd, flags, std::move(buffer)};
 }
@@ -497,6 +568,11 @@ template <class Buffer> struct RecvFromOp {
 };
 
 /// Constructs a RecvFromOp operation (recvmsg(2) semantics on an unconnected socket).
+/// @tparam Buffer a BufferLike container
+/// @param fd datagram socket
+/// @param buffer destination buffer
+/// @param flags recvmsg(2) flags
+/// @return the RecvFromOp ready to submit
 template <BufferLike Buffer> RecvFromOp<Buffer> recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return RecvFromOp<Buffer>{fd, flags, std::move(buffer), MsgScratch{}};
 }
@@ -516,11 +592,19 @@ namespace detail {
 
 /// Fills the sockaddr_storage of a MsgScratch (and msg_namelen) from an IpEndpoint.
 /// Implemented in the library, where sockaddr_in / sockaddr_in6 are available.
+/// @param msg the scratch whose sockaddr_storage to fill
+/// @param endpoint the endpoint to encode
 void fill_sockaddr(MsgScratch& msg, const IpEndpoint& endpoint);
 
 } // namespace detail
 
 /// Constructs a SendToOp operation (sendmsg(2) semantics on an unconnected socket).
+/// @tparam Buffer a BufferLike container
+/// @param fd datagram socket
+/// @param buffer bytes to send
+/// @param peer destination endpoint
+/// @param flags sendmsg(2) flags
+/// @return the SendToOp ready to submit
 template <BufferLike Buffer>
 SendToOp<Buffer> send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, std::int32_t flags = 0) {
   SendToOp<Buffer> op{};
@@ -547,6 +631,9 @@ struct FsyncOp {
 };
 
 /// Constructs an FsyncOp operation; pass use_datasync = true for fdatasync(2) semantics.
+/// @param fd file descriptor to synchronize
+/// @param use_datasync true to issue fdatasync(2) instead of fsync(2)
+/// @return the FsyncOp ready to submit
 inline FsyncOp fsync(FileDescriptor fd, bool use_datasync = false) { return FsyncOp{fd, use_datasync}; }
 
 /// bind(2) on fd to an IPv4 or IPv6 endpoint.
@@ -567,10 +654,16 @@ struct BindOp {
 
 /// Constructs a BindOp operation for an IPv4 endpoint (implemented in the library,
 /// where the sockaddr_in is built from the endpoint).
+/// @param fd socket to bind
+/// @param endpoint IPv4 address and port to bind to
+/// @return the BindOp ready to submit
 BindOp bind(FileDescriptor fd, Ipv4Endpoint endpoint);
 
 /// Constructs a BindOp operation for an IPv6 endpoint (implemented in the library,
 /// where the sockaddr_in6 is built from the endpoint).
+/// @param fd socket to bind
+/// @param endpoint IPv6 address and port to bind to
+/// @return the BindOp ready to submit
 BindOp bind(FileDescriptor fd, Ipv6Endpoint endpoint);
 
 /// connect(2) on fd to an IPv4 or IPv6 endpoint.
@@ -588,10 +681,16 @@ struct ConnectOp {
 
 /// Constructs a ConnectOp operation for an IPv4 endpoint (implemented in the library,
 /// where the sockaddr_in is built from the endpoint).
+/// @param fd socket to connect
+/// @param endpoint IPv4 address and port of the peer
+/// @return the ConnectOp ready to submit
 ConnectOp connect(FileDescriptor fd, Ipv4Endpoint endpoint);
 
 /// Constructs a ConnectOp operation for an IPv6 endpoint (implemented in the library,
 /// where the sockaddr_in6 is built from the endpoint).
+/// @param fd socket to connect
+/// @param endpoint IPv6 address and port of the peer
+/// @return the ConnectOp ready to submit
 ConnectOp connect(FileDescriptor fd, Ipv6Endpoint endpoint);
 
 /// Backing operation of Timer: completes when the timeout expires.
@@ -602,6 +701,8 @@ struct TimeoutOp {
 };
 
 /// Constructs a TimeoutOp operation firing after the given duration.
+/// @param duration the timeout to arm
+/// @return the TimeoutOp ready to submit
 inline TimeoutOp timeout(std::chrono::nanoseconds duration) {
   TimeoutOp op{};
   const std::int64_t ns = duration.count();

@@ -1,4 +1,9 @@
-// Single-threaded TCP hello-world server with N multi-threaded clients.
+// demo_async_tcp_hello: single-threaded TCP hello-world server with N multi-threaded
+// clients, callback edition.
+//
+// Demonstrates: a share-nothing multi-engine design — one RingEngine per OS thread —
+// with io_uring fixed buffers (RegisteredMemoryPool) for zero-allocation I/O on the
+// hot path, and batched send/recv to amortize the per-operation cost.
 //
 // One server thread owns a dojio::RingEngine, a single listening socket on
 // 127.0.0.1:<base_port> and a dojio::RegisteredMemoryPool of fixed buffers; it

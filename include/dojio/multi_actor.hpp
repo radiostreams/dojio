@@ -88,6 +88,7 @@ namespace dojio {
 
 /// Number of worker threads a MultiActor may use by default: the hardware concurrency,
 /// clamped to at least one.
+/// @return std::thread::hardware_concurrency(), or 1 when it reports 0
 [[nodiscard]] inline std::uint32_t multi_actor_default_max_threads() noexcept {
   const std::uint32_t detected = static_cast<std::uint32_t>(std::thread::hardware_concurrency());
   return detected == 0U ? std::uint32_t{1} : static_cast<std::uint32_t>(detected);
@@ -117,6 +118,8 @@ public:
   ProcessorBase& operator=(const ProcessorBase&) = delete;
   virtual ~ProcessorBase() = default;
 
+  /// @param value the input to process (moved in)
+  /// @return the processing result
   [[nodiscard]] virtual Result<Out> process(In value) = 0;
 };
 
@@ -126,6 +129,8 @@ public:
   template <typename P, typename = std::enable_if_t<!std::is_same_v<std::remove_cvref_t<P>, ProcessorModel>>>
   explicit ProcessorModel(P&& processor) : processor_(std::forward<P>(processor)) {}
 
+  /// @param value the input to process
+  /// @return processor_(value), wrapped in a Result when it returns a plain Out
   [[nodiscard]] Result<Out> process(In value) override {
     using Outcome = std::invoke_result_t<Processor&, In>;
     if constexpr (std::is_same_v<std::remove_cvref_t<Outcome>, Result<Out>>) {
@@ -402,12 +407,22 @@ template <typename In, typename Out> class MultiActor;
 ///
 /// The actor owns an outgoing MailBox<Out> (see output_mailbox()), drained by a
 /// RingEngine through register_mailbox().
+/// @tparam In the input type
+/// @tparam Out the output type
+/// @tparam Processor invocable as processor(In), returning Out or Result<Out>
+/// @param input the incoming mailbox (consumed by the actor)
+/// @param processor the processing function, invoked concurrently
+/// @param options worker team options; preconditions: 1 <= min_threads <= nominal_threads
+/// <= max_threads and teardown_time >= 0
+/// @return the new MultiActor
 template <typename In, typename Out, typename Processor>
 [[nodiscard]] MultiActor<In, Out> make_multi_actor(MultiMailBox<In> input, Processor&& processor,
                                                    MultiActorOptions options = MultiActorOptions{});
 
 /// The actor handle: a move-only owner of the worker team, the incoming mailbox and the
 /// outgoing result mailbox.
+/// @tparam In the input type processed by the workers
+/// @tparam Out the output type published to the result mailbox
 template <typename In, typename Out> class MultiActor {
 public:
   MultiActor(MultiActor&&) noexcept = default;
@@ -433,17 +448,23 @@ public:
   }
 
   /// A copyable sender view over the incoming mailbox, for producers.
+  /// @return a sender handle over the incoming MultiMailBox
   [[nodiscard]] MultiMailBoxSender<In> sender_mailbox() const { return input_.sender_mailbox(); }
 
   /// The outgoing result mailbox: every accepted input produces one Result<Out>, with
   /// processor failures and cancellations carried inside the result. Drain it on a
   /// RingEngine with register_results() (or register_mailbox() directly, in which case
   /// each item arrives as a Result<Result<Out>>).
+  /// @return a reference to the outgoing result MailBox
   [[nodiscard]] MailBox<Result<Out>>& output_mailbox() noexcept { return output_; }
 
   /// Registers the result mailbox on the engine: callback(RingEngine&, Result<Out>) is
   /// invoked on the engine thread for every result, the terminal close reporting one
   /// Cancelled result. Returns the mailbox sender.
+  /// @tparam Callback invocable as callback(RingEngine&, Result<Out>)
+  /// @param engine the ring draining the result mailbox
+  /// @param callback invoked once per result on the engine thread
+  /// @return the mailbox sender, or a QueueError when registration failed
   template <typename Callback>
   [[nodiscard]] tl::expected<MailBoxSender<Result<Out>>, QueueError> register_results(RingEngine& engine,
                                                                                       Callback&& callback) {
@@ -460,6 +481,8 @@ public:
   }
 
   /// Enqueues an input value (blocking while a bounded incoming mailbox is full).
+  /// @param value the input to enqueue
+  /// @return void on success, or a QueueError (Closed / Full after timeout)
   [[nodiscard]] tl::expected<void, QueueError> enqueue(In value) {
     tl::expected<void, QueueError> result = input_.enqueue(std::move(value));
     request_growth();
@@ -467,6 +490,8 @@ public:
   }
 
   /// Enqueues an input value without blocking (false when a bounded mailbox is full).
+  /// @param value the input to enqueue
+  /// @return true when enqueued, false when the bounded mailbox is full, or a QueueError
   [[nodiscard]] tl::expected<bool, QueueError> try_enqueue(In value) {
     tl::expected<bool, QueueError> result = input_.try_enqueue(std::move(value));
     request_growth();
@@ -476,6 +501,11 @@ public:
   /// Enqueues an input value through a RingEngine continuation. Returns the trigger
   /// OperationId while waiting for a bounded mailbox to free a slot, or
   /// k_invalid_operation_id when the item was enqueued inline.
+  /// @tparam Continuation invocable as continuation(RingEngine&, tl::expected<void, QueueError>)
+  /// @param engine the ring the continuation is parked on
+  /// @param value the input to enqueue
+  /// @param continuation invoked once the enqueue completes
+  /// @return the OperationId of the parked trigger, or k_invalid_operation_id when inline
   template <typename Continuation>
   [[nodiscard]] OperationId enqueue_with_continuation(RingEngine& engine, In value, Continuation&& continuation) {
     const OperationId id =
@@ -485,14 +515,17 @@ public:
   }
 
   /// Number of inputs accepted and not consumed yet.
+  /// @return the number of queued inputs
   [[nodiscard]] std::uint64_t pending_items() const { return input_.pending_items(); }
 
   /// Number of worker threads that are currently alive.
+  /// @return the live worker count
   [[nodiscard]] std::uint32_t thread_count() const {
     return state_ ? state_->live_workers.load(std::memory_order_acquire) : std::uint32_t{0};
   }
 
   /// True once the incoming mailbox was closed.
+  /// @return true when close() was called
   [[nodiscard]] bool closed() const { return input_.closed(); }
 
   /// Closes the incoming mailbox: no more input is accepted, the accepted work is
@@ -571,6 +604,12 @@ template <typename In, typename Out, typename Processor>
 /// value was enqueued inline. Every accepted value produces one Result<Out> in the
 /// actor's output mailbox; correlate concurrent requests with an identifier carried by
 /// In and Out.
+/// @tparam In the actor input type
+/// @tparam Out the actor output type
+/// @param engine the ring the enqueue continuation is parked on
+/// @param destination the actor receiving the value
+/// @param value the input to offload
+/// @return the trigger OperationId, or k_invalid_operation_id when enqueued inline
 template <typename In, typename Out>
 [[nodiscard]] OperationId offload_on(RingEngine& engine, MultiActor<In, Out>& destination, In value) {
   return destination.enqueue_with_continuation(engine, std::move(value),

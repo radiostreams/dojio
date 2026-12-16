@@ -1,5 +1,10 @@
 // demo_async_sha256: asynchronous recursive SHA-256 checksum of a directory tree.
 //
+// Demonstrates: the full callback-style pipeline on one RingEngine — readdir_recursive
+// traversal, fixed-buffer reads via RegisteredMemoryPool::borrow_with_continuation,
+// hashing offloaded to a MultiActor worker pool, and a Limiter bounding in-flight files —
+// with files streamed chunk by chunk so arbitrarily large files are supported.
+//
 // The traversal runs on a dojio::RingEngine (opendir + readdir_recursive), every regular
 // file is opened and read asynchronously with io_uring fixed-buffer reads
 // (IORING_OP_READ_FIXED via dojio::RegisteredMemoryPool::borrow_with_continuation), and

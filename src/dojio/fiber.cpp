@@ -170,6 +170,13 @@ void FiberScheduler::drive_fiber(detail::FiberNode* node) {
       effio::StackOptions{.stack_size = stack_size});
 }
 
+/// Resumes a ready fiber: restores its running/switch bookkeeping, drives it (first
+/// entry starts the body; later entries resume the parked yield/bool continuation),
+/// and on an uncaught exception records it on the owning Switch (or as the root
+/// exception), cancels the siblings and finishes the fiber instead of letting the
+/// exception escape run_loop() with in-flight ring operations. A finished fiber's node
+/// is erased here.
+/// @param fid the fiber to resume
 void FiberScheduler::resume_fiber(FiberId fid) {
   detail::FiberNode* node = find_node(fid);
   if (node == nullptr || node->state == detail::FiberState::Finished) {
@@ -265,6 +272,13 @@ bool FiberScheduler::wake_suspended(FiberId fid, bool cancelled) noexcept {
   return true;
 }
 
+/// Requests cooperative cancellation of a fiber: sets the cancel-requested flag and,
+/// depending on the fiber's state, cancels its in-flight ring operation (WaitingIo:
+/// the fiber is never unwound while the op is in flight, the -ECANCELED CQE wakes it
+/// and submit() reports Cancelled) or wakes it immediately as cancelled (Suspended,
+/// when the wait is cancellable). Ready/Running fibers observe the flag at the next
+/// submit()/sleep()/park. Idempotent.
+/// @param id the fiber to cancel
 void FiberScheduler::cancel_fiber(FiberId id) {
   detail::FiberNode* node = find_node(id);
   if (node == nullptr || node->state == detail::FiberState::Finished) {
@@ -294,6 +308,10 @@ void FiberScheduler::cancel_fiber(FiberId id) {
 
 bool FiberScheduler::current_fiber_cancelled() const noexcept { return is_node_cancelled(running_node_); }
 
+/// Resolves a scheduler deadlock: live fibers remain but the ready queue is empty and
+/// no ring operation is pending. Cancels every fiber, then runs a bounded number of
+/// rounds draining the ready queue and pending CQEs; suspended fibers that nothing can
+/// wake are woken with cancelled = true so they unwind cleanly instead of hanging.
 void FiberScheduler::handle_deadlock() {
   // live fibers remain, the ready queue is empty and no ring op is pending:
   // cancel everything, then run until all fibers are done (bounded, deterministic)
@@ -328,6 +346,11 @@ void FiberScheduler::handle_deadlock() {
   }
 }
 
+/// The scheduler pump: runs ready fibers in bounded batches for fairness
+/// (options_.ready_batch_budget), reaps already-ready CQEs without sleeping while fibers
+/// are runnable (options_.poll_batch_budget), blocks in io_uring_enter(WaitOnce) only
+/// when idle with pending ops, and resolves a deadlock via handle_deadlock(). Exits when
+/// every fiber is finished.
 void FiberScheduler::run_loop() {
   while (live_fibers_ > 0) {
     // 1. run a bounded batch of ready fibers for fairness

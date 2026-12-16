@@ -58,18 +58,29 @@ inline constexpr std::uint64_t k_sockaddr_storage_size = 128;
 /// RingEngine::submit.
 template <std::uint64_t N> class StaticBuffer {
 public:
+  /// Element type of the buffer, always std::byte.
   using value_type = std::byte;
+  /// Compile-time size of the buffer, in bytes.
   static constexpr std::uint64_t static_size = N;
 
+  /// Default construction: a zero-initialized buffer of N bytes.
   StaticBuffer() = default;
 
+  /// Mutable data pointer to the N-byte storage.
+  /// @return pointer to the first byte of the internal storage
   [[nodiscard]] std::byte* data() noexcept { return storage_.data(); }
+  /// Const data pointer to the N-byte storage.
+  /// @return pointer to the first byte of the internal storage
   [[nodiscard]] const std::byte* data() const noexcept { return storage_.data(); }
+  /// Size of the buffer, always N.
+  /// @return the compile-time size N, in bytes
   [[nodiscard]] static constexpr std::uint64_t size() noexcept { return N; }
 
   /// View of the whole buffer.
+  /// @return a span covering all N bytes of the buffer
   [[nodiscard]] std::span<std::byte> span() noexcept { return std::span<std::byte>{storage_}; }
   /// View of the whole buffer.
+  /// @return a const span covering all N bytes of the buffer
   [[nodiscard]] std::span<const std::byte> span() const noexcept { return std::span<const std::byte>{storage_}; }
 
 private:

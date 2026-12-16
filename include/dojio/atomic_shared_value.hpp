@@ -109,6 +109,9 @@ public:
 
   /// Creates the value in a single allocation from std::pmr::new_delete_resource(),
   /// constructed with the given arguments.
+  /// @tparam Args constructor argument types of T
+  /// @param args arguments forwarded to the T constructor
+  /// @return a handle owning the newly created value with use_count() == 1
   template <typename... Args> [[nodiscard]] static AtomicSharedValue make(Args&&... args) {
     return make_with_allocator(std::pmr::new_delete_resource(), std::forward<Args>(args)...);
   }
@@ -116,6 +119,8 @@ public:
   /// Creates the value in a single allocation from std::pmr::new_delete_resource(),
   /// move constructed from value. Unlike the variadic overload it also accepts a braced
   /// initializer list.
+  /// @param value the value to move into the allocation
+  /// @return a handle owning the newly created value with use_count() == 1
   [[nodiscard]] static AtomicSharedValue make(T&& value) {
     return make_with_allocator(std::pmr::new_delete_resource(), std::move(value));
   }
@@ -124,6 +129,10 @@ public:
   /// resource and the value itself, constructed with the remaining arguments. resource
   /// is the std::pmr memory resource the allocation is made from. On construction
   /// failure the storage is returned to the resource and the exception is propagated.
+  /// @tparam Args constructor argument types of T
+  /// @param resource the std::pmr memory resource the allocation is made from (must not be null)
+  /// @param args arguments forwarded to the T constructor
+  /// @return a handle owning the newly created value with use_count() == 1
   template <typename... Args>
   [[nodiscard]] static AtomicSharedValue make_with_allocator(std::pmr::memory_resource* resource, Args&&... args) {
     return build(resource, std::forward<Args>(args)...);
@@ -131,19 +140,26 @@ public:
 
   /// Same as the variadic make_with_allocator(), the value being move constructed from
   /// value. Unlike the variadic overload it also accepts a braced initializer list.
+  /// @param resource the std::pmr memory resource the allocation is made from (must not be null)
+  /// @param value the value to move into the allocation
+  /// @return a handle owning the newly created value with use_count() == 1
   [[nodiscard]] static AtomicSharedValue make_with_allocator(std::pmr::memory_resource* resource, T&& value) {
     return build(resource, std::move(value));
   }
 
+  /// @return true when the handle owns nothing (use_count() == 0)
   [[nodiscard]] bool empty() const noexcept { return control_ == nullptr; }
+  /// @return true when the handle owns a value
   [[nodiscard]] explicit operator bool() const noexcept { return control_ != nullptr; }
 
   /// Number of references to the value (0 when empty).
+  /// @return the current atomic reference count, or 0 for an empty handle
   [[nodiscard]] std::uint64_t use_count() const noexcept {
     return control_ != nullptr ? control_->count.load(std::memory_order_relaxed) : 0;
   }
 
   /// The memory resource the single allocation came from (nullptr when empty).
+  /// @return the std::pmr memory resource passed to make_with_allocator(), or nullptr when empty
   [[nodiscard]] std::pmr::memory_resource* resource() const noexcept {
     return control_ != nullptr ? control_->resource : nullptr;
   }
@@ -151,6 +167,7 @@ public:
   /// Mutable reference to the value, without owning a reference and without any
   /// synchronization. The caller is responsible for the synchronization and for keeping
   /// a handle alive. Precondition: the handle is not empty.
+  /// @return a mutable reference to the shared value
   [[nodiscard]] T& operator*() const {
     enforce_precondition(control_ != nullptr);
     return control_->value;
@@ -159,6 +176,7 @@ public:
   /// Pointer to the value, without owning a reference and without any synchronization.
   /// The caller is responsible for the synchronization and for keeping a handle alive.
   /// Precondition: the handle is not empty.
+  /// @return a pointer to the shared value
   [[nodiscard]] T* operator->() const {
     enforce_precondition(control_ != nullptr);
     return &control_->value;
@@ -179,6 +197,10 @@ private:
 
   /// Allocates the control block (reference count, memory resource and value) and
   /// constructs the value with the given arguments.
+  /// @tparam Args constructor argument types of T
+  /// @param resource memory resource the control block is allocated from (must not be null)
+  /// @param args arguments forwarded to the T constructor
+  /// @return a handle owning the new control block
   template <typename... Args>
   [[nodiscard]] static AtomicSharedValue build(std::pmr::memory_resource* resource, Args&&... args) {
     enforce_precondition(resource != nullptr);
@@ -197,6 +219,7 @@ private:
 
   /// Drops one reference, destroying and deallocating the control block with the last
   /// one.
+  /// @param control the control block to release (must not be null)
   static void release_control(Control* control) noexcept {
     if (control->count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       std::pmr::memory_resource* resource = control->resource;

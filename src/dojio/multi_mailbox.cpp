@@ -78,6 +78,10 @@ bool wait_eventfd(std::int32_t fd) {
   }
 }
 
+/// Waits at most `timeout` for one eventfd token, then consumes it. Returns true when
+/// a token was consumed, false on timeout or wait failure. Uses one absolute deadline
+/// (recomputed on EINTR) so a retry never extends the original budget, then falls back to
+/// a plain read(2) once poll(2) reports the descriptor readable.
 bool wait_eventfd_for(std::int32_t fd, std::chrono::milliseconds timeout) {
   pollfd descriptor{};
   descriptor.fd = static_cast<int>(fd);

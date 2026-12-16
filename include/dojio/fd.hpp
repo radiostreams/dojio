@@ -40,15 +40,21 @@ namespace dojio {
 /// explicitly submitted to a Close operation.
 class FileDescriptor {
 public:
+  /// Default construction: an invalid handle (value() == -1).
   constexpr FileDescriptor() = default;
+  /// Wraps a raw descriptor. The handle stays non-owning: the caller keeps
+  /// the responsibility of closing fd (or of submitting it to a CloseOp).
   constexpr explicit FileDescriptor(std::int32_t fd) : fd_(fd) {}
 
   /// Raw descriptor value.
+  /// @return the wrapped raw descriptor, or -1 for a default-constructed handle
   [[nodiscard]] constexpr std::int32_t value() const { return fd_; }
 
   /// True when the handle wraps a valid (non negative) descriptor.
+  /// @return true if value() >= 0, false otherwise
   [[nodiscard]] constexpr explicit operator bool() const { return fd_ >= 0; }
 
+  /// Value equality on the wrapped raw descriptor.
   constexpr bool operator==(const FileDescriptor& other) const = default;
 
 private:

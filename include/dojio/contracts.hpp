@@ -45,6 +45,7 @@ namespace dojio {
 namespace intern {
 
 /// Logs a contract failure at the given location and throws a std::logic_error.
+/// @param loc source location of the failed contract check
 [[noreturn]] void log_and_throw(const std::source_location& loc);
 
 // Ugly hack to enforce a fail method that is properly supported within constexpr in C++20
@@ -54,6 +55,7 @@ namespace intern {
 // - std::abort is not properly marked as constexpr
 
 /// Aborts a constexpr evaluation or a runtime execution at the given location.
+/// @param location source location of the failed contract check (unused at runtime)
 [[noreturn]] constexpr void compile_time_enforce(const std::source_location&) {
   // std abort is somewhat tolerated in constant evaluated expression by GCC and clang
 #if (defined __GNUG__) && !(defined __clang__)
@@ -76,6 +78,9 @@ namespace intern {
 } // namespace intern
 
 /// Enforces a runtime (or constexpr) precondition, throwing on failure.
+/// @param condition the condition that must hold
+/// @param location source location reported on failure (defaults to the call site)
+/// On failure: throws std::logic_error at runtime, fails compilation in a constant expression.
 constexpr void enforce_precondition(bool condition,
                                     const std::source_location location = std::source_location::current()) {
   if (!condition) [[unlikely]] {
@@ -91,6 +96,9 @@ constexpr void enforce_precondition(bool condition,
 /// Intended for class invariants (checked e.g. in constructors and destructors);
 /// a violation is a bug, and in a noexcept context (like a destructor) the thrown
 /// std::logic_error turns into std::terminate.
+/// @param condition the invariant that must hold
+/// @param location source location reported on failure (defaults to the call site)
+/// On failure: throws std::logic_error at runtime, fails compilation in a constant expression.
 constexpr void enforce_invariant(bool condition,
                                  const std::source_location location = std::source_location::current()) {
   if (!condition) [[unlikely]] {
@@ -103,6 +111,8 @@ constexpr void enforce_invariant(bool condition,
 }
 
 /// Marks a code path as unreachable, throwing if it is executed.
+/// @param location source location reported if the path is reached (defaults to the call site)
+/// Postcondition: this function never returns normally.
 [[noreturn]] constexpr void unreachable(const std::source_location location = std::source_location::current()) {
   if (std::is_constant_evaluated()) {
     intern::compile_time_enforce(location);

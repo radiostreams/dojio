@@ -39,15 +39,23 @@ namespace dojio {
 /// action completes successfully once the duration has elapsed.
 class Timer {
 public:
+  /// Duration type used by the timer, nanosecond resolution.
   using Duration = std::chrono::nanoseconds;
 
+  /// Default construction: a zero-duration timer.
   constexpr Timer() = default;
 
+  /// Arms a timer for the given duration (truncated to nanoseconds).
+  /// @tparam Rep numeric representation of the duration
+  /// @tparam Period period (ratio) of the duration
+  /// @param duration the timeout to arm, truncated to nanosecond resolution
+  /// Precondition: the duration is not negative (enforced at submit time).
   template <typename Rep, typename Period>
   constexpr explicit Timer(std::chrono::duration<Rep, Period> duration)
       : duration_(std::chrono::duration_cast<Duration>(duration)) {}
 
   /// Requested timeout.
+  /// @return the duration armed at construction
   [[nodiscard]] constexpr Duration duration() const noexcept { return duration_; }
 
 private:

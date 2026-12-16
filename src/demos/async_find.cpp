@@ -1,5 +1,8 @@
 // demo_async_find: an asynchronous, io_uring-driven recursive directory listing.
 //
+// Demonstrates: readdir_recursive — the library's async find(1) — driven by a single
+// dojio::RingEngine with plain completion callbacks (no fibers).
+//
 // Lists every entry under a root directory, depth-first and in order, like find(1),
 // but drives the traversal through a dojio::RingEngine (opendir + readdir) instead
 // of blocking POSIX calls. The traversal is asynchronous: after every getdents64 bulk

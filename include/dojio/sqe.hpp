@@ -40,28 +40,28 @@ namespace dojio {
 /// These are the stable kernel uapi ABI values of the io_uring opcodes; the library
 /// maps them onto the real kernel SQE, so no <linux/io_uring.h> is needed here.
 enum class IoOp : std::uint8_t {
-  Fsync = 3,        // IORING_OP_FSYNC
-  ReadFixed = 4,    // IORING_OP_READ_FIXED
-  WriteFixed = 5,   // IORING_OP_WRITE_FIXED
-  SendMsg = 9,      // IORING_OP_SENDMSG
-  RecvMsg = 10,     // IORING_OP_RECVMSG
-  Timeout = 11,     // IORING_OP_TIMEOUT
-  Accept = 13,      // IORING_OP_ACCEPT
-  AsyncCancel = 14, // IORING_OP_ASYNC_CANCEL
-  Connect = 16,     // IORING_OP_CONNECT
-  OpenAt = 18,      // IORING_OP_OPENAT
-  Close = 19,       // IORING_OP_CLOSE
-  Statx = 21,       // IORING_OP_STATX
-  Read = 22,        // IORING_OP_READ
-  Write = 23,       // IORING_OP_WRITE
-  Send = 26,        // IORING_OP_SEND
-  Recv = 27,        // IORING_OP_RECV
-  UnlinkAt = 36,    // IORING_OP_UNLINKAT
-  MkdirAt = 37,     // IORING_OP_MKDIRAT
-  Ftruncate = 55,   // IORING_OP_FTRUNCATE
-  Bind = 56,        // IORING_OP_BIND
-  Listen = 57,      // IORING_OP_LISTEN
-  Pipe = 62,        // IORING_OP_PIPE
+  Fsync = 3,        ///< IORING_OP_FSYNC
+  ReadFixed = 4,    ///< IORING_OP_READ_FIXED
+  WriteFixed = 5,   ///< IORING_OP_WRITE_FIXED
+  SendMsg = 9,      ///< IORING_OP_SENDMSG
+  RecvMsg = 10,     ///< IORING_OP_RECVMSG
+  Timeout = 11,     ///< IORING_OP_TIMEOUT
+  Accept = 13,      ///< IORING_OP_ACCEPT
+  AsyncCancel = 14, ///< IORING_OP_ASYNC_CANCEL
+  Connect = 16,     ///< IORING_OP_CONNECT
+  OpenAt = 18,      ///< IORING_OP_OPENAT
+  Close = 19,       ///< IORING_OP_CLOSE
+  Statx = 21,       ///< IORING_OP_STATX
+  Read = 22,        ///< IORING_OP_READ
+  Write = 23,       ///< IORING_OP_WRITE
+  Send = 26,        ///< IORING_OP_SEND
+  Recv = 27,        ///< IORING_OP_RECV
+  UnlinkAt = 36,    ///< IORING_OP_UNLINKAT
+  MkdirAt = 37,     ///< IORING_OP_MKDIRAT
+  Ftruncate = 55,   ///< IORING_OP_FTRUNCATE
+  Bind = 56,        ///< IORING_OP_BIND
+  Listen = 57,      ///< IORING_OP_LISTEN
+  Pipe = 62,        ///< IORING_OP_PIPE
 };
 
 /// Plain-old-data mirror of the kernel io_uring SQE fields used by dojio.
@@ -71,15 +71,15 @@ enum class IoOp : std::uint8_t {
 /// mirror in the public header lets the public API stay free of any Linux
 /// internal type.
 struct Sqe {
-  std::uint8_t opcode = 0;    // IoOp
-  std::int32_t fd = -1;       // target file descriptor (k_at_fdcwd for open(2)-style open_at)
-  std::uint64_t off = 0;      // file offset (-1 for the current position)
-  std::uint64_t addr = 0;     // buffer / path / timespec pointer
-  std::uint64_t addr2 = 0;    // secondary pointer (statx buffer, accept addr_len)
-  std::uint32_t len = 0;      // buffer length / mode / timeout count / statx mask
-  std::uint32_t op_flags = 0; // open_flags / statx_flags / accept_flags / msg_flags / timeout_flags
-  std::uint64_t user_data = 0;
-  std::uint16_t buf_index = 0; // fixed buffer index for READ_FIXED / WRITE_FIXED
+  std::uint8_t opcode = 0;     ///< IoOp value
+  std::int32_t fd = -1;        ///< target file descriptor (k_at_fdcwd for open(2)-style open_at)
+  std::uint64_t off = 0;       ///< file offset (~0 for the current position)
+  std::uint64_t addr = 0;      ///< buffer / path / timespec pointer
+  std::uint64_t addr2 = 0;     ///< secondary pointer (statx buffer, accept addr_len)
+  std::uint32_t len = 0;       ///< buffer length / mode / timeout count / statx mask
+  std::uint32_t op_flags = 0;  ///< open_flags / statx_flags / accept_flags / msg_flags / timeout_flags
+  std::uint64_t user_data = 0; ///< opaque value copied back in the CQE (the OperationId)
+  std::uint16_t buf_index = 0; ///< fixed buffer index for READ_FIXED / WRITE_FIXED
 };
 
 /// The opcodes of the syscall-backed operations the running kernel actually
@@ -107,8 +107,11 @@ struct OpCapabilities {
   std::bitset<count> supported{};
 
   /// True when the running kernel exposes the opcode backing the given offset.
+  /// @param offset one of the static constexpr bit offsets (bind_listen, ftruncate, ...)
+  /// @return true if the corresponding io_uring opcode is supported by the running kernel
   [[nodiscard]] bool has(std::uint8_t offset) const noexcept { return supported[offset]; }
   /// Marks the opcode backing the given offset as exposed.
+  /// @param offset one of the static constexpr bit offsets (bind_listen, ftruncate, ...)
   void set(std::uint8_t offset) noexcept { supported[offset] = true; }
 };
 
