@@ -197,93 +197,6 @@ TEST_CASE("Promise<T>: multiple awaiters resolved by one fiber; cancelling one w
   });
 }
 
-TEST_CASE("Channel<T>: bounded capacity 2, 4 producers x 4 consumers, 1000 items, exact sum, clean close") {
-  run_fiber([&] {
-    // hoisted to the root body frame so the forked children's captures stay valid
-    dojio::effio::Channel<std::int32_t> chan{2};
-    constexpr std::int32_t k_items = 1000;
-    std::int64_t consumed_sum = 0;
-    std::int32_t consumed_count = 0;
-    std::int32_t producers_done = 0;
-    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
-      for (std::int32_t c = 0; c < 4; ++c) {
-        sw.fork([&] {
-          for (std::int32_t i = 0; i < k_items / 4; ++i) {
-            auto r = chan.send(i);
-            if (!r.has_value()) {
-              return;
-            }
-          }
-          producers_done += 1;
-        });
-      }
-      for (std::int32_t c = 0; c < 4; ++c) {
-        sw.fork([&] {
-          for (;;) {
-            auto r = chan.recv();
-            if (!r.has_value()) {
-              return; // closed or cancelled
-            }
-            consumed_sum += *r;
-            consumed_count += 1;
-            if (consumed_count >= k_items) {
-              chan.close();
-              return;
-            }
-          }
-        });
-      }
-      sw.fork([&] {
-        // close once all producers are done
-        while (producers_done < 4) {
-          dojio::effio::yield();
-        }
-        // drain: consumers stop at k_items and close; make sure close happens
-        chan.close();
-      });
-      CHECK(consumed_count == 0);
-    });
-    // after the switch, all items were exchanged exactly once:
-    // sum of 4 * (0 + 1 + ... + 249) = 4 * 249*250/2 = 124500
-  });
-  // verify the sum via a second run capturing it
-  auto sum_res = run_fiber([&] {
-    std::int64_t consumed_sum = 0;
-    std::int32_t consumed_count = 0;
-    dojio::effio::Channel<std::int32_t> chan{2};
-    constexpr std::int32_t k_items = 1000;
-    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
-      for (std::int32_t c = 0; c < 4; ++c) {
-        sw.fork([&] {
-          for (std::int32_t i = 0; i < k_items / 4; ++i) {
-            static_cast<void>(chan.send(i));
-          }
-        });
-      }
-      for (std::int32_t c = 0; c < 4; ++c) {
-        sw.fork([&] {
-          for (;;) {
-            auto r = chan.recv();
-            if (!r.has_value()) {
-              return;
-            }
-            consumed_sum += *r;
-            consumed_count += 1;
-            if (consumed_count >= k_items) {
-              chan.close();
-              return;
-            }
-          }
-        });
-      }
-    });
-    CHECK(consumed_count == 1000);
-    return consumed_sum;
-  });
-  REQUIRE(sum_res.has_value());
-  CHECK(*sum_res == 124500);
-}
-
 TEST_CASE("Mutex: mutual exclusion across fibers that yield inside the critical section") {
   run_fiber([&] {
     dojio::effio::Mutex mutex;
@@ -510,7 +423,7 @@ TEST_CASE("effio::both propagates child exceptions, cancels sibling, and support
   CHECK(elapsed < std::chrono::milliseconds(500));
 }
 
-TEST_CASE("Semaphore and Channel do not lose wakeups when the front waiter is cancelled") {
+TEST_CASE("Semaphore does not lose wakeups when the front waiter is cancelled") {
   run_fiber([&] {
     dojio::effio::Semaphore sem{0};
     bool w1_cancelled = false;
@@ -541,60 +454,6 @@ TEST_CASE("Semaphore and Channel do not lose wakeups when the front waiter is ca
     });
     CHECK(w1_cancelled);
     CHECK(w2_acquired);
-
-    // Same lost-wakeup test on Channel::recv
-    dojio::effio::Channel<std::int32_t> chan{1};
-    bool c1_cancelled = false;
-    std::int32_t c2_value = 0;
-    dojio::effio::Switch::run([&](dojio::effio::Switch& outer) {
-      outer.fork([&] {
-        dojio::effio::Switch::run([&](dojio::effio::Switch& inner) {
-          inner.fork([&] {
-            auto r = chan.recv();
-            c1_cancelled = !r.has_value() && is_cancelled(r.error());
-          });
-          inner.fork([&] {
-            dojio::effio::yield();
-            dojio::effio::yield();
-            inner.cancel();
-          });
-        });
-        CHECK(chan.send(42).has_value());
-      });
-      outer.fork([&] {
-        dojio::effio::yield(); // park strictly after receiver 1
-        auto r = chan.recv();
-        if (r.has_value()) {
-          c2_value = *r;
-        }
-      });
-    });
-    CHECK(c1_cancelled);
-    CHECK(c2_value == 42);
-  });
-}
-
-TEST_CASE("Channel::recv drains buffered items after close() before reporting EPIPE") {
-  run_fiber([&] {
-    dojio::effio::Channel<std::int32_t> chan{4};
-    CHECK(chan.send(10).has_value());
-    CHECK(chan.send(20).has_value());
-    CHECK(chan.send(30).has_value());
-    chan.close();
-
-    auto r1 = chan.recv();
-    auto r2 = chan.recv();
-    auto r3 = chan.recv();
-    auto r4 = chan.recv();
-    REQUIRE(r1.has_value());
-    REQUIRE(r2.has_value());
-    REQUIRE(r3.has_value());
-    CHECK(*r1 == 10);
-    CHECK(*r2 == 20);
-    CHECK(*r3 == 30);
-    CHECK_FALSE(r4.has_value());
-    CHECK(std::holds_alternative<dojio::IoError>(r4.error()));
-    CHECK(std::get<dojio::IoError>(r4.error()).value == -EPIPE);
   });
 }
 

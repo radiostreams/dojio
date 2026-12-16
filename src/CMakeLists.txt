@@ -273,6 +273,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         SOURCES "demos/effio_find.cpp"
         LIBS dojio fmt::fmt
     )
+    # two effio::run schedulers on two threads ping-pong through mailboxes
+    dojio_add_demo(effio_demo_interthread
+        SOURCES "demos/effio_demo_interthread.cpp"
+        LIBS dojio fmt::fmt
+    )
 endif()
 
 # the demos are end-to-end programs: running them through CTest exercises the whole
@@ -292,12 +297,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME demo_effio_tcp_hello_test COMMAND demo_effio_tcp_hello 2 500 42124)
     add_test(NAME demo_effio_file_rw_test COMMAND demo_effio_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME demo_effio_find_test COMMAND demo_effio_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
+    add_test(NAME effio_demo_interthread_test COMMAND effio_demo_interthread 2000 100)
 
     # the demos use fixed ports and write large files: keep them from running
     # concurrently with each other or with a parallel `ctest -j`
     set_tests_properties(
         demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test demo_find_test demo_sha256_test
         demo_effio_udp_pingpong_test demo_effio_tcp_hello_test demo_effio_file_rw_test demo_effio_find_test
+        effio_demo_interthread_test
         PROPERTIES
             LABELS "demo"
             RUN_SERIAL TRUE

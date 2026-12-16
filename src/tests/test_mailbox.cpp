@@ -435,3 +435,74 @@ TEST_CASE("MailBox dequeue_for times out, wakes on an item, and reports Closed")
   REQUIRE_FALSE(closed.has_value());
   CHECK(closed.error() == dojio::QueueError::Closed);
 }
+
+TEST_CASE("MailBox dequeue inside an effio fiber yields until an item arrives") {
+  dojio::MailBox<std::uint64_t> mailbox = dojio::make_mailbox<std::uint64_t>();
+  auto sender = mailbox.sender_mailbox();
+
+  auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&] {
+    bool sibling_ran = false;
+    std::uint64_t received = 0;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        ItemResult item = mailbox.dequeue();
+        if (item.has_value()) {
+          received = *item;
+        }
+      });
+      sw.fork([&] {
+        sibling_ran = true;
+        dojio::effio::yield();
+        static_cast<void>(sender.try_enqueue(std::uint64_t{42}));
+      });
+    });
+    return sibling_ran && received == 42;
+  });
+  REQUIRE(result.has_value());
+  CHECK(*result);
+}
+
+TEST_CASE("MailBox close wakes an effio fiber blocked in dequeue") {
+  dojio::MailBox<std::uint64_t> mailbox = dojio::make_mailbox<std::uint64_t>();
+
+  auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&] {
+    bool closed = false;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        ItemResult item = mailbox.dequeue();
+        closed = !item.has_value() && item.error() == dojio::QueueError::Closed;
+      });
+      sw.fork([&] {
+        dojio::effio::yield();
+        mailbox.close();
+      });
+    });
+    return closed;
+  });
+  REQUIRE(result.has_value());
+  CHECK(*result);
+}
+
+TEST_CASE("MailBox dequeue_for times out inside an effio fiber without blocking the scheduler") {
+  dojio::MailBox<std::uint64_t> mailbox = dojio::make_mailbox<std::uint64_t>();
+
+  auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&] {
+    bool sibling_ran = false;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        auto item = mailbox.dequeue_for(std::chrono::milliseconds{10});
+        CHECK(item.has_value());
+        if (item.has_value()) {
+          CHECK_FALSE(item->has_value());
+        }
+      });
+      sw.fork([&] {
+        sibling_ran = true;
+        dojio::effio::yield();
+      });
+    });
+    return sibling_ran;
+  });
+  REQUIRE(result.has_value());
+  CHECK(*result);
+}

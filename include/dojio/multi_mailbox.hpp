@@ -48,6 +48,7 @@
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
+#include <dojio/fiber.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/ring_engine.hpp>
@@ -73,13 +74,14 @@
 //
 // Sleeping / notification: the receiver side owns one EFD_SEMAPHORE eventfd. A waiter
 // that cannot make progress records itself in waiting_receivers and sleeps (a blocking
-// read, a poll(2) with timeout, or an IORING_OP_READ registered on the eventfd for the
-// ring continuations). A notifier *claims* one waiter (decrements the counter) and
-// writes one token, so at most one token per sleeping waiter is ever in flight: a burst
-// of pushes while a single receiver sleeps writes one token, not one per push. This
-// keeps W + T >= S (W unnotified waiters, T tokens in flight, S sleeping waiters), which
-// is what makes the protocol lost-wakeup free. Senders only wait on the space eventfd
-// while a bounded mailbox is full (MultiMailBoxOptions::max_items).
+// read, a poll(2) with timeout, an IORING_OP_READ registered on the eventfd for the
+// ring continuations, or the same read submitted through the current fiber scheduler
+// when dequeue() is called inside an effio fiber). A notifier *claims* one waiter
+// (decrements the counter) and writes one token, so at most one token per sleeping waiter
+// is ever in flight: a burst of pushes while a single receiver sleeps writes one token,
+// not one per push. This keeps W + T >= S (W unnotified waiters, T tokens in flight, S
+// sleeping waiters), which is what makes the protocol lost-wakeup free. Senders only wait
+// on the space eventfd while a bounded mailbox is full (MultiMailBoxOptions::max_items).
 
 namespace dojio {
 
@@ -131,6 +133,55 @@ void close_eventfd(std::int32_t fd);
 /// Number of bytes of the eventfd counter read by the ring-based waiters (a single
 /// std::uint64_t).
 inline constexpr std::uint64_t k_eventfd_read_size = 8;
+
+/// Outcome of a fiber-aware eventfd wait.
+enum class FiberEventfdWait : std::uint8_t {
+  Signalled = 0, ///< one token was consumed
+  TimedOut = 1,  ///< the timeout expired before a token arrived
+  Failed = 2,    ///< the wait was cancelled or the read failed
+};
+
+/// True when the current OS thread is executing an effio fiber.
+[[nodiscard]] inline bool running_in_fiber() noexcept { return effio::detail::current_scheduler() != nullptr; }
+
+/// Waits for one eventfd token by suspending the current fiber on the scheduler's
+/// RingEngine instead of blocking the OS thread. Returns false when the wait was
+/// cancelled or the read failed.
+[[nodiscard]] inline bool wait_eventfd_in_fiber(std::int32_t fd) {
+  try {
+    const auto result = effio::submit(dojio::read(FileDescriptor{fd}, StaticBuffer<k_eventfd_read_size>{}));
+    return result.has_value();
+  } catch (...) {
+    return false;
+  }
+}
+
+/// Timed fiber-aware eventfd wait: races the eventfd read against a timer on the
+/// current fiber's RingEngine. A timeout does not consume an eventfd token.
+[[nodiscard]] inline FiberEventfdWait wait_eventfd_in_fiber_for(std::int32_t fd, std::chrono::milliseconds timeout) {
+  if (timeout <= std::chrono::milliseconds{0}) {
+    return FiberEventfdWait::TimedOut;
+  }
+  const Timer::Duration duration = std::chrono::duration_cast<Timer::Duration>(timeout);
+  try {
+    auto raced = effio::with_timeout(duration, [fd]() -> bool {
+      try {
+        return effio::submit(dojio::read(FileDescriptor{fd}, StaticBuffer<k_eventfd_read_size>{})).has_value();
+      } catch (...) {
+        return false;
+      }
+    });
+    if (!raced.has_value()) {
+      if (effio::check_cancelled()) {
+        return FiberEventfdWait::Failed;
+      }
+      return FiberEventfdWait::TimedOut;
+    }
+    return *raced ? FiberEventfdWait::Signalled : FiberEventfdWait::Failed;
+  } catch (...) {
+    return FiberEventfdWait::Failed;
+  }
+}
 
 /// A pooled mailbox slot: an optional value plus the intrusive links of the free list
 /// and of the FIFO. Nodes never move after allocation, so a node address is a stable
@@ -359,12 +410,89 @@ template <typename T> [[nodiscard]] std::uint64_t queue_size(const MultiMailBoxS
   return state.size;
 }
 
+/// Undoes the receiver wakeup registration of a fiber waiter whose eventfd read was
+/// cancelled or failed without consuming a token.
+template <typename T> void rollback_fiber_receiver(MultiMailBoxState<T>& state) {
+  std::lock_guard<std::mutex> lock{state.mutex};
+  if (state.waiting_receivers > 0) {
+    state.waiting_receivers -= 1;
+  }
+}
+
+/// Fiber-aware dequeue: parks the current fiber on the item eventfd instead of
+/// blocking the OS thread. Returns the oldest item, an empty optional when the timeout
+/// expired (or, without a timeout, never), or QueueError::Closed when the mailbox is
+/// closed and drained.
+template <typename T>
+[[nodiscard]] tl::expected<std::optional<T>, QueueError>
+fiber_dequeue(MultiMailBoxState<T>& state, std::optional<std::chrono::milliseconds> timeout) {
+  const std::optional<std::chrono::steady_clock::time_point> deadline =
+      timeout.has_value()
+          ? std::optional<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now() + *timeout)
+          : std::nullopt;
+  for (;;) {
+    std::optional<T> item;
+    bool closed = false;
+    bool timed_out = false;
+    std::int32_t notify_fd = -1;
+    {
+      std::lock_guard<std::mutex> lock{state.mutex};
+      if (!queue_empty(state)) {
+        item.emplace(pop_front(state));
+        notify_fd = claim_space_notify_fd(state);
+      } else if (state.closed) {
+        closed = true;
+      } else if (deadline.has_value() && std::chrono::steady_clock::now() >= *deadline) {
+        timed_out = true;
+      } else {
+        state.waiting_receivers += 1;
+      }
+    }
+    if (notify_fd >= 0) {
+      notify_eventfd(notify_fd, 1);
+    }
+    if (item.has_value()) {
+      return item;
+    }
+    if (closed) {
+      return tl::unexpected(QueueError::Closed);
+    }
+    if (timed_out) {
+      return std::optional<T>{};
+    }
+    FiberEventfdWait wait_status = FiberEventfdWait::Signalled;
+    if (deadline.has_value()) {
+      const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+      if (now >= *deadline) {
+        rollback_fiber_receiver(state);
+        return std::optional<T>{};
+      }
+      const std::chrono::milliseconds remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now);
+      wait_status = wait_eventfd_in_fiber_for(state.item_event, remaining);
+    } else {
+      wait_status = wait_eventfd_in_fiber(state.item_event) ? FiberEventfdWait::Signalled : FiberEventfdWait::Failed;
+    }
+    if (wait_status == FiberEventfdWait::TimedOut) {
+      rollback_fiber_receiver(state);
+      return std::optional<T>{};
+    }
+    if (wait_status == FiberEventfdWait::Failed) {
+      rollback_fiber_receiver(state);
+      return tl::unexpected(QueueError::Closed);
+    }
+  }
+}
+
 /// Dequeues for a thread waiter. Returns the oldest item, an empty optional when the
 /// timeout expired (or, without a timeout, never), or QueueError::Closed when the
 /// mailbox is closed and drained.
 template <typename T>
 [[nodiscard]] tl::expected<std::optional<T>, QueueError>
 thread_dequeue(MultiMailBoxState<T>& state, std::optional<std::chrono::milliseconds> timeout) {
+  if (running_in_fiber()) {
+    return fiber_dequeue(state, timeout);
+  }
   const std::optional<std::chrono::steady_clock::time_point> deadline =
       timeout.has_value()
           ? std::optional<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now() + *timeout)
@@ -476,7 +604,7 @@ template <typename T, typename Continuation> struct ReceiverContinuation {
 /// token (read error, cancellation, submit failure). Precondition: the handle is not
 /// empty.
 template <typename Context, typename T>
-void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::*waiting_field) {
+void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::* waiting_field) {
   MultiMailBoxState<T>& state = *context->queue_;
   std::lock_guard<std::mutex> lock{state.mutex};
   if (state.*waiting_field > 0) {
@@ -764,7 +892,9 @@ public:
   }
 
   /// Blocking enqueue: waits (on the space eventfd) while a bounded mailbox is full.
-  /// Returns QueueError::Closed when the mailbox is (or becomes) closed.
+  /// When called from an effio fiber, suspends the fiber on the RingEngine instead of
+  /// blocking the OS thread. Returns QueueError::Closed when the mailbox is (or becomes)
+  /// closed.
   [[nodiscard]] tl::expected<void, QueueError> enqueue(T value) {
     if (queue_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -797,7 +927,9 @@ public:
         }
         return {};
       }
-      if (!detail::wait_eventfd(queue_->space_event)) {
+      const bool signalled = detail::running_in_fiber() ? detail::wait_eventfd_in_fiber(queue_->space_event)
+                                                        : detail::wait_eventfd(queue_->space_event);
+      if (!signalled) {
         detail::MultiMailBoxState<T>& state = *queue_;
         std::lock_guard<std::mutex> lock{state.mutex};
         if (state.waiting_senders > 0) {
@@ -911,7 +1043,9 @@ public:
   }
 
   /// Blocking dequeue: waits on the mailbox condition variable while the mailbox is
-  /// empty. Returns QueueError::Closed once the mailbox is closed and drained.
+  /// empty. When called from an effio fiber, suspends the fiber on the item eventfd via
+  /// the RingEngine instead of blocking the OS thread. Returns QueueError::Closed once
+  /// the mailbox is closed and drained.
   [[nodiscard]] tl::expected<T, QueueError> dequeue() {
     if (queue_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -926,7 +1060,7 @@ public:
 
   /// Dequeue with a timeout: returns an item, an empty optional when no item became
   /// available before the timeout, or QueueError::Closed when the mailbox is closed and
-  /// drained.
+  /// drained. Fiber-aware like dequeue().
   [[nodiscard]] tl::expected<std::optional<T>, QueueError> dequeue_for(std::chrono::milliseconds timeout) {
     if (queue_.empty()) {
       return tl::unexpected(QueueError::Closed);

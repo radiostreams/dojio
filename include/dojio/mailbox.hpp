@@ -69,6 +69,8 @@
 // Notification: one EFD_SEMAPHORE eventfd wakes the consumer. A producer that observes
 // the consumer asleep writes exactly one token. Close() claims the same flag, so the
 // protocol is lost-wakeup free; a stale token only causes one extra empty iteration.
+// Inside an effio fiber, dequeue() suspends the fiber on that eventfd through the
+// current scheduler's RingEngine instead of blocking the OS thread.
 //
 // Close versus in-flight producers: producers track themselves in active_producers.
 // An empty consumer reports Closed only when the mailbox is closed, no producer is in
@@ -236,9 +238,86 @@ template <typename T> void clear_waiting(MailBoxState<T>& state) noexcept {
   state.waiting.store(false, std::memory_order_seq_cst);
 }
 
+/// Fiber-aware pop for the single consumer: suspends the current fiber on item_event
+/// through the scheduler's RingEngine instead of blocking the OS thread. Returns
+/// QueueError::Closed once the mailbox is closed and drained.
+template <typename T> [[nodiscard]] tl::expected<T, QueueError> mpsc_fiber_wait_pop(MailBoxState<T>& state) {
+  for (;;) {
+    tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(state);
+    if (!popped.has_value()) {
+      return tl::unexpected(popped.error());
+    }
+    if (popped->has_value()) {
+      return std::move(**popped);
+    }
+    state.waiting.store(true, std::memory_order_seq_cst);
+    // recheck after announcing the wait, so a producer that published in between
+    // either notified us or is observed here
+    tl::expected<std::optional<T>, QueueError> recheck = mpsc_try_pop(state);
+    if (!recheck.has_value()) {
+      clear_waiting(state);
+      return tl::unexpected(recheck.error());
+    }
+    if (recheck->has_value()) {
+      clear_waiting(state);
+      return std::move(**recheck);
+    }
+    if (!wait_eventfd_in_fiber(state.item_event)) {
+      clear_waiting(state);
+      return tl::unexpected(QueueError::Closed);
+    }
+  }
+}
+
+/// Fiber-aware timed pop for the single consumer. An empty optional means the timeout
+/// expired.
+template <typename T>
+[[nodiscard]] tl::expected<std::optional<T>, QueueError> mpsc_fiber_wait_pop_for(MailBoxState<T>& state,
+                                                                                 std::chrono::milliseconds timeout) {
+  // one absolute deadline: a stale or spurious token must not extend the wait
+  const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(state);
+    if (!popped.has_value()) {
+      return tl::unexpected(popped.error());
+    }
+    if (popped->has_value()) {
+      return std::move(popped);
+    }
+    state.waiting.store(true, std::memory_order_seq_cst);
+    tl::expected<std::optional<T>, QueueError> recheck = mpsc_try_pop(state);
+    if (!recheck.has_value()) {
+      clear_waiting(state);
+      return tl::unexpected(recheck.error());
+    }
+    if (recheck->has_value()) {
+      clear_waiting(state);
+      return std::move(recheck);
+    }
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      clear_waiting(state);
+      return std::optional<T>{};
+    }
+    const std::chrono::milliseconds remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    const FiberEventfdWait wait_status = wait_eventfd_in_fiber_for(state.item_event, remaining);
+    if (wait_status == FiberEventfdWait::TimedOut) {
+      clear_waiting(state);
+      return std::optional<T>{};
+    }
+    if (wait_status == FiberEventfdWait::Failed) {
+      clear_waiting(state);
+      return tl::unexpected(QueueError::Closed);
+    }
+  }
+}
+
 /// Blocking pop for the single consumer: sleeps on item_event while the mailbox is
 /// empty. Returns QueueError::Closed once the mailbox is closed and drained.
 template <typename T> [[nodiscard]] tl::expected<T, QueueError> mpsc_wait_pop(MailBoxState<T>& state) {
+  if (running_in_fiber()) {
+    return mpsc_fiber_wait_pop(state);
+  }
   for (;;) {
     tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(state);
     if (!popped.has_value()) {
@@ -270,6 +349,9 @@ template <typename T> [[nodiscard]] tl::expected<T, QueueError> mpsc_wait_pop(Ma
 template <typename T>
 [[nodiscard]] tl::expected<std::optional<T>, QueueError> mpsc_wait_pop_for(MailBoxState<T>& state,
                                                                            std::chrono::milliseconds timeout) {
+  if (running_in_fiber()) {
+    return mpsc_fiber_wait_pop_for(state, timeout);
+  }
   // one absolute deadline: a stale or spurious token must not extend the wait
   const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + timeout;
   for (;;) {
@@ -526,6 +608,8 @@ public:
   }
 
   /// Blocking dequeue: waits on the notification eventfd while the mailbox is empty.
+  /// When called from an effio fiber, suspends the fiber on the RingEngine instead of
+  /// blocking the OS thread.
   [[nodiscard]] tl::expected<T, QueueError> dequeue() {
     if (mailbox_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -533,7 +617,8 @@ public:
     return detail::mpsc_wait_pop(*mailbox_);
   }
 
-  /// Dequeue with a timeout: an empty optional means the timeout expired.
+  /// Dequeue with a timeout: an empty optional means the timeout expired. Fiber-aware
+  /// like dequeue().
   [[nodiscard]] tl::expected<std::optional<T>, QueueError> dequeue_for(std::chrono::milliseconds timeout) {
     if (mailbox_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -647,7 +732,8 @@ public:
     return detail::mpsc_try_pop(*state_);
   }
 
-  /// Blocking dequeue (see MailBoxReceiver::dequeue).
+  /// Blocking dequeue (see MailBoxReceiver::dequeue). Fiber-aware when called inside
+  /// an effio fiber.
   [[nodiscard]] tl::expected<T, QueueError> dequeue() {
     if (state_.empty()) {
       return tl::unexpected(QueueError::Closed);

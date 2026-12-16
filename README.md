@@ -44,7 +44,7 @@ If Boost.Asio is still a widely used solution today, it comes with its fair shar
 - Asynchronous File I/O (open/read/write/fsync/close, mkdir, recursive mkdir, unlink/rmdir)
 - Asynchronous Socket operations (socket,bind,listen,connect,send,recv)
 - Interprocess (Unix domain socket, pipe)
-- Channels (Inter-queue, Inter-thread communications)
+- Mailboxes (inter-fiber, inter-thread and inter-ring communications)
 - Zero Copy
 - Low latency with Kernel polling
 - Deterministic Latency (P99 < 6us )

@@ -116,8 +116,8 @@ struct SubmitIoEffect {
 };
 
 /// Low-level parking effect (OCaml Eio.Private.Effects.Suspend equivalent).
-/// Enables Promise, Channel, Mutex, Semaphore and DirStream to be built outside
-/// the scheduler core without OS locks.
+/// Enables Promise, Mutex, Semaphore and DirStream to be built outside the
+/// scheduler core without OS locks.
 struct SuspendEffect {
   /// Returns true when the target fiber was in Suspended state and transitioned to
   /// Ready; returns false if the handle was stale (already woken/cancelled/finished)
@@ -137,7 +137,7 @@ struct SuspendEffect {
     }
   };
   /// Called by the scheduler right after parking the fiber, passing its
-  /// WaiterHandle. Must register the waiter (e.g. in a Promise/Mutex/Channel
+  /// WaiterHandle. Must register the waiter (e.g. in a Promise/Mutex
   /// wait list); may also call waiter.wake() synchronously if already ready.
   void (*register_fn)(void* user_data, WaiterHandle waiter) = nullptr;
   void* user_data = nullptr;
@@ -161,7 +161,7 @@ enum class FiberState : std::uint8_t {
   Ready = 0,     ///< in ready_queue_, waiting to be resumed
   Running = 1,   ///< currently executing
   WaitingIo = 2, ///< suspended waiting on pending_op in the RingEngine
-  Suspended = 3, ///< suspended via SuspendEffect (Promise/Channel/Mutex/Switch)
+  Suspended = 3, ///< suspended via SuspendEffect (Promise/Mutex/Switch)
   Finished = 4,  ///< completed; slot pending cleanup
 };
 
@@ -954,89 +954,6 @@ private:
 
   bool resolved_ = false;
   std::vector<SuspendEffect::WaiterHandle> waiters_{};
-};
-
-/// Bounded intra-ring channel.
-template <typename T> class Channel {
-public:
-  explicit Channel(std::uint64_t capacity) : capacity_(capacity) { enforce_precondition(capacity >= 1); }
-  Channel(const Channel&) = delete;
-  Channel& operator=(const Channel&) = delete;
-
-  /// Pushes a value (waking one live waiting receiver), or parks while full.
-  Result<void> send(T value) {
-    while (!closed_) {
-      if (static_cast<std::uint64_t>(buffer_.size()) < capacity_) {
-        buffer_.push_back(std::move(value));
-        wake_one(recv_waiters_);
-        return {};
-      }
-      const bool cancelled = effio::perform(SuspendEffect{&register_send, this});
-      if (cancelled) {
-        return tl::unexpected(Cancelled{});
-      }
-    }
-    return tl::unexpected(IoError{-EPIPE});
-  }
-
-  /// Pops a value (draining buffered items even after close(), waking one live
-  /// waiting sender), or parks while empty and open.
-  Result<T> recv() {
-    for (;;) {
-      if (!buffer_.empty()) {
-        T value = std::move(buffer_.front());
-        buffer_.pop_front();
-        wake_one(send_waiters_);
-        return value;
-      }
-      if (closed_) {
-        return tl::unexpected(IoError{-EPIPE});
-      }
-      const bool cancelled = effio::perform(SuspendEffect{&register_recv, this});
-      if (cancelled) {
-        return tl::unexpected(Cancelled{});
-      }
-    }
-  }
-
-  /// Closes the channel and wakes every waiting sender / receiver.
-  void close() noexcept {
-    closed_ = true;
-    while (!send_waiters_.empty()) {
-      const SuspendEffect::WaiterHandle w = send_waiters_.front();
-      send_waiters_.pop_front();
-      static_cast<void>(w.wake(false));
-    }
-    while (!recv_waiters_.empty()) {
-      const SuspendEffect::WaiterHandle w = recv_waiters_.front();
-      recv_waiters_.pop_front();
-      static_cast<void>(w.wake(false));
-    }
-  }
-
-private:
-  /// Pops stale (cancelled/already-woken) handles until one live waiter is woken.
-  static void wake_one(std::deque<SuspendEffect::WaiterHandle>& waiters) noexcept {
-    while (!waiters.empty()) {
-      const SuspendEffect::WaiterHandle w = waiters.front();
-      waiters.pop_front();
-      if (w.wake(false)) {
-        break;
-      }
-    }
-  }
-  static void register_send(void* self, SuspendEffect::WaiterHandle w) {
-    static_cast<Channel*>(self)->send_waiters_.push_back(w);
-  }
-  static void register_recv(void* self, SuspendEffect::WaiterHandle w) {
-    static_cast<Channel*>(self)->recv_waiters_.push_back(w);
-  }
-
-  std::deque<T> buffer_;
-  std::uint64_t capacity_ = 1;
-  bool closed_ = false;
-  std::deque<SuspendEffect::WaiterHandle> send_waiters_{};
-  std::deque<SuspendEffect::WaiterHandle> recv_waiters_{};
 };
 
 /// Counting semaphore.
