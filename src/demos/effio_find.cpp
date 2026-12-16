@@ -69,7 +69,7 @@ struct Options {
 
 /// Type of a path on disk (Unknown when stat fails).
 dojio::DirEntryType type_of_path(const std::string& path) {
-  struct stat st{};
+  struct stat st {};
   if (::stat(path.c_str(), &st) != 0) {
     return dojio::DirEntryType::Unknown;
   }
