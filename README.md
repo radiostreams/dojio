@@ -58,7 +58,7 @@ const auto run_res = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.
 
             sw.fork([counters, i, path] (){
                 // Concurrent open, will yield during the open
-                auto opened = dojio::effio::open(path, O_RDONLY | O_CLOEXEC);
+                auto opened = dojio::effio::open(path, dojio::OpenFlag::read);
                 if (!opened.has_value()) {
                     fmt::print(stderr, "open {}: {}\n", path, dojio::describe(opened.error()));
                     return;

@@ -130,7 +130,7 @@ configure_file(
 
 dojio_add_library(dojio
     SOURCES "dojio/contracts.cpp" "dojio/ops.cpp" "dojio/result.cpp" "dojio/socket.cpp" "dojio/version.cpp"
-            "dojio/blocking.cpp"
+            "dojio/blocking.cpp" "dojio/io_flags.cpp"
             ${DOJIO_PLATFORM_SOURCES} ${DOJIO_EFFECT_SOURCES}
     HEADERS ${DOJIO_PLATFORM_HEADERS}
     PUBLIC_LIBS Threads::Threads
@@ -144,7 +144,7 @@ endif()
 # the directory operations are Linux-only (getdents64), so their tests are too
 set(DOJIO_DIR_TEST_SOURCES)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(DOJIO_DIR_TEST_SOURCES "tests/test_dir.cpp" "tests/test_readdir_recursive.cpp")
+    set(DOJIO_DIR_TEST_SOURCES "tests/test_dir.cpp" "tests/test_readdir_recursive.cpp" "tests/test_io_flags.cpp")
 endif()
 
 dojio_add_test(dojio_unit_tests

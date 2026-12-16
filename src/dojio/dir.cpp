@@ -29,7 +29,7 @@
 
 #include <dojio/dir.hpp>
 
-#include <fcntl.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -43,6 +43,29 @@
 namespace dojio {
 
 namespace detail {
+
+/// Maps the Linux d_type value of a linux_dirent64 record onto the portable FileType.
+/// The DT_* constants stay in the library, never in the public header.
+FileType map_dir_entry_type(unsigned char d_type) {
+  switch (d_type) {
+  case DT_FIFO:
+    return FileType::Fifo;
+  case DT_CHR:
+    return FileType::CharDevice;
+  case DT_DIR:
+    return FileType::Directory;
+  case DT_BLK:
+    return FileType::BlockDevice;
+  case DT_REG:
+    return FileType::Regular;
+  case DT_LNK:
+    return FileType::Symlink;
+  case DT_SOCK:
+    return FileType::Socket;
+  default:
+    return FileType::Unknown;
+  }
+}
 
 /// Implementation of DirHandle: the directory descriptor, the getdents64(2) scratch
 /// buffer and the parse position. Hidden from the public header (pimpl).
@@ -189,11 +212,6 @@ std::int32_t fetch_dir_bulk(DirHandle& handle, std::uint64_t entries, std::pmr::
   return handle.execute_readdir();
 }
 
-std::int32_t open_directory_flags() {
-  return static_cast<std::int32_t>(O_RDONLY) | static_cast<std::int32_t>(O_DIRECTORY) |
-         static_cast<std::int32_t>(O_CLOEXEC);
-}
-
 /// Parses one linux_dirent64 record from a kernel-written getdents64(2) buffer.
 ///
 /// SECURITY: the buffer content is produced by the kernel but its length is trusted
@@ -224,7 +242,7 @@ bool parse_dir_entry(std::span<const std::byte> buffer, std::uint64_t& cursor, D
   }
   out.name = std::string_view{name, name_length};
   out.inode = record.d_ino;
-  out.type = static_cast<DirEntryType>(record.d_type);
+  out.type = map_dir_entry_type(record.d_type);
   cursor += reclen;
   return true;
 }
@@ -240,7 +258,7 @@ public:
   struct EntryRecord {
     std::pmr::string name;
     std::uint64_t inode = 0;
-    DirEntryType type = DirEntryType::Unknown;
+    FileType type = FileType::Unknown;
   };
 
   /// One active directory on the current depth-first path.
@@ -446,13 +464,13 @@ OperationId recursive_open(RingEngine& engine, SharedValue<RecursiveDriver> driv
   if (!follow_symlinks) {
     // Refuse to follow a leaf symlink (also prevents DT_UNKNOWN symlinks from being traversed
     // and defends against leaf-component symlink swaps).
-    op.flags = static_cast<std::int32_t>(static_cast<std::uint32_t>(op.flags) | static_cast<std::uint32_t>(O_NOFOLLOW));
+    op.flags |= OpenFlag::no_follow;
   }
   return engine.submit(std::move(op), [driver](RingEngine& ring, OpenDirOp::result opened) {
     SharedValue<RecursiveDirState>& state = RecursiveDirAccess::state(driver->handle);
     if (!opened.has_value()) {
       // an entry typed Unknown or a followed symlink that is not a directory (or a symlink
-      // refused by O_NOFOLLOW when !follow_symlinks) is not an error: drop the skipped frame
+      // refused by OpenFlag::no_follow when !follow_symlinks) is not an error: drop the skipped frame
       bool skip_entry = false;
       if (const auto* io_error = std::get_if<IoError>(&opened.error())) {
         skip_entry = (io_error->value == -ENOTDIR) || (!state->options.follow_symlinks && io_error->value == -ELOOP);
@@ -487,7 +505,7 @@ OperationId recursive_advance(RingEngine& engine, SharedValue<RecursiveDriver> d
   for (;;) {
     if (!state->root_reported) {
       // the open point itself, reported first, relative to itself
-      const DirEntry root_entry{std::string_view{"."}, 0, DirEntryType::Directory};
+      const DirEntry root_entry{std::string_view{"."}, 0, FileType::Directory};
       if (recursive_report(engine, driver, DirRecursiveEntryOpt(root_entry)) == RecursiveCallback::Interrupted) {
         return k_invalid_operation_id;
       }
@@ -545,9 +563,8 @@ OperationId recursive_advance(RingEngine& engine, SharedValue<RecursiveDriver> d
     // Never descend into "." or ".." even when include_dot_entries == true (would loop
     // infinitely or escape above the open point).
     const bool is_dot = (record.name == "." || record.name == "..");
-    const bool is_directory =
-        !is_dot && (record.type == DirEntryType::Directory || record.type == DirEntryType::Unknown);
-    const bool is_followed_link = !is_dot && state->options.follow_symlinks && record.type == DirEntryType::Symlink;
+    const bool is_directory = !is_dot && (record.type == FileType::Directory || record.type == FileType::Unknown);
+    const bool is_followed_link = !is_dot && state->options.follow_symlinks && record.type == FileType::Symlink;
     if ((is_directory || is_followed_link) && child_depth < state->options.max_depth) {
       // Open the direct child relative to the current parent's open directory descriptor:
       // avoids re-walking the path from the root and prevents intermediate-component races.

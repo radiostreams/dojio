@@ -79,24 +79,24 @@ struct RecvFromInternalResult {
 /// Blocking openat(2) wrapper.
 /// @param dirfd directory fd the path is relative to (or AT_FDCWD semantics via FileDescriptor)
 /// @param path path of the file to open
-/// @param flags open(2) flags (O_RDONLY, O_WRONLY, O_CREAT, ...)
-/// @param mode permission bits used when O_CREAT is set
+/// @param flags portable open flags
+/// @param mode portable permission bits used when OpenFlag::create is set
 /// @return OpenAtResult holding the new FileDescriptor, or an ErrorCode (negated errno)
-[[nodiscard]] Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
-                                                    std::uint32_t mode);
+[[nodiscard]] Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view path, OpenFlag flags,
+                                                    FileMode mode);
 /// Blocking mkdirat(2) wrapper.
 /// @param dirfd directory fd the path is relative to
 /// @param path path of the directory to create
-/// @param mode permission bits of the new directory
+/// @param mode portable permission bits of the new directory
 /// @return void on success, or an ErrorCode (negated errno, e.g. -EEXIST)
-[[nodiscard]] Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, std::uint32_t mode);
+[[nodiscard]] Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, FileMode mode);
 /// Blocking unlinkat(2) wrapper (unlink or rmdir depending on flags).
 /// @param dirfd directory fd the path is relative to
 /// @param path path of the entry to remove
-/// @param flags unlinkat(2) flags (0 for a file, AT_REMOVEDIR for a directory)
+/// @param flags portable unlink flags
 /// @return void on success, or an ErrorCode (negated errno)
-[[nodiscard]] Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, std::uint32_t flags);
-/// Blocking rmdir wrapper (unlinkat with AT_REMOVEDIR).
+[[nodiscard]] Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, UnlinkFlag flags);
+/// Blocking rmdir wrapper (unlinkat with UnlinkFlag::remove_dir).
 /// @param dirfd directory fd the path is relative to
 /// @param path path of the directory to remove
 /// @return void on success, or an ErrorCode (negated errno)
@@ -131,17 +131,17 @@ struct RecvFromInternalResult {
 [[nodiscard]] Result<FtruncateResult> ftruncate_internal(FileDescriptor fd, std::uint64_t length);
 /// Blocking fstat(2) wrapper.
 /// @param fd file descriptor to stat
-/// @return FstatResult on success, or an ErrorCode (negated errno)
-[[nodiscard]] Result<FstatResult> fstat_internal(FileDescriptor fd);
+/// @return portable Stat on success, or an ErrorCode (negated errno)
+[[nodiscard]] Result<Stat> fstat_internal(FileDescriptor fd);
 /// Blocking fsync(2)/fdatasync(2) wrapper.
 /// @param fd file descriptor to synchronize
 /// @param use_datasync true to issue fdatasync(2) instead of fsync(2)
 /// @return FsyncResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<FsyncResult> fsync_internal(FileDescriptor fd, bool use_datasync);
 /// Blocking pipe(2) wrapper.
-/// @param flags pipe2(2) flags (e.g. O_CLOEXEC)
+/// @param flags portable pipe creation flags
 /// @return PipeResult holding the read and write ends, or an ErrorCode (negated errno)
-[[nodiscard]] Result<PipeResult> pipe_internal(std::int32_t flags);
+[[nodiscard]] Result<PipeResult> pipe_internal(PipeFlag flags);
 /// Blocking close(2) wrapper.
 /// @param fd file descriptor to close
 /// @return CloseResult on success, or an ErrorCode (negated errno)
@@ -156,9 +156,9 @@ struct RecvFromInternalResult {
 [[nodiscard]] Result<ListenResult> listen_internal(FileDescriptor fd, std::int32_t backlog);
 /// Blocking accept4(2) wrapper.
 /// @param fd listening socket
-/// @param flags accept4(2) flags (e.g. SOCK_CLOEXEC)
+/// @param flags portable socket flags
 /// @return AcceptResult holding the new connection fd, or an ErrorCode (negated errno)
-[[nodiscard]] Result<AcceptResult> accept_internal(FileDescriptor fd, std::int32_t flags);
+[[nodiscard]] Result<AcceptResult> accept_internal(FileDescriptor fd, SocketFlag flags);
 /// Blocking bind(2) wrapper for an IPv4 endpoint.
 /// @param fd socket to bind
 /// @param endpoint IPv4 address and port to bind to
@@ -182,30 +182,30 @@ struct RecvFromInternalResult {
 /// Blocking send(2) wrapper on a connected socket.
 /// @param fd connected socket
 /// @param buffer view of the bytes to send
-/// @param flags send(2) flags
+/// @param flags portable message flags
 /// @return the number of bytes sent, or an ErrorCode (negated errno)
-[[nodiscard]] Result<std::uint64_t> send_internal(FileDescriptor fd, ConstBufferView buffer, std::int32_t flags);
+[[nodiscard]] Result<std::uint64_t> send_internal(FileDescriptor fd, ConstBufferView buffer, MessageFlag flags);
 /// Blocking recv(2) wrapper on a connected socket.
 /// @param fd connected socket
 /// @param buffer writable view of the destination buffer
-/// @param flags recv(2) flags
+/// @param flags portable message flags
 /// @return the number of bytes received, or an ErrorCode (negated errno)
-[[nodiscard]] Result<std::uint64_t> recv_internal(FileDescriptor fd, MutableBufferView buffer, std::int32_t flags);
+[[nodiscard]] Result<std::uint64_t> recv_internal(FileDescriptor fd, MutableBufferView buffer, MessageFlag flags);
 /// Blocking sendto(2) wrapper on a datagram socket.
 /// @param fd datagram socket
 /// @param buffer view of the bytes to send
 /// @param peer destination endpoint
-/// @param flags sendto(2) flags
+/// @param flags portable message flags
 /// @return the number of bytes sent, or an ErrorCode (negated errno)
 [[nodiscard]] Result<std::uint64_t> send_to_internal(FileDescriptor fd, ConstBufferView buffer, IpEndpoint peer,
-                                                     std::int32_t flags);
+                                                     MessageFlag flags);
 /// Blocking recvfrom(2) wrapper on a datagram socket.
 /// @param fd datagram socket
 /// @param buffer writable view of the destination buffer
-/// @param flags recvfrom(2) flags
+/// @param flags portable message flags
 /// @return the received byte count and the peer endpoint, or an ErrorCode (negated errno)
 [[nodiscard]] Result<RecvFromInternalResult> recv_from_internal(FileDescriptor fd, MutableBufferView buffer,
-                                                                std::int32_t flags);
+                                                                MessageFlag flags);
 
 // --- Directory operations (Linux) ------------------------------------------
 

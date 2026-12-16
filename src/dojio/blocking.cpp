@@ -62,21 +62,21 @@ namespace {
 
 } // namespace
 
-Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
-                                      std::uint32_t mode) {
+Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view path, OpenFlag flags, FileMode mode) {
   if (path.find('\0') != std::string_view::npos) {
     return tl::unexpected(io_error(-EINVAL));
   }
   const std::string owned_path{path};
   // openat(2) uses mode_t and int flags (C ABI boundary)
-  const int fd = ::openat(dirfd.value(), owned_path.c_str(), flags, static_cast<mode_t>(mode));
+  const int fd =
+      ::openat(dirfd.value(), owned_path.c_str(), map_open_flag(flags), static_cast<mode_t>(map_file_mode(mode)));
   if (fd < 0) {
     return tl::unexpected(io_error(-errno));
   }
   return OpenAtResult{FileDescriptor{fd}};
 }
 
-Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, std::uint32_t mode) {
+Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, FileMode mode) {
   if (path.find('\0') != std::string_view::npos) {
     return tl::unexpected(io_error(-EINVAL));
   }
@@ -88,7 +88,7 @@ Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, std:
   return {};
 }
 
-Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, std::uint32_t flags) {
+Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, UnlinkFlag flags) {
   if (path.find('\0') != std::string::npos) {
     return tl::unexpected(io_error(-EINVAL));
   }
@@ -100,7 +100,7 @@ Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, std::uin
 }
 
 Result<void> rmdir_at_internal(FileDescriptor dirfd, std::string path) {
-  return unlink_at_internal(dirfd, std::move(path), k_at_removedir);
+  return unlink_at_internal(dirfd, std::move(path), UnlinkFlag::remove_dir);
 }
 
 Result<std::uint64_t> read_internal(FileDescriptor fd, MutableBufferView buffer) {
@@ -151,12 +151,51 @@ Result<FtruncateResult> ftruncate_internal(FileDescriptor fd, std::uint64_t leng
   return FtruncateResult{length};
 }
 
-Result<FstatResult> fstat_internal(FileDescriptor fd) {
-  FstatResult stat_buffer{};
-  if (::fstat(fd.value(), &stat_buffer) != 0) {
+namespace {
+
+/// Converts a POSIX struct stat (the result of fstat(2)) into the portable dojio::Stat.
+/// The only platform difference is the timestamp field names (st_atim against the BSD
+/// st_atimespec), so the #if stays hidden here.
+Stat stat_from_posix(const struct stat& raw) {
+  Stat out{};
+  const std::uint32_t raw_mode = static_cast<std::uint32_t>(raw.st_mode);
+  out.device = static_cast<std::uint64_t>(raw.st_dev);
+  out.inode = static_cast<std::uint64_t>(raw.st_ino);
+  out.mode = decode_file_mode(raw_mode);
+  out.type = decode_file_type(raw_mode);
+  out.links = static_cast<std::uint64_t>(raw.st_nlink);
+  out.owner = static_cast<std::uint32_t>(raw.st_uid);
+  out.group = static_cast<std::uint32_t>(raw.st_gid);
+  out.special_device = static_cast<std::uint64_t>(raw.st_rdev);
+  out.size = static_cast<std::uint64_t>(raw.st_size);
+  out.block_size = static_cast<std::uint32_t>(raw.st_blksize);
+  out.blocks = static_cast<std::uint64_t>(raw.st_blocks);
+#if defined(__APPLE__)
+  out.access_time =
+      Timespec{static_cast<std::int64_t>(raw.st_atimespec.tv_sec), static_cast<std::int64_t>(raw.st_atimespec.tv_nsec)};
+  out.modification_time =
+      Timespec{static_cast<std::int64_t>(raw.st_mtimespec.tv_sec), static_cast<std::int64_t>(raw.st_mtimespec.tv_nsec)};
+  out.change_time =
+      Timespec{static_cast<std::int64_t>(raw.st_ctimespec.tv_sec), static_cast<std::int64_t>(raw.st_ctimespec.tv_nsec)};
+#else
+  out.access_time =
+      Timespec{static_cast<std::int64_t>(raw.st_atim.tv_sec), static_cast<std::int64_t>(raw.st_atim.tv_nsec)};
+  out.modification_time =
+      Timespec{static_cast<std::int64_t>(raw.st_mtim.tv_sec), static_cast<std::int64_t>(raw.st_mtim.tv_nsec)};
+  out.change_time =
+      Timespec{static_cast<std::int64_t>(raw.st_ctim.tv_sec), static_cast<std::int64_t>(raw.st_ctim.tv_nsec)};
+#endif
+  return out;
+}
+
+} // namespace
+
+Result<Stat> fstat_internal(FileDescriptor fd) {
+  struct stat raw {};
+  if (::fstat(fd.value(), &raw) != 0) {
     return tl::unexpected(io_error(-errno));
   }
-  return stat_buffer;
+  return stat_from_posix(raw);
 }
 
 Result<FsyncResult> fsync_internal(FileDescriptor fd, bool use_datasync) {
@@ -167,7 +206,7 @@ Result<FsyncResult> fsync_internal(FileDescriptor fd, bool use_datasync) {
   return FsyncResult{fd, use_datasync};
 }
 
-Result<PipeResult> pipe_internal(std::int32_t flags) {
+Result<PipeResult> pipe_internal(PipeFlag flags) {
   std::array<std::int32_t, static_cast<std::size_t>(k_pipe_fd_count)> raw_fds{};
   const std::int32_t res = pipe_fd(raw_fds.data(), flags);
   if (res < 0) {
@@ -191,14 +230,15 @@ Result<ListenResult> listen_internal(FileDescriptor fd, std::int32_t backlog) {
   return ListenResult{fd, backlog};
 }
 
-Result<AcceptResult> accept_internal(FileDescriptor fd, std::int32_t flags) {
+Result<AcceptResult> accept_internal(FileDescriptor fd, SocketFlag flags) {
   sockaddr_storage peer_addr{};
   socklen_t peer_len = sizeof(peer_addr);
 #if defined(__linux__)
   // accept4(2) applies the SOCK_NONBLOCK / SOCK_CLOEXEC flags atomically
-  const int res = ::accept4(fd.value(), reinterpret_cast<sockaddr*>(&peer_addr), &peer_len, static_cast<int>(flags));
+  const int res = ::accept4(fd.value(), reinterpret_cast<sockaddr*>(&peer_addr), &peer_len,
+                            static_cast<int>(map_socket_flag(flags)));
 #else
-  if (flags != 0) {
+  if (flags.any()) {
     return tl::unexpected(io_error(-EINVAL));
   }
   const int res = ::accept(fd.value(), reinterpret_cast<sockaddr*>(&peer_addr), &peer_len);
@@ -267,35 +307,37 @@ Result<ConnectResult> connect_internal(FileDescriptor fd, Ipv6Endpoint endpoint)
   return ConnectResult{fd};
 }
 
-Result<std::uint64_t> send_internal(FileDescriptor fd, ConstBufferView buffer, std::int32_t flags) {
-  const ::ssize_t res = ::send(fd.value(), buffer.data, static_cast<std::size_t>(buffer.size), static_cast<int>(flags));
+Result<std::uint64_t> send_internal(FileDescriptor fd, ConstBufferView buffer, MessageFlag flags) {
+  const ::ssize_t res =
+      ::send(fd.value(), buffer.data, static_cast<std::size_t>(buffer.size), static_cast<int>(map_message_flag(flags)));
   if (res < 0) {
     return tl::unexpected(io_error(-errno));
   }
   return static_cast<std::uint64_t>(res);
 }
 
-Result<std::uint64_t> recv_internal(FileDescriptor fd, MutableBufferView buffer, std::int32_t flags) {
-  const ::ssize_t res = ::recv(fd.value(), buffer.data, static_cast<std::size_t>(buffer.size), static_cast<int>(flags));
+Result<std::uint64_t> recv_internal(FileDescriptor fd, MutableBufferView buffer, MessageFlag flags) {
+  const ::ssize_t res =
+      ::recv(fd.value(), buffer.data, static_cast<std::size_t>(buffer.size), static_cast<int>(map_message_flag(flags)));
   if (res < 0) {
     return tl::unexpected(io_error(-errno));
   }
   return static_cast<std::uint64_t>(res);
 }
 
-Result<std::uint64_t> send_to_internal(FileDescriptor fd, ConstBufferView buffer, IpEndpoint peer, std::int32_t flags) {
+Result<std::uint64_t> send_to_internal(FileDescriptor fd, ConstBufferView buffer, IpEndpoint peer, MessageFlag flags) {
   MsgScratch scratch{};
   fill_sockaddr(scratch, peer);
-  const std::int32_t res = sendmsg_fd(fd, scratch, buffer.data, buffer.size, static_cast<std::uint32_t>(flags));
+  const std::int32_t res = sendmsg_fd(fd, scratch, buffer.data, buffer.size, flags);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
   return static_cast<std::uint64_t>(res);
 }
 
-Result<RecvFromInternalResult> recv_from_internal(FileDescriptor fd, MutableBufferView buffer, std::int32_t flags) {
+Result<RecvFromInternalResult> recv_from_internal(FileDescriptor fd, MutableBufferView buffer, MessageFlag flags) {
   MsgScratch scratch{};
-  const std::int32_t res = recvmsg_fd(fd, scratch, buffer.data, buffer.size, static_cast<std::uint32_t>(flags));
+  const std::int32_t res = recvmsg_fd(fd, scratch, buffer.data, buffer.size, flags);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -309,7 +351,7 @@ Result<DirHandle> opendir_internal(FileDescriptor parent, std::pmr::string path)
   if (path.find('\0') != std::pmr::string::npos) {
     return tl::unexpected(io_error(-EINVAL));
   }
-  const int fd = ::openat(parent.value(), path.c_str(), open_directory_flags(), 0);
+  const int fd = ::openat(parent.value(), path.c_str(), map_open_flag(k_directory_open_flags), 0);
   if (fd < 0) {
     return tl::unexpected(io_error(-errno));
   }
@@ -362,27 +404,27 @@ namespace dojio::blocking {
 // Non-templated public operations: thin forwarders to the internals above (the
 // templates in <dojio/blocking.hpp> handle the buffer-carrying operations).
 
-Result<OpenAtResult> open_at(std::string_view path, std::int32_t flags, std::uint32_t mode) {
+Result<OpenAtResult> open_at(std::string_view path, OpenFlag flags, FileMode mode) {
   return dojio::detail::open_at_internal(FileDescriptor{k_at_fdcwd}, path, flags, mode);
 }
 
-Result<OpenAtResult> open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags, std::uint32_t mode) {
+Result<OpenAtResult> open_at(FileDescriptor dirfd, std::string_view path, OpenFlag flags, FileMode mode) {
   return dojio::detail::open_at_internal(dirfd, path, flags, mode);
 }
 
-Result<void> mkdir_at(std::string_view path, std::uint32_t mode) {
+Result<void> mkdir_at(std::string_view path, FileMode mode) {
   return dojio::detail::mkdir_at_internal(FileDescriptor{k_at_fdcwd}, path, mode);
 }
 
-Result<void> mkdir_at(FileDescriptor dirfd, std::string_view path, std::uint32_t mode) {
+Result<void> mkdir_at(FileDescriptor dirfd, std::string_view path, FileMode mode) {
   return dojio::detail::mkdir_at_internal(dirfd, path, mode);
 }
 
-Result<void> unlink_at(std::string path, std::uint32_t flags) {
+Result<void> unlink_at(std::string path, UnlinkFlag flags) {
   return dojio::detail::unlink_at_internal(FileDescriptor{k_at_fdcwd}, std::move(path), flags);
 }
 
-Result<void> unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags) {
+Result<void> unlink_at(FileDescriptor dirfd, std::string path, UnlinkFlag flags) {
   return dojio::detail::unlink_at_internal(dirfd, std::move(path), flags);
 }
 
@@ -398,13 +440,13 @@ Result<FtruncateResult> ftruncate(FileDescriptor fd, std::uint64_t length) {
   return dojio::detail::ftruncate_internal(fd, length);
 }
 
-Result<FstatResult> fstat(FileDescriptor fd) { return dojio::detail::fstat_internal(fd); }
+Result<Stat> fstat(FileDescriptor fd) { return dojio::detail::fstat_internal(fd); }
 
 Result<FsyncResult> fsync(FileDescriptor fd, bool use_datasync) {
   return dojio::detail::fsync_internal(fd, use_datasync);
 }
 
-Result<PipeResult> pipe(std::int32_t flags) { return dojio::detail::pipe_internal(flags); }
+Result<PipeResult> pipe(PipeFlag flags) { return dojio::detail::pipe_internal(flags); }
 
 Result<CloseResult> close(FileDescriptor fd) { return dojio::detail::close_internal(fd); }
 
@@ -412,7 +454,7 @@ Result<ListenResult> listen(FileDescriptor fd, std::int32_t backlog) {
   return dojio::detail::listen_internal(fd, backlog);
 }
 
-Result<AcceptResult> accept(FileDescriptor fd, std::int32_t flags) { return dojio::detail::accept_internal(fd, flags); }
+Result<AcceptResult> accept(FileDescriptor fd, SocketFlag flags) { return dojio::detail::accept_internal(fd, flags); }
 
 Result<BindResult> bind(FileDescriptor fd, Ipv4Endpoint endpoint) { return dojio::detail::bind_internal(fd, endpoint); }
 

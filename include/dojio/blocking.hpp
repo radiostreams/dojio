@@ -142,49 +142,52 @@ namespace dojio::blocking {
 
 // --- File operations -------------------------------------------------------
 
-/// Opens path with openat(2) semantics; open(2) when dirfd is AT_FDCWD. Returns the
-/// new descriptor, or the mapped I/O code.
+/// Opens path with openat(2) semantics; open(2) when dirfd is AT_FDCWD. `flags` is the
+/// portable dojio::OpenFlag set and the descriptor is close-on-exec unless
+/// OpenFlag::no_cloexec is set. Returns the new descriptor, or the mapped I/O code.
 /// @param path path of the file to open
-/// @param flags open(2) flags (O_RDONLY, O_WRONLY, O_CREAT, ...)
-/// @param mode permission bits used when O_CREAT is set
+/// @param flags portable open flags
+/// @param mode portable permission bits used when OpenFlag::create is set
 /// @return OpenAtResult holding the new FileDescriptor, or an ErrorCode (negated errno)
-[[nodiscard]] Result<OpenAtResult> open_at(std::string_view path, std::int32_t flags,
-                                           std::uint32_t mode = static_cast<std::uint32_t>(0644));
+[[nodiscard]] Result<OpenAtResult> open_at(std::string_view path, OpenFlag flags = OpenFlag::read,
+                                           FileMode mode = k_default_file_mode);
 /// openat(2) overload relative to dirfd.
 /// @param dirfd directory fd the path is relative to
 /// @param path path of the file to open
-/// @param flags open(2) flags
-/// @param mode permission bits used when O_CREAT is set
+/// @param flags portable open flags
+/// @param mode portable permission bits used when OpenFlag::create is set
 /// @return OpenAtResult holding the new FileDescriptor, or an ErrorCode (negated errno)
-[[nodiscard]] Result<OpenAtResult> open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
-                                           std::uint32_t mode = static_cast<std::uint32_t>(0644));
+[[nodiscard]] Result<OpenAtResult> open_at(FileDescriptor dirfd, std::string_view path, OpenFlag flags = OpenFlag::read,
+                                           FileMode mode = k_default_file_mode);
 
-/// Creates a directory with mkdir(2) / mkdirat(2) semantics.
+/// Creates a directory with mkdir(2) / mkdirat(2) semantics. `mode` is the portable
+/// dojio::FileMode set.
 /// @param path path of the directory to create
-/// @param mode permission bits of the new directory
+/// @param mode portable permission bits of the new directory
 /// @return void on success, or an ErrorCode (negated errno, e.g. -EEXIST)
-[[nodiscard]] Result<void> mkdir_at(std::string_view path, std::uint32_t mode = static_cast<std::uint32_t>(0755));
+[[nodiscard]] Result<void> mkdir_at(std::string_view path, FileMode mode = k_default_directory_mode);
 /// mkdirat(2) overload relative to dirfd.
 /// @param dirfd directory fd the path is relative to
 /// @param path path of the directory to create
 /// @param mode permission bits of the new directory
 /// @return void on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<void> mkdir_at(FileDescriptor dirfd, std::string_view path,
-                                    std::uint32_t mode = static_cast<std::uint32_t>(0755));
+                                    FileMode mode = k_default_directory_mode);
 
-/// Removes a file (unlink(2) / unlinkat(2) semantics).
+/// Removes a file (unlink(2) / unlinkat(2) semantics). `flags` is the portable
+/// dojio::UnlinkFlag set.
 /// @param path path of the entry to remove
-/// @param flags unlinkat(2) flags (0 for a file, AT_REMOVEDIR for a directory)
+/// @param flags portable unlink flags
 /// @return void on success, or an ErrorCode (negated errno)
-[[nodiscard]] Result<void> unlink_at(std::string path, std::uint32_t flags = 0);
+[[nodiscard]] Result<void> unlink_at(std::string path, UnlinkFlag flags = {});
 /// unlinkat(2) overload relative to dirfd.
 /// @param dirfd directory fd the path is relative to
 /// @param path path of the entry to remove
-/// @param flags unlinkat(2) flags
+/// @param flags portable unlink flags
 /// @return void on success, or an ErrorCode (negated errno)
-[[nodiscard]] Result<void> unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0);
+[[nodiscard]] Result<void> unlink_at(FileDescriptor dirfd, std::string path, UnlinkFlag flags = {});
 
-/// Removes an empty directory (rmdir(2) / unlinkat(2) with AT_REMOVEDIR semantics).
+/// Removes an empty directory (rmdir(2) / unlinkat(2) with UnlinkFlag::remove_dir semantics).
 /// @param path path of the directory to remove
 /// @return void on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<void> rmdir_at(std::string path);
@@ -200,11 +203,11 @@ namespace dojio::blocking {
 /// @return FtruncateResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<FtruncateResult> ftruncate(FileDescriptor fd, std::uint64_t length);
 
-/// Stats fd (fstat(2) semantics). The caller must include <sys/stat.h> to read the
-/// returned struct stat.
+/// Stats fd (fstat(2) semantics). Returns the portable Stat value; no POSIX header is
+/// needed to read it.
 /// @param fd file descriptor to stat
-/// @return FstatResult on success, or an ErrorCode (negated errno)
-[[nodiscard]] Result<FstatResult> fstat(FileDescriptor fd);
+/// @return Stat on success, or an ErrorCode (negated errno)
+[[nodiscard]] Result<Stat> fstat(FileDescriptor fd);
 
 /// Flushes fd to stable storage; use_datasync selects fdatasync(2) semantics.
 /// @param fd file descriptor to synchronize
@@ -212,10 +215,11 @@ namespace dojio::blocking {
 /// @return FsyncResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<FsyncResult> fsync(FileDescriptor fd, bool use_datasync = false);
 
-/// Creates a pipe (pipe2(2) semantics on Linux, pipe(2) elsewhere).
-/// @param flags pipe2(2) flags (e.g. O_CLOEXEC)
+/// Creates a pipe (pipe2(2) semantics on Linux, pipe(2) elsewhere). `flags` is the portable
+/// dojio::PipeFlag set.
+/// @param flags portable pipe creation flags
 /// @return PipeResult holding the read and write ends, or an ErrorCode (negated errno)
-[[nodiscard]] Result<PipeResult> pipe(std::int32_t flags = 0);
+[[nodiscard]] Result<PipeResult> pipe(PipeFlag flags = {});
 
 /// Closes fd (close(2) semantics). The descriptor is consumed on success.
 /// @param fd file descriptor to close
@@ -294,11 +298,12 @@ template <BufferLike Buffer>
 /// @return ListenResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<ListenResult> listen(FileDescriptor fd, std::int32_t backlog);
 
-/// Accepts a connection on a listening socket (accept4(2) / accept(2) semantics).
+/// Accepts a connection on a listening socket (accept4(2) / accept(2) semantics). `flags` is
+/// the portable dojio::SocketFlag set.
 /// @param fd listening socket
-/// @param flags accept4(2) flags (e.g. SOCK_CLOEXEC)
+/// @param flags portable socket flags
 /// @return AcceptResult holding the new connection fd, or an ErrorCode (negated errno)
-[[nodiscard]] Result<AcceptResult> accept(FileDescriptor fd, std::int32_t flags = 0);
+[[nodiscard]] Result<AcceptResult> accept(FileDescriptor fd, SocketFlag flags = {});
 
 /// Binds fd to an IPv4 endpoint (bind(2) semantics).
 /// @param fd socket to bind
@@ -329,7 +334,7 @@ template <BufferLike Buffer>
 /// @param flags send(2) flags
 /// @return SendResult<Buffer> holding the buffer and the byte count, or an ErrorCode
 template <BufferLike Buffer>
-[[nodiscard]] typename SendOp<Buffer>::result send(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+[[nodiscard]] typename SendOp<Buffer>::result send(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   const Result<std::uint64_t> result =
       dojio::detail::send_internal(fd, dojio::detail::erase_send_buffer(buffer), flags);
   if (!result.has_value()) {
@@ -339,13 +344,13 @@ template <BufferLike Buffer>
 }
 
 /// Receives into the buffer from a connected socket (recv(2) semantics).
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd connected socket
 /// @param buffer destination buffer, resized down to the bytes received when supported
-/// @param flags recv(2) flags
+/// @param flags portable message flags
 /// @return RecvResult<Buffer> holding the buffer and the byte count, or an ErrorCode
 template <MutableBufferLike Buffer>
-[[nodiscard]] typename RecvOp<Buffer>::result recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+[[nodiscard]] typename RecvOp<Buffer>::result recv(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   const Result<std::uint64_t> result =
       dojio::detail::recv_internal(fd, dojio::detail::erase_receive_buffer(buffer), flags);
   if (!result.has_value()) {
@@ -366,7 +371,7 @@ template <MutableBufferLike Buffer>
 /// @return SendToResult<Buffer> holding the buffer and the byte count, or an ErrorCode
 template <BufferLike Buffer>
 [[nodiscard]] typename SendToOp<Buffer>::result send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer,
-                                                        std::int32_t flags = 0) {
+                                                        MessageFlag flags = {}) {
   const Result<std::uint64_t> result =
       dojio::detail::send_to_internal(fd, dojio::detail::erase_send_buffer(buffer), peer, flags);
   if (!result.has_value()) {
@@ -377,13 +382,13 @@ template <BufferLike Buffer>
 
 /// Receives a datagram on an unconnected socket (recvmsg(2) semantics). The result
 /// carries the peer endpoint alongside the received content.
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd datagram socket
 /// @param buffer destination buffer, resized down to the bytes received when supported
-/// @param flags recvfrom(2) flags
+/// @param flags portable message flags
 /// @return RecvFromResult<Buffer> holding the buffer, byte count and peer endpoint, or an ErrorCode
 template <MutableBufferLike Buffer>
-[[nodiscard]] typename RecvFromOp<Buffer>::result recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+[[nodiscard]] typename RecvFromOp<Buffer>::result recv_from(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   const Result<dojio::detail::RecvFromInternalResult> result =
       dojio::detail::recv_from_internal(fd, dojio::detail::erase_receive_buffer(buffer), flags);
   if (!result.has_value()) {
@@ -398,8 +403,8 @@ template <MutableBufferLike Buffer>
 
 #if defined(__linux__)
 
-/// Opens a directory (openat(2) with O_DIRECTORY). Returns a DirHandle owning the
-/// descriptor, or the mapped I/O code.
+/// Opens a directory (openat(2) with OpenFlag::directory, close-on-exec by default).
+/// Returns a DirHandle owning the descriptor, or the mapped I/O code.
 /// @param path path of the directory to open
 /// @return DirHandle on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<DirHandle> opendir(std::pmr::string path);

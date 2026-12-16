@@ -64,7 +64,7 @@ TEST_CASE("Switch::cancel cancels a blocked recv and a long sleep with Cancelled
   run_fiber([&] {
     const auto start = std::chrono::steady_clock::now();
     // hoisted to the root body frame so the forked children's captures stay valid
-    auto piped = dojio::effio::pipe(0);
+    auto piped = dojio::effio::pipe();
     REQUIRE(piped.has_value());
     std::int32_t cancelled_count = 0;
     dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {

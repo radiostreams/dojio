@@ -58,7 +58,7 @@ TEST_CASE("send_to / recv_from over loopback UDP (IPv4)") {
     using Mode = dojio::RingEngine::ProcessMode;
 
     auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+                                     dojio::SocketFlag::non_block | dojio::SocketFlag::cloexec);
     REQUIRE(sock.has_value());
     const dojio::FileDescriptor fd = *sock;
     const std::uint16_t port = bind_loopback(*engine, fd, dojio::Ipv4Endpoint::loopback(0));
@@ -96,7 +96,7 @@ TEST_CASE("send_to / recv_from over loopback UDP (IPv4)") {
 
 TEST_CASE("send_to / recv_from over loopback UDP (IPv6)") {
   auto probe = dojio::create_socket(dojio::AddressFamily::Inet6, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                    dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+                                    dojio::SocketFlag::non_block | dojio::SocketFlag::cloexec);
   if (!probe.has_value()) {
     MESSAGE("IPv6 is not available on this system: skipping the IPv6 send_to/recv_from test");
     return;
@@ -110,7 +110,7 @@ TEST_CASE("send_to / recv_from over loopback UDP (IPv6)") {
     using Mode = dojio::RingEngine::ProcessMode;
 
     auto sock = dojio::create_socket(dojio::AddressFamily::Inet6, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+                                     dojio::SocketFlag::non_block | dojio::SocketFlag::cloexec);
     REQUIRE(sock.has_value());
     const dojio::FileDescriptor fd = *sock;
     const std::uint16_t port = bind_loopback(*engine, fd, dojio::Ipv6Endpoint::loopback(0));
@@ -147,9 +147,9 @@ TEST_CASE("recv_from reports the actual peer port of a distinct sender") {
   using Mode = dojio::RingEngine::ProcessMode;
 
   auto receiver = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                       dojio::SocketFlag::NonBlock);
+                                       dojio::SocketFlag::non_block);
   auto sender = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                     dojio::SocketFlag::NonBlock);
+                                     dojio::SocketFlag::non_block);
   REQUIRE(receiver.has_value());
   REQUIRE(sender.has_value());
   const dojio::FileDescriptor rfd = *receiver;

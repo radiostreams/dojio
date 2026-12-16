@@ -85,7 +85,7 @@ private:
 
 // The blocking functions must return exactly the same Result<> type as the one
 // delivered to the asynchronous completion callback.
-static_assert(std::is_same_v<decltype(dojio::blocking::open_at("x", 0)), dojio::OpenAtOp::result>);
+static_assert(std::is_same_v<decltype(dojio::blocking::open_at("x", dojio::OpenFlag::read)), dojio::OpenAtOp::result>);
 static_assert(std::is_same_v<decltype(dojio::blocking::mkdir_at("x")), dojio::MkdirAtOp::result>);
 static_assert(std::is_same_v<decltype(dojio::blocking::rmdir_at("x")), dojio::UnlinkAtOp::result>);
 static_assert(std::is_same_v<decltype(dojio::blocking::fstat(dojio::FileDescriptor{})), dojio::FstatOp::result>);
@@ -122,7 +122,9 @@ static_assert(std::is_same_v<decltype(dojio::blocking::recv_from(dojio::FileDesc
 TEST_CASE("blocking file round trip: open/write/pwrite/pread/read/fstat/ftruncate/fsync/close") {
   const std::string path = make_tmp_path("file");
 
-  auto opened = dojio::blocking::open_at(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  auto opened = dojio::blocking::open_at(
+      path, dojio::OpenFlag::read | dojio::OpenFlag::write | dojio::OpenFlag::create | dojio::OpenFlag::truncate,
+      dojio::k_default_file_mode);
   REQUIRE(opened.has_value());
   const dojio::FileDescriptor fd = opened->fd;
   REQUIRE(fd.value() >= 0);
@@ -151,14 +153,14 @@ TEST_CASE("blocking file round trip: open/write/pwrite/pread/read/fstat/ftruncat
 
   auto stat = dojio::blocking::fstat(fd);
   REQUIRE(stat.has_value());
-  CHECK(stat->st_size == 11);
+  CHECK(stat->size == 11);
 
   auto truncated = dojio::blocking::ftruncate(fd, 5);
   REQUIRE(truncated.has_value());
   CHECK(truncated->length == 5);
   auto stat_after = dojio::blocking::fstat(fd);
   REQUIRE(stat_after.has_value());
-  CHECK(stat_after->st_size == 5);
+  CHECK(stat_after->size == 5);
 
   CHECK(dojio::blocking::fsync(fd).has_value());
   CHECK(dojio::blocking::fsync(fd, /*use_datasync=*/true).has_value());
@@ -170,7 +172,7 @@ TEST_CASE("blocking file round trip: open/write/pwrite/pread/read/fstat/ftruncat
 
 TEST_CASE("blocking open_at reports the mapped I/O error") {
   const std::string path = make_tmp_path("missing");
-  auto opened = dojio::blocking::open_at(path, O_RDONLY);
+  auto opened = dojio::blocking::open_at(path, dojio::OpenFlag::read);
   REQUIRE_FALSE(opened.has_value());
   const auto* io_error = std::get_if<dojio::IoError>(&opened.error());
   REQUIRE(io_error != nullptr);
@@ -318,7 +320,9 @@ TEST_CASE("blocking send_to / recv_from over loopback UDP") {
 
 TEST_CASE("blocking read/write with a fixed std::array buffer (no resize path)") {
   const std::string path = make_tmp_path("array");
-  auto opened = dojio::blocking::open_at(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  auto opened = dojio::blocking::open_at(
+      path, dojio::OpenFlag::read | dojio::OpenFlag::write | dojio::OpenFlag::create | dojio::OpenFlag::truncate,
+      dojio::k_default_file_mode);
   REQUIRE(opened.has_value());
   const dojio::FileDescriptor fd = opened->fd;
 
@@ -465,7 +469,7 @@ TEST_CASE("blocking dirfd overloads operate relative to a directory descriptor")
   const dojio::DirHandle dir = std::move(opened).value();
 
   CHECK(dojio::blocking::mkdir_at(dir.fd(), "sub").has_value());
-  auto file = dojio::blocking::open_at(dir.fd(), "sub/file", O_CREAT | O_WRONLY, 0644);
+  auto file = dojio::blocking::open_at(dir.fd(), "sub/file", dojio::OpenFlag::write | dojio::OpenFlag::create);
   REQUIRE(file.has_value());
   CHECK(dojio::blocking::close(file->fd).has_value());
   CHECK(dojio::blocking::unlink_at(dir.fd(), "sub/file").has_value());
@@ -480,7 +484,9 @@ TEST_CASE("blocking dirfd overloads operate relative to a directory descriptor")
 
 TEST_CASE("blocking read/write accept char buffers and reject overflowing offsets and embedded NUL") {
   const std::string path = make_tmp_path("char_buf");
-  auto opened = dojio::blocking::open_at(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  auto opened = dojio::blocking::open_at(
+      path, dojio::OpenFlag::create | dojio::OpenFlag::read | dojio::OpenFlag::write | dojio::OpenFlag::truncate,
+      dojio::k_default_file_mode);
   REQUIRE(opened.has_value());
   const dojio::FileDescriptor fd = opened->fd;
 
@@ -504,7 +510,7 @@ TEST_CASE("blocking read/write accept char buffers and reject overflowing offset
   std::string nul_path = path;
   nul_path.push_back('\0');
   nul_path += "extra";
-  auto bad_open = dojio::blocking::open_at(nul_path, O_RDONLY, 0);
+  auto bad_open = dojio::blocking::open_at(nul_path, dojio::OpenFlag::read);
   REQUIRE_FALSE(bad_open.has_value());
   CHECK(std::get<dojio::IoError>(bad_open.error()).value == -EINVAL);
 

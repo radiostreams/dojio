@@ -31,7 +31,7 @@
 //     pool_capacity / k_min_pool_chunks: with fewer chunks than that, every fiber would
 //     hold one permit and wait forever for a second one.
 //
-// Safety: file opens use O_NOFOLLOW and the traversal hashes only regular directory
+// Safety: file opens use OpenFlag::no_follow and the traversal hashes only regular directory
 // entries, so symlinks are never followed while checksumming. Errors are reported to
 // stderr and make the process exit non-zero; stdout stays a machine-readable
 // "path checksum" listing.
@@ -43,8 +43,6 @@
 
 #include "demo_common.hpp"
 #include "sha256.hpp"
-
-#include <fcntl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -211,7 +209,7 @@ void release_chunk(Shared& state, ChunkRead& chunk) {
 /// @param state shared demo state (worker pool, buffer pool, counters)
 /// @param path regular file path to hash
 void hash_file(Shared& state, const std::string& path) {
-  auto opened = dojio::effio::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  auto opened = dojio::effio::open(path, dojio::OpenFlag::read | dojio::OpenFlag::no_follow);
   if (!opened.has_value()) {
     report_error(state, path, dojio::describe(opened.error()));
     return;
@@ -335,9 +333,9 @@ void traverse_dir(Shared& state, const std::string& directory, dojio::effio::Swi
     }
     const dojio::DirEntry& entry = item.entry.value();
     std::string full = dojio::demo::join_path(directory, std::string_view{entry.name.data(), entry.name.size()});
-    if (entry.type == dojio::DirEntryType::Directory) {
+    if (entry.type == dojio::FileType::Directory) {
       traverse_dir(state, full, scope);
-    } else if (entry.type == dojio::DirEntryType::Regular) {
+    } else if (entry.type == dojio::FileType::Regular) {
       auto slot = state.file_slots.acquire();
       if (!slot.has_value()) {
         report_error(state, full, "file slot wait cancelled");

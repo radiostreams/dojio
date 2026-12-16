@@ -71,10 +71,11 @@ TEST_CASE("mkdir_recursive creates every missing parent asynchronously") {
     const std::string deep = base + "/a/b/c/d/e";
 
     bool done = false;
-    dojio::mkdir_recursive(*engine, deep, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-      REQUIRE(r.has_value());
-      done = true;
-    });
+    dojio::mkdir_recursive(*engine, deep, dojio::k_default_directory_mode,
+                           [&](dojio::RingEngine&, dojio::Result<void> r) {
+                             REQUIRE(r.has_value());
+                             done = true;
+                           });
     // fully asynchronous: the callback cannot have run before process() drives the ring
     CHECK_FALSE(done);
     CHECK(engine->process(Mode::Batch) > 0);
@@ -105,10 +106,11 @@ TEST_CASE("mkdir_recursive is idempotent on an already existing tree") {
 
     std::int32_t successes = 0;
     for (std::int32_t i = 0; i < 2; i += 1) {
-      dojio::mkdir_recursive(*engine, deep, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-        REQUIRE(r.has_value());
-        successes += 1;
-      });
+      dojio::mkdir_recursive(*engine, deep, dojio::k_default_directory_mode,
+                             [&](dojio::RingEngine&, dojio::Result<void> r) {
+                               REQUIRE(r.has_value());
+                               successes += 1;
+                             });
       engine->process(Mode::Batch);
     }
     CHECK(successes == 2);
@@ -128,10 +130,11 @@ TEST_CASE("mkdir_recursive creates only the missing tail of the tree") {
   REQUIRE(::mkdir((base + "/a").c_str(), 0755) == 0);
 
   bool done = false;
-  dojio::mkdir_recursive(*engine, base + "/a/b/c", 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-    REQUIRE(r.has_value());
-    done = true;
-  });
+  dojio::mkdir_recursive(*engine, base + "/a/b/c", dojio::k_default_directory_mode,
+                         [&](dojio::RingEngine&, dojio::Result<void> r) {
+                           REQUIRE(r.has_value());
+                           done = true;
+                         });
   engine->process(dojio::RingEngine::ProcessMode::Batch);
   CHECK(done);
   CHECK(is_dir(base + "/a"));
@@ -153,12 +156,13 @@ TEST_CASE("mkdir_recursive fails with EEXIST when the final component is a regul
     make_file(file);
 
     bool failed = false;
-    dojio::mkdir_recursive(*engine, file, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-      failed = true;
-      CHECK_FALSE(r.has_value());
-      REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
-      CHECK(std::get<dojio::IoError>(r.error()).value == -EEXIST);
-    });
+    dojio::mkdir_recursive(*engine, file, dojio::k_default_directory_mode,
+                           [&](dojio::RingEngine&, dojio::Result<void> r) {
+                             failed = true;
+                             CHECK_FALSE(r.has_value());
+                             REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
+                             CHECK(std::get<dojio::IoError>(r.error()).value == -EEXIST);
+                           });
     engine->process(dojio::RingEngine::ProcessMode::Batch);
     CHECK(failed);
     CHECK(engine->count_operations(State::Pending) == 0);
@@ -176,12 +180,13 @@ TEST_CASE("mkdir_recursive fails with ENOTDIR when an intermediate component is 
   make_file(file);
 
   bool failed = false;
-  dojio::mkdir_recursive(*engine, file + "/child/grandchild", 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-    failed = true;
-    CHECK_FALSE(r.has_value());
-    REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
-    CHECK(std::get<dojio::IoError>(r.error()).value == -ENOTDIR);
-  });
+  dojio::mkdir_recursive(*engine, file + "/child/grandchild", dojio::k_default_directory_mode,
+                         [&](dojio::RingEngine&, dojio::Result<void> r) {
+                           failed = true;
+                           CHECK_FALSE(r.has_value());
+                           REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
+                           CHECK(std::get<dojio::IoError>(r.error()).value == -ENOTDIR);
+                         });
   engine->process(dojio::RingEngine::ProcessMode::Batch);
   CHECK(failed);
   CHECK_FALSE(is_dir(file + "/child"));
@@ -196,10 +201,11 @@ TEST_CASE("mkdir_recursive accepts trailing slashes and strips them") {
   REQUIRE(::mkdir(base.c_str(), 0755) == 0);
 
   bool done = false;
-  dojio::mkdir_recursive(*engine, base + "/a/b///", 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-    REQUIRE(r.has_value());
-    done = true;
-  });
+  dojio::mkdir_recursive(*engine, base + "/a/b///", dojio::k_default_directory_mode,
+                         [&](dojio::RingEngine&, dojio::Result<void> r) {
+                           REQUIRE(r.has_value());
+                           done = true;
+                         });
   engine->process(dojio::RingEngine::ProcessMode::Batch);
   CHECK(done);
   CHECK(is_dir(base + "/a/b"));
@@ -217,18 +223,20 @@ TEST_CASE("mkdir_recursive creates a tree relative to a directory descriptor") {
     REQUIRE(::mkdir(base.c_str(), 0755) == 0);
 
     dojio::FileDescriptor dirfd{-1};
-    engine->submit(dojio::open(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-      REQUIRE(r.has_value());
-      dirfd = r->fd;
-    });
+    engine->submit(dojio::open(base, dojio::OpenFlag::read),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                     REQUIRE(r.has_value());
+                     dirfd = r->fd;
+                   });
     engine->process(Mode::Batch);
     REQUIRE(dirfd.value() >= 0);
 
     bool done = false;
-    dojio::mkdir_recursive(*engine, dirfd, "x/y/z", 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-      REQUIRE(r.has_value());
-      done = true;
-    });
+    dojio::mkdir_recursive(*engine, dirfd, "x/y/z", dojio::k_default_directory_mode,
+                           [&](dojio::RingEngine&, dojio::Result<void> r) {
+                             REQUIRE(r.has_value());
+                             done = true;
+                           });
     engine->process(Mode::Batch);
     CHECK(done);
     CHECK(is_dir(base + "/x"));
@@ -251,15 +259,17 @@ TEST_CASE("mkdir_recursive can be chained from a completion callback") {
   const std::string second = base + "/a/b/c";
 
   std::int32_t done = 0;
-  dojio::mkdir_recursive(*engine, base + "/a", 0755, [&](dojio::RingEngine& ring, dojio::Result<void> r) {
-    REQUIRE(r.has_value());
-    done += 1;
-    // a second recursive creation submitted from the first one's callback
-    dojio::mkdir_recursive(ring, second, 0755, [&](dojio::RingEngine&, dojio::Result<void> r2) {
-      REQUIRE(r2.has_value());
-      done += 1;
-    });
-  });
+  dojio::mkdir_recursive(*engine, base + "/a", dojio::k_default_directory_mode,
+                         [&](dojio::RingEngine& ring, dojio::Result<void> r) {
+                           REQUIRE(r.has_value());
+                           done += 1;
+                           // a second recursive creation submitted from the first one's callback
+                           dojio::mkdir_recursive(ring, second, dojio::k_default_directory_mode,
+                                                  [&](dojio::RingEngine&, dojio::Result<void> r2) {
+                                                    REQUIRE(r2.has_value());
+                                                    done += 1;
+                                                  });
+                         });
   // a single Batch drains both chained recursive creations
   engine->process(Mode::Batch);
   CHECK(done == 2);
@@ -282,10 +292,11 @@ TEST_CASE("mkdir_recursive handles a deep path without recursing on the C++ stac
   }
 
   bool done = false;
-  dojio::mkdir_recursive(*engine, deep, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-    REQUIRE(r.has_value());
-    done = true;
-  });
+  dojio::mkdir_recursive(*engine, deep, dojio::k_default_directory_mode,
+                         [&](dojio::RingEngine&, dojio::Result<void> r) {
+                           REQUIRE(r.has_value());
+                           done = true;
+                         });
   engine->process(Mode::Batch);
   CHECK(done);
   CHECK(is_dir(deep));
@@ -299,14 +310,16 @@ TEST_CASE("mkdir_recursive on the empty path and the root succeeds immediately")
   using State = dojio::RingEngine::OperationState;
 
   std::int32_t successes = 0;
-  dojio::mkdir_recursive(*engine, std::string{}, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-    REQUIRE(r.has_value());
-    successes += 1;
-  });
-  dojio::mkdir_recursive(*engine, std::string{"/"}, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-    REQUIRE(r.has_value());
-    successes += 1;
-  });
+  dojio::mkdir_recursive(*engine, std::string{}, dojio::k_default_directory_mode,
+                         [&](dojio::RingEngine&, dojio::Result<void> r) {
+                           REQUIRE(r.has_value());
+                           successes += 1;
+                         });
+  dojio::mkdir_recursive(*engine, std::string{"/"}, dojio::k_default_directory_mode,
+                         [&](dojio::RingEngine&, dojio::Result<void> r) {
+                           REQUIRE(r.has_value());
+                           successes += 1;
+                         });
   CHECK(successes == 2);
   CHECK(engine->count_operations(State::Pending) == 0);
   CHECK(engine->count_operations(State::Failed) == 0);
@@ -323,7 +336,7 @@ TEST_CASE("mkdir_recursive allocates its internal state from the provided resour
   CountingResource resource;
   bool done = false;
   dojio::mkdir_recursive(
-      *engine, deep, 0755,
+      *engine, deep, dojio::k_default_directory_mode,
       [&](dojio::RingEngine&, dojio::Result<void> r) {
         REQUIRE(r.has_value());
         done = true;
@@ -345,10 +358,11 @@ TEST_CASE("mkdir_recursive collapses consecutive slashes and rejects embedded NU
   REQUIRE(::mkdir(base.c_str(), 0755) == 0);
 
   bool ok = false;
-  dojio::mkdir_recursive(*engine, base + "//a///b//c/", 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-    REQUIRE(r.has_value());
-    ok = true;
-  });
+  dojio::mkdir_recursive(*engine, base + "//a///b//c/", dojio::k_default_directory_mode,
+                         [&](dojio::RingEngine&, dojio::Result<void> r) {
+                           REQUIRE(r.has_value());
+                           ok = true;
+                         });
   engine->process(dojio::RingEngine::ProcessMode::Batch);
   CHECK(ok);
   CHECK(is_dir(base + "/a/b/c"));
@@ -357,12 +371,13 @@ TEST_CASE("mkdir_recursive collapses consecutive slashes and rejects embedded NU
   nul_path.push_back('\0');
   nul_path += "tail";
   bool rejected = false;
-  dojio::mkdir_recursive(*engine, nul_path, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-    CHECK_FALSE(r.has_value());
-    REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
-    CHECK(std::get<dojio::IoError>(r.error()).value == -EINVAL);
-    rejected = true;
-  });
+  dojio::mkdir_recursive(*engine, nul_path, dojio::k_default_directory_mode,
+                         [&](dojio::RingEngine&, dojio::Result<void> r) {
+                           CHECK_FALSE(r.has_value());
+                           REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
+                           CHECK(std::get<dojio::IoError>(r.error()).value == -EINVAL);
+                           rejected = true;
+                         });
   CHECK(rejected);
 
   std::filesystem::remove_all(base);
