@@ -44,6 +44,7 @@
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/fiber.hpp>
+#include <dojio/generator.hpp>
 #include <dojio/limiter.hpp>
 #include <dojio/mailbox.hpp>
 #include <dojio/memory_pool.hpp>

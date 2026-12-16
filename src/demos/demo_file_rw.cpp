@@ -128,9 +128,9 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
   for (std::int32_t i = 0; i < k_file_count; ++i) {
     const std::string path = (directory / file_name(i)).string();
     auto payload = std::move(buffers[static_cast<std::size_t>(i)]);
-    engine->submit(dojio::open_at(path, flags, mode), [counters, i, payload = std::move(payload)](
-                                                          dojio::RingEngine& ring,
-                                                          dojio::Result<dojio::OpenAtResult> opened) mutable {
+    engine->submit(dojio::open(path, flags, mode), [counters, i, payload = std::move(payload)](
+                                                       dojio::RingEngine& ring,
+                                                       dojio::Result<dojio::OpenAtResult> opened) mutable {
       if (!opened.has_value()) {
         counters->failed += 1;
         fmt::print(stderr, "async: open file {}: {}\n", i, std::get<dojio::IoError>(opened.error()).message());

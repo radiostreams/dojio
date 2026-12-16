@@ -4,7 +4,7 @@
 // blocking POSIX open/write/fsync/close, one file after another. Then creates
 // <base>/test_demo_file_rw/async/ with the same 40 files from 40 fibers running on
 // one dojio::effio::FiberScheduler: every fiber is plain sequential code
-// (open_at -> pwrite -> fsync -> close), suspended transparently on the RingEngine
+// (open -> pwrite -> fsync -> close), suspended transparently on the RingEngine
 // while its operation is in flight — no nested callbacks. Every file is written from
 // its own 16 MiB buffer, the 40 buffers being pre-filled with a deterministic
 // Mersenne twister. The demo reports the wall-clock time of both runs and removes
@@ -114,7 +114,7 @@ struct Counters {
 };
 
 /// Writes the k_file_count files concurrently on one FiberScheduler: 40 fibers, each
-/// running the sequential open_at -> pwrite -> fsync -> close chain. Returns the
+/// running the sequential open -> pwrite -> fsync -> close chain. Returns the
 /// elapsed wall-clock time.
 std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
                                    std::vector<std::vector<std::byte>> buffers) {
@@ -128,7 +128,7 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
       for (std::int32_t i = 0; i < k_file_count; ++i) {
         const std::string path = (directory / file_name(i)).string();
         sw.fork([&, i, path, payload = std::move(buffers[static_cast<std::size_t>(i)])]() mutable {
-          auto opened = dojio::effio::open_at(path, flags, mode);
+          auto opened = dojio::effio::open(path, flags, mode);
           if (!opened.has_value()) {
             counters.failed += 1;
             fmt::print(stderr, "async: open file {}: {}\n", i, std::get<dojio::IoError>(opened.error()).message());

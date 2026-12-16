@@ -464,7 +464,7 @@ void drive_file(dojio::RingEngine& engine, DemoStateValue state, std::uint32_t f
 void open_file(dojio::RingEngine& engine, DemoStateValue state, std::uint32_t file_slot) {
   state->limiter.increment_and_do(engine, [state, file_slot](dojio::RingEngine& ring) {
     const std::string& path = state->file_slots[static_cast<std::size_t>(file_slot)].path;
-    ring.submit(dojio::open_at(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW),
+    ring.submit(dojio::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW),
                 [state, file_slot](dojio::RingEngine& open_ring, dojio::OpenAtOp::result opened_file) {
                   DemoStateValue local = state;
                   FileSlot& file = local->file_slots[static_cast<std::size_t>(file_slot)];

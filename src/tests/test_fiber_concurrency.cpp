@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -401,4 +402,242 @@ TEST_CASE("per-fiber and scheduler-wide configurable stack sizes") {
     });
   });
   CHECK(done == 100);
+}
+
+TEST_CASE("cancelled Ready fibers immediately observe Cancelled without arming io_uring or parking") {
+  const auto start = std::chrono::steady_clock::now();
+  bool sleep_cancelled = false;
+  bool promise_cancelled = false;
+  bool second_sleep_cancelled = false;
+  run_fiber([&] {
+    dojio::effio::Promise<std::int32_t> unresolved;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        auto r = dojio::effio::sleep(std::chrono::seconds(10));
+        sleep_cancelled = !r.has_value() && is_cancelled(r.error());
+      });
+      sw.fork([&] {
+        auto r = unresolved.await();
+        promise_cancelled = !r.has_value() && is_cancelled(r.error());
+      });
+      sw.fork([&] {
+        // yield once, then attempt an I/O op after cancel was already requested
+        dojio::effio::yield();
+        auto r = dojio::effio::sleep(std::chrono::seconds(10));
+        second_sleep_cancelled = !r.has_value() && is_cancelled(r.error());
+      });
+      // cancel immediately while all children are still Ready (never ran yet)
+      sw.cancel();
+    });
+  });
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(sleep_cancelled);
+  CHECK(promise_cancelled);
+  CHECK(second_sleep_cancelled);
+  CHECK(elapsed < std::chrono::milliseconds(500));
+}
+
+TEST_CASE("child fiber exception cancels siblings, drains in-flight io_uring ops, and propagates cleanly") {
+  auto engine = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256});
+  REQUIRE(engine.has_value());
+
+  bool sibling_cancelled = false;
+  bool caught_child_error = false;
+  const auto start = std::chrono::steady_clock::now();
+
+  dojio::effio::run(**engine, [&] {
+    try {
+      dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+        sw.fork([&] {
+          auto r = dojio::effio::sleep(std::chrono::seconds(10));
+          sibling_cancelled = !r.has_value() && is_cancelled(r.error());
+        });
+        sw.fork([&] {
+          static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds(5)));
+          throw std::runtime_error("child boom");
+        });
+      });
+    } catch (const std::runtime_error& err) {
+      caught_child_error = (std::string(err.what()) == "child boom");
+    }
+  });
+
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(caught_child_error);
+  CHECK(sibling_cancelled);
+  CHECK(elapsed < std::chrono::milliseconds(500));
+  CHECK((*engine)->count_operations(dojio::RingEngine::OperationState::Pending) == 0);
+  CHECK(dojio::effio::detail::current_scheduler() == nullptr);
+
+  // root fiber exception propagates cleanly and restores current_scheduler()
+  CHECK_THROWS_AS(dojio::effio::run(**engine, [] { throw std::runtime_error("root boom"); }), std::runtime_error);
+  CHECK(dojio::effio::detail::current_scheduler() == nullptr);
+}
+
+TEST_CASE("effio::both propagates child exceptions, cancels sibling, and supports void callables") {
+  bool sibling_cancelled = false;
+  bool caught = false;
+  const auto start = std::chrono::steady_clock::now();
+  run_fiber([&] {
+    try {
+      static_cast<void>(dojio::effio::both(
+          [&] {
+            auto r = dojio::effio::sleep(std::chrono::seconds(10));
+            sibling_cancelled = !r.has_value() && is_cancelled(r.error());
+            return 1;
+          },
+          []() -> std::int32_t {
+            static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds(5)));
+            throw std::runtime_error("both boom");
+          }));
+    } catch (const std::runtime_error&) {
+      caught = true;
+    }
+
+    // void combinations compile and run concurrently
+    std::int32_t hits = 0;
+    dojio::effio::both([&] { hits += 1; }, [&] { hits += 2; });
+    CHECK(hits == 3);
+    const std::int32_t r1 = dojio::effio::both([&] { hits += 4; }, [] { return 10; });
+    CHECK(r1 == 10);
+    const std::int32_t r2 = dojio::effio::both([] { return 20; }, [&] { hits += 8; });
+    CHECK(r2 == 20);
+    CHECK(hits == 15);
+  });
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  CHECK(caught);
+  CHECK(sibling_cancelled);
+  CHECK(elapsed < std::chrono::milliseconds(500));
+}
+
+TEST_CASE("Semaphore and Channel do not lose wakeups when the front waiter is cancelled") {
+  run_fiber([&] {
+    dojio::effio::Semaphore sem{0};
+    bool w1_cancelled = false;
+    bool w2_acquired = false;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& outer) {
+      outer.fork([&] {
+        dojio::effio::Switch::run([&](dojio::effio::Switch& inner) {
+          inner.fork([&] {
+            auto r = sem.acquire();
+            w1_cancelled = !r.has_value() && is_cancelled(r.error());
+          });
+          inner.fork([&] {
+            // let waiter 1 and waiter 2 both park first
+            dojio::effio::yield();
+            dojio::effio::yield();
+            inner.cancel();
+          });
+        });
+        // waiter 1 is now cancelled (stale entry at front of sem.waiters_);
+        // releasing once must skip waiter 1 and wake waiter 2!
+        sem.release();
+      });
+      outer.fork([&] {
+        dojio::effio::yield(); // park strictly after waiter 1
+        auto r = sem.acquire();
+        w2_acquired = r.has_value();
+      });
+    });
+    CHECK(w1_cancelled);
+    CHECK(w2_acquired);
+
+    // Same lost-wakeup test on Channel::recv
+    dojio::effio::Channel<std::int32_t> chan{1};
+    bool c1_cancelled = false;
+    std::int32_t c2_value = 0;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& outer) {
+      outer.fork([&] {
+        dojio::effio::Switch::run([&](dojio::effio::Switch& inner) {
+          inner.fork([&] {
+            auto r = chan.recv();
+            c1_cancelled = !r.has_value() && is_cancelled(r.error());
+          });
+          inner.fork([&] {
+            dojio::effio::yield();
+            dojio::effio::yield();
+            inner.cancel();
+          });
+        });
+        CHECK(chan.send(42).has_value());
+      });
+      outer.fork([&] {
+        dojio::effio::yield(); // park strictly after receiver 1
+        auto r = chan.recv();
+        if (r.has_value()) {
+          c2_value = *r;
+        }
+      });
+    });
+    CHECK(c1_cancelled);
+    CHECK(c2_value == 42);
+  });
+}
+
+TEST_CASE("Channel::recv drains buffered items after close() before reporting EPIPE") {
+  run_fiber([&] {
+    dojio::effio::Channel<std::int32_t> chan{4};
+    CHECK(chan.send(10).has_value());
+    CHECK(chan.send(20).has_value());
+    CHECK(chan.send(30).has_value());
+    chan.close();
+
+    auto r1 = chan.recv();
+    auto r2 = chan.recv();
+    auto r3 = chan.recv();
+    auto r4 = chan.recv();
+    REQUIRE(r1.has_value());
+    REQUIRE(r2.has_value());
+    REQUIRE(r3.has_value());
+    CHECK(*r1 == 10);
+    CHECK(*r2 == 20);
+    CHECK(*r3 == 30);
+    CHECK_FALSE(r4.has_value());
+    CHECK(std::holds_alternative<dojio::IoError>(r4.error()));
+    CHECK(std::get<dojio::IoError>(r4.error()).value == -EPIPE);
+  });
+}
+
+TEST_CASE("Mutex::lock returns Cancelled cleanly on cancellation and try_lock works") {
+  run_fiber([&] {
+    dojio::effio::Mutex mutex;
+    bool waiter_cancelled = false;
+    {
+      auto g1 = mutex.try_lock();
+      REQUIRE(g1.has_value());
+      CHECK_FALSE(mutex.try_lock().has_value());
+
+      dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+        sw.fork([&] {
+          auto g2 = mutex.lock();
+          waiter_cancelled = !g2.has_value() && is_cancelled(g2.error());
+        });
+        sw.fork([&] {
+          dojio::effio::yield();
+          sw.cancel();
+        });
+      });
+    }
+    CHECK(waiter_cancelled);
+    // mutex is unlocked again after g1 released
+    CHECK(mutex.try_lock().has_value());
+  });
+}
+
+TEST_CASE("O(1) scheduler scales cleanly to 1000 concurrent fibers") {
+  std::int32_t completed = 0;
+  dojio::effio::SchedulerOptions opts{.ring = {.entries = 256}, .stack_size = 32 * 1024, .max_cached_stacks = 32};
+  auto res = run_fiber_opts(opts, [&] {
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      for (std::int32_t i = 0; i < 1000; ++i) {
+        sw.fork([&] {
+          dojio::effio::yield();
+          dojio::effio::yield();
+          completed += 1;
+        });
+      }
+    });
+  });
+  REQUIRE(res.has_value());
+  CHECK(completed == 1000);
 }

@@ -42,10 +42,10 @@ template <typename Fn> auto run_fiber(Fn&& fn) {
 
 } // namespace
 
-TEST_CASE("fiber file I/O: open_at, pwrite, fsync, pread, fstat, ftruncate, close, mkdir_at, unlink_at") {
+TEST_CASE("fiber file I/O: open, open_at, pwrite, fsync, pread, fstat, ftruncate, close, mkdir, unlink") {
   const std::string path = make_tmp_path("file_io");
   run_fiber([&] {
-    auto opened = dojio::effio::open_at(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    auto opened = dojio::effio::open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
     REQUIRE(opened.has_value());
     const dojio::FileDescriptor fd = opened->fd;
 
@@ -74,22 +74,22 @@ TEST_CASE("fiber file I/O: open_at, pwrite, fsync, pread, fstat, ftruncate, clos
     auto closed = dojio::effio::close(fd);
     CHECK(closed.has_value());
 
-    // mkdir_at / unlink_at on a temp directory entry
+    // mkdir / unlink on a temp directory entry
     const std::string dir = make_tmp_path("mkdir");
-    auto made = dojio::effio::mkdir_at(dir, 0755);
+    auto made = dojio::effio::mkdir(dir, 0755);
     CHECK(made.has_value());
     CHECK(std::filesystem::is_directory(dir));
     const std::string file_in_dir = dir + "/entry.txt";
-    auto opened2 = dojio::effio::open_at(file_in_dir, O_CREAT | O_WRONLY, 0644);
+    auto opened2 = dojio::effio::open(file_in_dir, O_CREAT | O_WRONLY, 0644);
     REQUIRE(opened2.has_value());
     static_cast<void>(dojio::effio::close(opened2->fd));
-    auto unlinked = dojio::effio::unlink_at(file_in_dir);
+    auto unlinked = dojio::effio::unlink(file_in_dir);
     CHECK(unlinked.has_value());
-    auto rmdir = dojio::effio::rmdir_at(dir);
+    auto rmdir = dojio::effio::rmdir(dir);
     CHECK(rmdir.has_value());
     CHECK_FALSE(std::filesystem::exists(dir));
 
-    static_cast<void>(dojio::effio::unlink_at(path));
+    static_cast<void>(dojio::effio::unlink(path));
   });
 }
 
@@ -288,6 +288,44 @@ TEST_CASE("fiber directory listing: open_dir + DirStream matches std::filesystem
   std::filesystem::remove_all(root);
 }
 
+TEST_CASE("fiber directory listing: opendir_generator matches std::filesystem") {
+  const std::string root = make_tmp_path("opendir_generator");
+  REQUIRE(std::filesystem::create_directories(root + "/sub"));
+  {
+    const std::int32_t fd = ::open((root + "/a.txt").c_str(), O_CREAT | O_WRONLY, 0644);
+    REQUIRE(fd >= 0);
+    ::close(fd);
+    const std::int32_t fd2 = ::open((root + "/sub/b.txt").c_str(), O_CREAT | O_WRONLY, 0644);
+    REQUIRE(fd2 >= 0);
+    ::close(fd2);
+  }
+  run_fiber([&] {
+    auto opened = dojio::effio::opendir_generator(root);
+    REQUIRE(opened.has_value());
+    std::vector<std::string> names;
+    for (const dojio::effio::DirEntryItem& item : *opened) {
+      REQUIRE(item.entry.has_value());
+      names.emplace_back(item.entry->name.data(), item.entry->name.size());
+    }
+    std::sort(names.begin(), names.end());
+    CHECK(names == std::vector<std::string>({"a.txt", "sub"}));
+
+    auto missing = dojio::effio::opendir_generator(root + "/does-not-exist");
+    CHECK_FALSE(missing.has_value());
+
+    auto early = dojio::effio::opendir_generator(root);
+    REQUIRE(early.has_value());
+    std::int32_t count = 0;
+    for (const dojio::effio::DirEntryItem& item : *early) {
+      REQUIRE(item.entry.has_value());
+      count += 1;
+      break;
+    }
+    CHECK(count == 1);
+  });
+  std::filesystem::remove_all(root);
+}
+
 TEST_CASE("nested custom effect handler inside effio::run composes with fiber I/O") {
   struct LogEffect {
     std::string message;
@@ -302,7 +340,7 @@ TEST_CASE("nested custom effect handler inside effio::run composes with fiber I/
   }
   run_fiber([&] {
     std::vector<std::string> log;
-    auto opened = dojio::effio::open_at(path, O_RDONLY);
+    auto opened = dojio::effio::open(path, O_RDONLY);
     REQUIRE(opened.has_value());
     // wrap part of the fiber in a custom deep handler: LogEffect is handled
     // locally, while effio::pread delegates to the scheduler's SubmitIoEffect handler
@@ -320,7 +358,7 @@ TEST_CASE("nested custom effect handler inside effio::run composes with fiber I/
         })));
     CHECK(log == std::vector<std::string>({"before read", "after read"}));
     static_cast<void>(dojio::effio::close(opened->fd));
-    static_cast<void>(dojio::effio::unlink_at(path));
+    static_cast<void>(dojio::effio::unlink(path));
   });
 }
 

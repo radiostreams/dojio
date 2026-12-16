@@ -74,7 +74,7 @@ Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view pat
 
 Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, std::uint32_t mode) {
   const std::string owned_path{path};
-  const std::int32_t res = mkdirat_fd(dirfd.value(), owned_path.c_str(), mode);
+  const std::int32_t res = mkdirat_fd(dirfd, owned_path.c_str(), mode);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -82,7 +82,7 @@ Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, std:
 }
 
 Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, std::uint32_t flags) {
-  const std::int32_t res = unlinkat_fd(dirfd.value(), path.c_str(), flags);
+  const std::int32_t res = unlinkat_fd(dirfd, path.c_str(), flags);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -128,7 +128,7 @@ Result<std::uint64_t> pwrite_internal(FileDescriptor fd, ConstBufferView buffer,
 }
 
 Result<FtruncateResult> ftruncate_internal(FileDescriptor fd, std::uint64_t length) {
-  const std::int32_t res = ftruncate_fd(fd.value(), length);
+  const std::int32_t res = ftruncate_fd(fd, length);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -168,7 +168,7 @@ Result<CloseResult> close_internal(FileDescriptor fd) {
 }
 
 Result<ListenResult> listen_internal(FileDescriptor fd, std::int32_t backlog) {
-  const std::int32_t res = listen_fd(fd.value(), backlog);
+  const std::int32_t res = listen_fd(fd, backlog);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -193,8 +193,8 @@ namespace {
 
 /// connect(2) wrapper returning the raw result code (negated errno on failure). The
 /// C sockaddr types only appear here.
-std::int32_t connect_sockaddr(std::int32_t fd, const void* addr, std::uint32_t addr_len) {
-  if (::connect(fd, static_cast<const sockaddr*>(addr), static_cast<socklen_t>(addr_len)) != 0) {
+std::int32_t connect_sockaddr(FileDescriptor fd, const void* addr, std::uint32_t addr_len) {
+  if (::connect(fd.value(), static_cast<const sockaddr*>(addr), static_cast<socklen_t>(addr_len)) != 0) {
     return -errno;
   }
   return 0;
@@ -206,7 +206,7 @@ Result<BindResult> bind_internal(FileDescriptor fd, Ipv4Endpoint endpoint) {
   const IpEndpoint peer{endpoint};
   MsgScratch scratch{};
   fill_sockaddr(scratch, peer);
-  const std::int32_t res = bind_fd(fd.value(), scratch.addr.data(), scratch.msg.msg_namelen);
+  const std::int32_t res = bind_fd(fd, scratch.addr.data(), scratch.msg.msg_namelen);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -217,7 +217,7 @@ Result<BindResult> bind_internal(FileDescriptor fd, Ipv6Endpoint endpoint) {
   const IpEndpoint peer{endpoint};
   MsgScratch scratch{};
   fill_sockaddr(scratch, peer);
-  const std::int32_t res = bind_fd(fd.value(), scratch.addr.data(), scratch.msg.msg_namelen);
+  const std::int32_t res = bind_fd(fd, scratch.addr.data(), scratch.msg.msg_namelen);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -228,7 +228,7 @@ Result<ConnectResult> connect_internal(FileDescriptor fd, Ipv4Endpoint endpoint)
   const IpEndpoint peer{endpoint};
   MsgScratch scratch{};
   fill_sockaddr(scratch, peer);
-  const std::int32_t res = connect_sockaddr(fd.value(), scratch.addr.data(), scratch.msg.msg_namelen);
+  const std::int32_t res = connect_sockaddr(fd, scratch.addr.data(), scratch.msg.msg_namelen);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -239,7 +239,7 @@ Result<ConnectResult> connect_internal(FileDescriptor fd, Ipv6Endpoint endpoint)
   const IpEndpoint peer{endpoint};
   MsgScratch scratch{};
   fill_sockaddr(scratch, peer);
-  const std::int32_t res = connect_sockaddr(fd.value(), scratch.addr.data(), scratch.msg.msg_namelen);
+  const std::int32_t res = connect_sockaddr(fd, scratch.addr.data(), scratch.msg.msg_namelen);
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -265,7 +265,7 @@ Result<std::uint64_t> recv_internal(FileDescriptor fd, MutableBufferView buffer,
 Result<std::uint64_t> send_to_internal(FileDescriptor fd, ConstBufferView buffer, IpEndpoint peer, std::int32_t flags) {
   MsgScratch scratch{};
   fill_sockaddr(scratch, peer);
-  const std::int32_t res = sendmsg_fd(fd.value(), scratch, buffer.data, buffer.size, static_cast<std::uint32_t>(flags));
+  const std::int32_t res = sendmsg_fd(fd, scratch, buffer.data, buffer.size, static_cast<std::uint32_t>(flags));
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }
@@ -274,7 +274,7 @@ Result<std::uint64_t> send_to_internal(FileDescriptor fd, ConstBufferView buffer
 
 Result<RecvFromInternalResult> recv_from_internal(FileDescriptor fd, MutableBufferView buffer, std::int32_t flags) {
   MsgScratch scratch{};
-  const std::int32_t res = recvmsg_fd(fd.value(), scratch, buffer.data, buffer.size, static_cast<std::uint32_t>(flags));
+  const std::int32_t res = recvmsg_fd(fd, scratch, buffer.data, buffer.size, static_cast<std::uint32_t>(flags));
   if (res < 0) {
     return tl::unexpected(io_error(res));
   }

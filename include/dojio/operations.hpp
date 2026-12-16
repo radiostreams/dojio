@@ -177,17 +177,17 @@ struct OpenAtOp {
   using result = tl::expected<result_value, ErrorCode>;
 };
 
-/// Constructs an OpenAtOp operation with open(2) semantics (path relative to the
-/// current working directory).
-inline OpenAtOp open_at(std::string_view path, std::int32_t flags,
-                        std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
-  return OpenAtOp{FileDescriptor{k_at_fdcwd}, std::string{path}, flags, mode};
-}
-
 /// Constructs an OpenAtOp operation with openat(2) semantics (path relative to dirfd).
+/// This is the only OpenAtOp factory; the file-descriptor-less variant is open().
 inline OpenAtOp open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
                         std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
   return OpenAtOp{dirfd, std::string{path}, flags, mode};
+}
+
+/// Constructs an OpenAtOp operation with open(2) semantics (path relative to the
+/// current working directory); delegates to open_at(AT_FDCWD, ...).
+inline OpenAtOp open(std::string_view path, std::int32_t flags, std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
+  return open_at(FileDescriptor{k_at_fdcwd}, path, flags, mode);
 }
 
 /// Creates a directory (mkdirat(2) semantics; mkdir(2) when dirfd is AT_FDCWD).
@@ -205,16 +205,17 @@ struct MkdirAtOp {
   using result = Result<void>;
 };
 
-/// Constructs a MkdirAtOp operation with mkdir(2) semantics (path relative to the
-/// current working directory).
-inline MkdirAtOp mkdir_at(std::string_view path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
-  return MkdirAtOp{FileDescriptor{k_at_fdcwd}, std::string{path}, mode};
-}
-
 /// Constructs a MkdirAtOp operation with mkdirat(2) semantics (path relative to dirfd).
+/// This is the only MkdirAtOp factory; the file-descriptor-less variant is mkdir().
 inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string_view path,
                           std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
   return MkdirAtOp{dirfd, std::string{path}, mode};
+}
+
+/// Constructs a MkdirAtOp operation with mkdir(2) semantics (path relative to the
+/// current working directory); delegates to mkdir_at(AT_FDCWD, ...).
+inline MkdirAtOp mkdir(std::string_view path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
+  return mkdir_at(FileDescriptor{k_at_fdcwd}, path, mode);
 }
 
 /// Removes a file or an empty directory (unlinkat(2) semantics; unlink(2) /
@@ -223,7 +224,7 @@ inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string_view path,
 /// The RingEngine uses IORING_OP_UNLINKAT when the running kernel exposes it
 /// (Linux 6.5+) and falls back to a synchronous unlinkat(2) otherwise. flags
 /// selects the mode: 0 unlinks a file, k_at_removedir removes an empty directory
-/// (see rmdir_at for that case). The operation carries no caller buffer and
+/// (see rmdir for that case). The operation carries no caller buffer and
 /// completes with an empty result: the entry is removed on success, otherwise the
 /// completion carries the mapped I/O code.
 struct UnlinkAtOp {
@@ -234,22 +235,16 @@ struct UnlinkAtOp {
   using result = Result<void>;
 };
 
-/// Constructs an UnlinkAtOp removing a file relative to the current working
-/// directory (unlink(2) semantics).
-inline UnlinkAtOp unlink_at(std::string path, std::uint32_t flags = 0) {
-  return UnlinkAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), flags};
-}
-
 /// Constructs an UnlinkAtOp removing a file relative to dirfd (unlinkat(2)
 /// semantics).
 inline UnlinkAtOp unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0) {
   return UnlinkAtOp{dirfd, std::move(path), flags};
 }
 
-/// Constructs an UnlinkAtOp removing an empty directory relative to the current
-/// working directory (rmdir(2) semantics).
-inline UnlinkAtOp rmdir_at(std::string path) {
-  return UnlinkAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), k_at_removedir};
+/// Constructs an UnlinkAtOp removing a file relative to the current working
+/// directory (unlink(2) semantics); delegates to unlink_at(AT_FDCWD, ...).
+inline UnlinkAtOp unlink(std::string path, std::uint32_t flags = 0) {
+  return unlink_at(FileDescriptor{k_at_fdcwd}, std::move(path), flags);
 }
 
 /// Constructs an UnlinkAtOp removing an empty directory relative to dirfd
@@ -257,6 +252,10 @@ inline UnlinkAtOp rmdir_at(std::string path) {
 inline UnlinkAtOp rmdir_at(FileDescriptor dirfd, std::string path) {
   return UnlinkAtOp{dirfd, std::move(path), k_at_removedir};
 }
+
+/// Constructs an UnlinkAtOp removing an empty directory relative to the current
+/// working directory (rmdir(2) semantics); delegates to rmdir_at(AT_FDCWD, ...).
+inline UnlinkAtOp rmdir(std::string path) { return rmdir_at(FileDescriptor{k_at_fdcwd}, std::move(path)); }
 
 /// Reads from fd at the current file position (read(2) semantics). The result returns the
 /// buffer, holding the data read.

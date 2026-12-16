@@ -164,4 +164,29 @@ TEST_CASE("SlotTable visit reports stale ids") {
   CHECK_FALSE(visited);
 }
 
+TEST_CASE("SlotTable supports custom generational id types and for_each") {
+  struct CustomId {
+    std::uint64_t value = 0;
+    constexpr bool operator==(const CustomId&) const = default;
+  };
+  SlotTable<std::int32_t, CustomId> table{8};
+  const CustomId a = table.insert(10);
+  const CustomId b = table.insert(20);
+  const CustomId c = table.insert(30);
+  CHECK(table.take(b) == std::optional<std::int32_t>{20});
+  CHECK_FALSE(table.contains(b));
+
+  std::int32_t sum = 0;
+  std::uint64_t count = 0;
+  table.for_each([&](CustomId id, std::int32_t& val) {
+    CHECK(table.contains(id));
+    sum += val;
+    count += 1;
+  });
+  CHECK(count == 2);
+  CHECK(sum == 40);
+  CHECK(table.contains(a));
+  CHECK(table.contains(c));
+}
+
 } // namespace

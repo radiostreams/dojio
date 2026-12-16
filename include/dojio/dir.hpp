@@ -129,7 +129,7 @@ std::int32_t fetch_dir_bulk(DirHandle& handle, std::uint64_t entries, std::pmr::
 
 /// getdents64(2) wrapper, implemented in the library (src/dojio/dir.cpp). Returns
 /// the number of bytes read (positive), 0 at end of directory, or a negated errno.
-std::int32_t getdents64_fd(std::int32_t fd, std::byte* buffer, std::uint64_t size);
+std::int32_t getdents64_fd(FileDescriptor fd, std::byte* buffer, std::uint64_t size);
 
 /// open(2) flags used by opendir (O_RDONLY | O_DIRECTORY | O_CLOEXEC), implemented in
 /// the library so the POSIX <fcntl.h> constants stay out of the public header.

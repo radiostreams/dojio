@@ -217,7 +217,7 @@ TEST_CASE("mkdir_recursive creates a tree relative to a directory descriptor") {
     REQUIRE(::mkdir(base.c_str(), 0755) == 0);
 
     dojio::FileDescriptor dirfd{-1};
-    engine->submit(dojio::open_at(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+    engine->submit(dojio::open(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
       REQUIRE(r.has_value());
       dirfd = r->fd;
     });

@@ -172,6 +172,9 @@ public:
   /// Clears cached stacks of the old size so future acquire(0) calls return the new size.
   void set_default_stack_size(std::uint64_t stack_size) noexcept;
 
+  /// Updates the maximum number of cached default-sized stacks; unmaps excess cached stacks.
+  void set_max_cached(std::uint32_t max_cached) noexcept;
+
   /// Acquires a guarded stack. `requested_size == 0` uses `stack_size()` (O(1) cached).
   /// Non-zero `requested_size` allocates a stack of at least `requested_size` bytes
   /// (rounded up to OS page size, >= k_min_stack_size).
@@ -185,6 +188,7 @@ public:
   void clear() noexcept;
 
   [[nodiscard]] std::uint64_t stack_size() const noexcept { return stack_size_; }
+  [[nodiscard]] std::uint32_t max_cached() const noexcept { return max_cached_; }
   [[nodiscard]] std::uint64_t cached_count() const noexcept;
 
 private:

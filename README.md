@@ -57,8 +57,84 @@ The library ships as a static library, with tests built on
 
 ### Usage
 
+#### Effect API (high level)
 
-#### Async mode
+The Effect API (`dojio::effio`) is a direct-style layer built on an OCaml 5-style
+algebraic-effect runtime. Inside a fiber you write ordinary sequential code
+(`open`, `pread`, `send`, `sleep`, ...) as if it were blocking: the call to
+`effio::perform()` hands the effect to the nearest installed handler, and the
+`FiberScheduler` resumes the fiber as soon as the `RingEngine` completion
+arrives. There is no callback nesting and no function coloring, and values keep
+move semantics along the whole chain.
+
+Operations that resolve a path against a directory take the parent
+`dojio::FileDescriptor` as their first argument and carry an `_at` suffix
+(`open_at`, `mkdir_at`, `unlink_at`, `rmdir_at`). The descriptor-less forms drop
+the suffix and delegate to the `_at` variant with the current working directory:
+`open`, `mkdir`, `unlink` and `rmdir`. The low-level `dojio::` operation
+factories expose the same split.
+
+The same mechanism carries user-defined effects: declare a struct with a
+`result_type`, call `effio::perform(...)` from any call depth, and install a
+handler with `effio::deep::try_with` / `effio::deep::match_with` (or the shallow
+`effio::shallow::fiber` / `continue_with` variants).
+
+```cpp
+#include <fcntl.h>
+
+#include <dojio/dojio.hpp>
+#include <fmt/format.h>
+
+#include <cstddef>
+#include <string>
+#include <vector>
+
+int main() {
+  const auto content = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [] {
+    // Descriptor-less open() delegates to open_at(AT_FDCWD, path, ...).
+    auto opened = dojio::effio::open("/etc/hostname", O_RDONLY);
+    if (!opened.has_value()) {
+      return std::string{"open failed"};
+    }
+    const dojio::FileDescriptor fd = opened->fd;
+
+    auto read = dojio::effio::pread(fd, 0, std::vector<std::byte>(256));
+    static_cast<void>(dojio::effio::close(fd));
+    if (!read.has_value()) {
+      return std::string{"read failed"};
+    }
+    return std::string{reinterpret_cast<const char*>(read->buffer.data()), read->size};
+  });
+
+  if (content.has_value()) {
+    fmt::print("hostname: {}", content.value());
+  }
+}
+```
+
+Directory operations follow the same convention: `mkdir`, `unlink` and `rmdir`
+act on the current working directory, while `mkdir_at`, `unlink_at` and
+`rmdir_at` take the parent descriptor first:
+
+```cpp
+// Descriptor-less forms act on the current working directory.
+dojio::effio::mkdir("scratch", 0755);
+static_cast<void>(dojio::effio::rmdir("scratch"));
+
+// _at forms take the parent descriptor first.
+auto parent = dojio::effio::open("/tmp", O_RDONLY | O_DIRECTORY);
+static_cast<void>(dojio::effio::mkdir_at(parent->fd, "scratch", 0755));
+auto file = dojio::effio::open_at(parent->fd, "scratch/data.txt", O_CREAT | O_RDWR, 0644);
+static_cast<void>(dojio::effio::unlink_at(parent->fd, "scratch/data.txt"));
+static_cast<void>(dojio::effio::rmdir_at(parent->fd, "scratch"));
+static_cast<void>(dojio::effio::close(parent->fd));
+```
+
+The demo programs ending in `effio_` (`demo_effio_file_rw`, `demo_effio_find`,
+`demo_effio_tcp_hello`, `demo_effio_udp_pingpong`) show the same API on larger
+workloads, including a custom effect handler composed with fiber I/O.
+
+#### Async API (low level) 
 
 Every I/O operation is a struct that carries its own buffer, so `submit()` takes only the
 operation and its completion callback:
@@ -77,7 +153,6 @@ const dojio::OperationId id =
 ```
 
 ### Usage guideline
-
 
 Read [Usage guideline](./misc/DOJIO_USAGE_GUIDELINE.md) for more information
 

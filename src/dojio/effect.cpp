@@ -31,6 +31,8 @@
 
 #include <dojio/contracts.hpp>
 
+#include <utility>
+
 namespace dojio::effio {
 
 namespace detail {
@@ -71,33 +73,29 @@ void switch_into_segment(FiberSegment* seg) noexcept {
   seg->saved_ctx = t.from;
 }
 
-void destroy_segment(FiberSegment* seg) noexcept {
+void destroy_segment(SegmentId id) noexcept {
   ThreadEffectRuntime& rt = thread_runtime();
-  auto& segments = rt.segments;
-  for (auto it = segments.begin(); it != segments.end(); ++it) {
-    if (it->get() == seg) {
-      // erasing destroys the BoxPtr -> ~FiberSegment releases the stack to the pool
-      segments.erase(it);
-      return;
-    }
-  }
-  enforce_invariant(false);
+  // O(1) take removes the BoxPtr from the SlotTable before ~FiberSegment runs
+  std::optional<BoxPtr<FiberSegment>> taken = rt.segments.take(id);
+  enforce_invariant(taken.has_value());
 }
 
-void unwind_and_destroy(FiberSegment* seg) noexcept {
-  enforce_precondition(seg->active_effect != nullptr);
-  seg->active_effect->flags.set(0); // unwind_requested
+void unwind_and_destroy(SegmentId id) noexcept {
+  ThreadEffectRuntime& rt = thread_runtime();
+  FiberSegment* seg = rt.find_segment(id);
+  enforce_precondition(seg != nullptr && seg->active_effect != nullptr);
+  seg->active_effect->flags.set(k_effect_flag_unwind);
   // switch into the segment once: perform() sees the flag, throws FiberUnwind,
   // the trampoline catches it (Unwound) and jumps back here
   switch_into_segment(seg);
   enforce_invariant(seg->yield_status == YieldStatus::Unwound);
-  destroy_segment(seg);
+  destroy_segment(id);
 }
 
 void mark_pending_unwind() noexcept {
   ThreadEffectRuntime& rt = thread_runtime();
   if (rt.current_segment != nullptr) {
-    rt.current_segment->c_boundary_flags.set(0);
+    rt.current_segment->c_boundary_flags.set(k_c_boundary_flag_pending_unwind);
   }
 }
 
@@ -111,12 +109,12 @@ void mark_pending_exception(std::exception_ptr err) noexcept {
 void check_pending_unwind() {
   ThreadEffectRuntime& rt = thread_runtime();
   if (rt.current_segment != nullptr) {
-    if (rt.current_segment->c_boundary_flags.test(0)) {
-      rt.current_segment->c_boundary_flags.reset(0);
+    if (rt.current_segment->c_boundary_flags.test(k_c_boundary_flag_pending_unwind)) {
+      rt.current_segment->c_boundary_flags.reset(k_c_boundary_flag_pending_unwind);
       throw FiberUnwind{};
     }
     if (rt.current_segment->pending_c_exception) {
-      std::rethrow_exception(rt.current_segment->pending_c_exception);
+      std::rethrow_exception(std::exchange(rt.current_segment->pending_c_exception, nullptr));
     }
   }
 }

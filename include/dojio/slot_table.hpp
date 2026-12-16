@@ -29,10 +29,12 @@
 
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -41,15 +43,23 @@
 
 namespace dojio::detail {
 
-/// Generational slot table: an O(1) insert / find / take map from OperationId to a
-/// value, backing the RingEngine's pending-operation set.
+/// Concept of a 64-bit generational identifier usable as a SlotTable key.
+template <typename Id>
+concept SlotIdType = std::is_trivially_copyable_v<Id> && requires(Id id, std::uint64_t raw) {
+  { id.value } -> std::convertible_to<std::uint64_t>;
+  { Id{raw} } -> std::same_as<Id>;
+  { id == id } -> std::convertible_to<bool>;
+};
+
+/// Generational slot table: an O(1) insert / find / take map from a generational
+/// Id (default OperationId) to a value, backing RingEngine, MpmcQueue, and effio.
 ///
-/// The OperationId value packs the slot index in the low 44 bits and the slot
+/// The Id value packs the slot index in the low 44 bits and the slot
 /// generation in the high 20 bits:
 ///   bits [0..43]  : index (at most 2^44 - 1 slots)
 ///   bits [44..63] : generation (at most 2^20 - 1)
 ///
-/// The generations 0 (so OperationId{0} stays k_invalid_operation_id) and 0xFFFFF
+/// The generations 0 (so Id{0} stays invalid) and 0xFFFFF
 /// (so ~0ULL stays the RingEngine's cancel user_data) are reserved and never handed
 /// out; the generation wraps around both. A stale id, looked up after its slot was
 /// recycled, therefore never matches the current slot generation and resolves to
@@ -61,8 +71,11 @@ namespace dojio::detail {
 ///
 /// The value is never exposed through a raw pointer: callers either visit it in
 /// place (visit) or take ownership of it (take), so no pointer escapes the table.
-template <typename T> class SlotTable {
+template <typename T, SlotIdType Id = OperationId> class SlotTable {
 public:
+  using id_type = Id;
+  static constexpr Id k_invalid_id{0};
+
   explicit SlotTable(std::uint32_t initial_capacity = 0) {
     if (initial_capacity > 0) {
       slots_.reserve(static_cast<std::size_t>(initial_capacity));
@@ -72,12 +85,12 @@ public:
   SlotTable(const SlotTable&) = delete;
   SlotTable& operator=(const SlotTable&) = delete;
 
-  /// Reserves a free slot and returns its OperationId, leaving the slot value empty.
+  /// Reserves a free slot and returns its Id, leaving the slot value empty.
   /// Store the value with assign(id, value). The slot is removed from the free list
   /// immediately so it cannot be handed out twice.
   ///
   /// Precondition: the table has not reached its maximum size (2^44 slots).
-  [[nodiscard]] OperationId reserve_id() {
+  [[nodiscard]] Id reserve_id() {
     std::uint64_t index = 0;
     if (free_head_ == k_no_free) {
       // a new slot is appended at the end: its index must fit the 44-bit table field
@@ -95,22 +108,22 @@ public:
   }
 
   /// Stores value in the slot previously reserved with reserve_id().
-  void assign(OperationId id, T value) {
+  void assign(Id id, T value) {
     const std::optional<std::size_t> index = index_for(id);
     enforce_invariant(index.has_value() && !slots_[*index].value.has_value());
     slots_[*index].value.emplace(std::move(value));
   }
 
-  /// Inserts value in a fresh slot and returns its OperationId.
-  [[nodiscard]] OperationId insert(T value) {
-    const OperationId id = reserve_id();
+  /// Inserts value in a fresh slot and returns its Id.
+  [[nodiscard]] Id insert(T value) {
+    const Id id = reserve_id();
     assign(id, std::move(value));
     return id;
   }
 
   /// Invokes fn with the value stored in id and returns true. Returns false without
   /// invoking fn when id is stale, reserved or unassigned.
-  template <typename Fn> bool visit(OperationId id, Fn&& fn) {
+  template <typename Fn> bool visit(Id id, Fn&& fn) {
     const std::optional<std::size_t> index = index_for(id);
     if (!index.has_value() || !slots_[*index].value.has_value()) {
       return false;
@@ -121,7 +134,7 @@ public:
 
   /// Invokes fn with the value stored in id and returns true. Returns false without
   /// invoking fn when id is stale, reserved or unassigned.
-  template <typename Fn> bool visit(OperationId id, Fn&& fn) const {
+  template <typename Fn> bool visit(Id id, Fn&& fn) const {
     const std::optional<std::size_t> index = index_for(id);
     if (!index.has_value() || !slots_[*index].value.has_value()) {
       return false;
@@ -130,22 +143,32 @@ public:
     return true;
   }
 
+  /// Invokes fn(id, value) for every currently assigned slot.
+  /// Precondition: fn must not insert into or clear the table while iterating.
+  template <typename Fn> void for_each(Fn&& fn) {
+    for (std::size_t i = 0; i < slots_.size(); ++i) {
+      if (slots_[i].value.has_value()) {
+        fn(make_id(static_cast<std::uint64_t>(i), slots_[i].generation), *slots_[i].value);
+      }
+    }
+  }
+
   /// True when id currently holds a value.
-  [[nodiscard]] bool contains(OperationId id) const noexcept {
+  [[nodiscard]] bool contains(Id id) const noexcept {
     const std::optional<std::size_t> index = index_for(id);
     return index.has_value() && slots_[*index].value.has_value();
   }
 
-  /// Intrusive FIFO link stored in the slot of id, or k_invalid_operation_id when id
+  /// Intrusive FIFO link stored in the slot of id, or k_invalid_id when id
   /// is stale or has no link. The MPMC queue threads its items through this link, so a
   /// slot table doubles as an O(1) intrusive FIFO.
-  [[nodiscard]] OperationId link(OperationId id) const noexcept {
+  [[nodiscard]] Id link(Id id) const noexcept {
     const std::optional<std::size_t> index = index_for(id);
-    return index.has_value() ? slots_[*index].next : k_invalid_operation_id;
+    return index.has_value() ? slots_[*index].next : k_invalid_id;
   }
 
   /// Sets the intrusive FIFO link of the slot of id. Precondition: id is live.
-  void set_link(OperationId id, OperationId next) {
+  void set_link(Id id, Id next) {
     const std::optional<std::size_t> index = index_for(id);
     enforce_precondition(index.has_value());
     slots_[*index].next = next;
@@ -153,7 +176,7 @@ public:
 
   /// Removes and returns the value of id, recycling its slot. An empty optional is
   /// returned when id is stale or was never assigned.
-  [[nodiscard]] std::optional<T> take(OperationId id) {
+  [[nodiscard]] std::optional<T> take(Id id) {
     const std::optional<std::size_t> index = index_for(id);
     if (!index.has_value()) {
       return std::nullopt;
@@ -165,7 +188,7 @@ public:
 
   /// Frees a slot reserved with reserve_id() without ever assigning it, e.g. when
   /// the value construction fails. A stale id is ignored.
-  void erase(OperationId id) noexcept {
+  void erase(Id id) noexcept {
     const std::optional<std::size_t> index = index_for(id);
     if (index.has_value()) {
       release_slot(*index);
@@ -183,7 +206,7 @@ public:
   }
 
 private:
-  /// Width of the packed OperationId fields: 44-bit slot index, 20-bit generation.
+  /// Width of the packed Id fields: 44-bit slot index, 20-bit generation.
   static constexpr std::uint64_t k_index_bits = 44;
   static constexpr std::uint64_t k_generation_bits = 20;
   static constexpr std::uint64_t k_index_mask = (std::uint64_t{1} << k_index_bits) - 1U;
@@ -195,22 +218,22 @@ private:
 
   struct Slot {
     std::optional<T> value;
-    /// Intrusive FIFO link of the slot (k_invalid_operation_id when unset).
-    OperationId next = k_invalid_operation_id;
+    /// Intrusive FIFO link of the slot (k_invalid_id when unset).
+    Id next = k_invalid_id;
     std::uint32_t generation = 1;
     std::uint64_t next_free = k_no_free;
   };
 
-  static OperationId make_id(std::uint64_t index, std::uint32_t generation) noexcept {
-    return OperationId{(static_cast<std::uint64_t>(generation) << k_index_bits) | (index & k_index_mask)};
+  static Id make_id(std::uint64_t index, std::uint32_t generation) noexcept {
+    return Id{(static_cast<std::uint64_t>(generation) << k_index_bits) | (index & k_index_mask)};
   }
-  static std::uint64_t index_of(OperationId id) noexcept { return id.value & k_index_mask; }
-  static std::uint32_t generation_of(OperationId id) noexcept {
+  static std::uint64_t index_of(Id id) noexcept { return id.value & k_index_mask; }
+  static std::uint32_t generation_of(Id id) noexcept {
     return static_cast<std::uint32_t>((id.value >> k_index_bits) & k_generation_mask);
   }
 
   /// Index of the slot whose id matches (index + generation), or nullopt when stale.
-  [[nodiscard]] std::optional<std::size_t> index_for(OperationId id) const noexcept {
+  [[nodiscard]] std::optional<std::size_t> index_for(Id id) const noexcept {
     const std::uint64_t index = index_of(id);
     if (index >= slots_.size()) {
       return std::nullopt;
@@ -225,9 +248,9 @@ private:
   void release_slot(std::size_t index) noexcept {
     Slot& slot = slots_[index];
     slot.value.reset();
-    slot.next = k_invalid_operation_id;
+    slot.next = k_invalid_id;
     // advance the generation within its 20-bit field, skipping both reserved values
-    // so the id of a recycled slot never collides with k_invalid_operation_id or ~0ULL
+    // so the id of a recycled slot never collides with k_invalid_id or ~0ULL
     do {
       slot.generation = (slot.generation + 1U) & k_generation_mask;
     } while (slot.generation == 0 || slot.generation == k_reserved_generation);

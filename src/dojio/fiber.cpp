@@ -31,6 +31,9 @@
 
 #include <dojio/contracts.hpp>
 
+#include <utility>
+#include <vector>
+
 namespace dojio::effio {
 
 namespace detail {
@@ -47,66 +50,113 @@ void set_current_scheduler(FiberScheduler* sched) noexcept { current_scheduler_s
 } // namespace detail
 
 FiberScheduler::FiberScheduler(RingEngine& engine, SchedulerOptions options) : engine_(engine), options_(options) {
-  // scheduler-wide default stack size: fibers with FiberOptions::stack_size == 0
-  // acquire pool-default stacks of this size
-  effio::set_default_stack_size(options_.stack_size);
+  detail::context::StackPool& pool = detail::context::thread_stack_pool();
+  prev_stack_size_ = pool.stack_size();
+  prev_max_cached_ = pool.max_cached();
+  pool.set_default_stack_size(options_.stack_size);
+  pool.set_max_cached(options_.max_cached_stacks);
+}
+
+FiberScheduler::~FiberScheduler() {
+  detail::context::StackPool& pool = detail::context::thread_stack_pool();
+  if (pool.max_cached() != prev_max_cached_) {
+    pool.set_max_cached(prev_max_cached_);
+  }
+  if (pool.stack_size() != prev_stack_size_) {
+    pool.set_default_stack_size(prev_stack_size_);
+  }
 }
 
 detail::FiberNode* FiberScheduler::find_node(FiberId id) noexcept {
-  for (auto& node : fibers_) {
-    if (node->id == id) {
-      return node.get();
-    }
+  detail::FiberNode* found = nullptr;
+  if (id.valid()) {
+    static_cast<void>(fibers_.visit(id, [&](BoxPtr<detail::FiberNode>& box) { found = box.get(); }));
   }
-  return nullptr;
+  return found;
 }
 
-void FiberScheduler::erase_node(FiberId id) noexcept {
-  for (auto it = fibers_.begin(); it != fibers_.end(); ++it) {
-    if ((*it)->id == id) {
-      fibers_.erase(it);
-      return;
-    }
+void FiberScheduler::erase_node(FiberId id) noexcept { static_cast<void>(fibers_.take(id)); }
+
+bool FiberScheduler::is_node_cancelled(const detail::FiberNode* node) const noexcept {
+  if (node == nullptr) {
+    return false;
   }
+  if (node->flags.test(detail::k_fiber_flag_cancel_requested)) {
+    return true;
+  }
+  return node->owner_switch != nullptr && node->owner_switch->is_cancelled();
 }
 
 void FiberScheduler::finish_fiber(detail::FiberNode* node) {
+  if (node->state == detail::FiberState::Finished) {
+    return;
+  }
   node->state = detail::FiberState::Finished;
   live_fibers_ -= 1;
   if (node->owner_switch != nullptr) {
-    node->owner_switch->child_finished(node->id);
+    node->owner_switch->child_finished(node);
+  }
+}
+
+void FiberScheduler::cancel_all_fibers() {
+  std::vector<FiberId> ids;
+  ids.reserve(static_cast<std::size_t>(fibers_.size()));
+  fibers_.for_each([&](FiberId id, const BoxPtr<detail::FiberNode>& node) {
+    if (node->state != detail::FiberState::Finished) {
+      ids.push_back(id);
+    }
+  });
+  for (const FiberId id : ids) {
+    cancel_fiber(id);
   }
 }
 
 void FiberScheduler::park_yield(effio::Continuation<void, void> k) {
   detail::FiberNode* node = running_node_;
   enforce_precondition(node != nullptr);
-  node->continuation = std::move(k);
+  node->yield_continuation = std::move(k);
   node->state = detail::FiberState::Ready;
   ready_queue_.push_back(node->id);
 }
 
-void FiberScheduler::park_io(SubmitIoEffect eff, effio::Continuation<void, void> k) {
+void FiberScheduler::park_io(SubmitIoEffect eff, effio::Continuation<bool, void> k) {
   detail::FiberNode* node = running_node_;
   enforce_precondition(node != nullptr);
-  node->continuation = std::move(k);
+  node->bool_continuation = std::move(k);
+  if (is_node_cancelled(node)) {
+    // Already cancelled before submission: never arm a new SQE in io_uring.
+    node->flags.set(detail::k_fiber_flag_woken_cancelled);
+    node->state = detail::FiberState::Ready;
+    ready_queue_.push_back(node->id);
+    return;
+  }
   node->state = detail::FiberState::WaitingIo;
   // the completion callback holds a pointer to the result slot on this fiber's
   // suspended stack: the node must not be unwound/destroyed until the CQE fires
-  node->pending_op = eff.submit_fn(engine_, eff.op_ptr, eff.result_slot_ptr, &wake_io_trampoline, this, node->id);
+  const OperationId op_id =
+      eff.submit_fn(engine_, eff.op_ptr, eff.result_slot_ptr, &wake_io_trampoline, this, node->id);
+  if (op_id != k_invalid_operation_id && node->state == detail::FiberState::WaitingIo) {
+    node->pending_op = op_id;
+  }
 }
 
 void FiberScheduler::park_suspend(SuspendEffect eff, effio::Continuation<bool, void> k) {
   detail::FiberNode* node = running_node_;
   enforce_precondition(node != nullptr);
-  node->suspend_continuation = std::move(k);
+  node->bool_continuation = std::move(k);
+  node->flags.set(detail::k_fiber_flag_suspend_cancellable, eff.cancellable);
+  if (eff.cancellable && is_node_cancelled(node)) {
+    // Already cancelled: wake immediately with cancelled = true without registering.
+    node->flags.set(detail::k_fiber_flag_woken_cancelled);
+    node->state = detail::FiberState::Ready;
+    ready_queue_.push_back(node->id);
+    return;
+  }
   node->state = detail::FiberState::Suspended;
   eff.register_fn(eff.user_data, SuspendEffect::WaiterHandle{this, node->id, &wake_suspended_trampoline});
 }
 
 void FiberScheduler::drive_fiber(detail::FiberNode* node) {
-  detail::FiberNode* prev_running = running_node_;
-  running_node_ = node;
   const std::uint64_t stack_size = node->stack_size; // 0 = scheduler default
   effio::deep::try_with(
       [this, node] {
@@ -118,7 +168,6 @@ void FiberScheduler::drive_fiber(detail::FiberNode* node) {
           effio::on<SubmitIoEffect>([this](SubmitIoEffect eff, auto& k) { park_io(eff, std::move(k)); }),
           effio::on<SuspendEffect>([this](SuspendEffect eff, auto& k) { park_suspend(eff, std::move(k)); })),
       effio::StackOptions{.stack_size = stack_size});
-  running_node_ = prev_running;
 }
 
 void FiberScheduler::resume_fiber(FiberId fid) {
@@ -126,27 +175,62 @@ void FiberScheduler::resume_fiber(FiberId fid) {
   if (node == nullptr || node->state == detail::FiberState::Finished) {
     return;
   }
-  detail::FiberNode* prev_running = running_node_;
+  detail::FiberNode* const prev_running = running_node_;
   Switch* const prev_switch = current_switch_;
   running_node_ = node;
   current_switch_ = node->current_switch;
   node->state = detail::FiberState::Running;
-  if (!node->started) {
-    node->started = true;
-    drive_fiber(node);
-  } else if (node->continuation.valid()) {
-    std::move(node->continuation).resume();
-  } else if (node->suspend_continuation.valid()) {
-    const bool cancelled = node->flags.test(1);
-    node->flags.reset(1);
-    std::move(node->suspend_continuation).resume(cancelled);
+
+  struct ResumeGuard {
+    FiberScheduler& sched;
+    detail::FiberNode* node;
+    detail::FiberNode* prev_running;
+    Switch* prev_switch;
+    ~ResumeGuard() {
+      // remember the innermost Switch this fiber was in when it yielded, so a nested
+      // Switch::run on another fiber never reparents this one
+      if (node != nullptr) {
+        node->current_switch = sched.current_switch_;
+      }
+      sched.current_switch_ = prev_switch;
+      sched.running_node_ = prev_running;
+    }
+  } guard{*this, node, prev_running, prev_switch};
+
+  std::exception_ptr uncaught{};
+  try {
+    if (!node->flags.test(detail::k_fiber_flag_started)) {
+      node->flags.set(detail::k_fiber_flag_started);
+      drive_fiber(node);
+    } else if (node->yield_continuation.valid()) {
+      std::move(node->yield_continuation).resume();
+    } else if (node->bool_continuation.valid()) {
+      const bool cancelled = node->flags.test(detail::k_fiber_flag_woken_cancelled);
+      node->flags.reset(detail::k_fiber_flag_woken_cancelled);
+      std::move(node->bool_continuation).resume(cancelled);
+    }
+  } catch (...) {
+    uncaught = std::current_exception();
   }
-  // remember the innermost Switch this fiber was in when it yielded, so a nested
-  // Switch::run on another fiber never reparents this one
-  node->current_switch = current_switch_;
-  current_switch_ = prev_switch;
-  running_node_ = prev_running;
+
+  if (uncaught) {
+    // Never let a fiber exception unwind out of run_loop() while sibling fibers have
+    // in-flight io_uring operations: record it on the owning Switch (or root), cancel
+    // siblings cleanly, and keep draining CQEs until every fiber finishes.
+    if (node->owner_switch != nullptr) {
+      node->owner_switch->record_exception(uncaught);
+      node->owner_switch->cancel();
+    } else {
+      if (!root_exception_) {
+        root_exception_ = uncaught;
+      }
+      cancel_all_fibers();
+    }
+    finish_fiber(node);
+  }
+
   if (node->state == detail::FiberState::Finished) {
+    guard.node = nullptr;
     erase_node(fid);
   }
 }
@@ -165,16 +249,20 @@ void FiberScheduler::wake_io(FiberId fid) noexcept {
   }
 }
 
-void FiberScheduler::wake_suspended(FiberId fid, bool cancelled) noexcept {
+bool FiberScheduler::wake_suspended(FiberId fid, bool cancelled) noexcept {
   detail::FiberNode* node = find_node(fid);
   if (node == nullptr || node->state != detail::FiberState::Suspended) {
-    return; // already woken (double wake from a stale wait-list entry is a no-op)
+    return false; // already woken (double wake from a stale wait-list entry is a no-op)
   }
   if (cancelled) {
-    node->flags.set(1); // woken_cancelled: the SuspendEffect result is true
+    if (!node->flags.test(detail::k_fiber_flag_suspend_cancellable)) {
+      return false; // uninterruptible wait (e.g., Switch::wait_children)
+    }
+    node->flags.set(detail::k_fiber_flag_woken_cancelled); // SuspendEffect result is true
   }
   node->state = detail::FiberState::Ready;
   ready_queue_.push_back(fid);
+  return true;
 }
 
 void FiberScheduler::cancel_fiber(FiberId id) {
@@ -182,7 +270,7 @@ void FiberScheduler::cancel_fiber(FiberId id) {
   if (node == nullptr || node->state == detail::FiberState::Finished) {
     return;
   }
-  node->flags.set(0); // cancel_requested
+  node->flags.set(detail::k_fiber_flag_cancel_requested);
   switch (node->state) {
   case detail::FiberState::WaitingIo:
     if (node->pending_op != k_invalid_operation_id) {
@@ -192,33 +280,24 @@ void FiberScheduler::cancel_fiber(FiberId id) {
     }
     break;
   case detail::FiberState::Suspended:
-    // wake immediately with cancelled = true (the wait list entry becomes a no-op later)
-    wake_suspended(id, true);
+    // wake immediately with cancelled = true if cancellable (the wait list entry becomes a no-op later)
+    static_cast<void>(wake_suspended(id, true));
     break;
   case detail::FiberState::Ready:
   case detail::FiberState::Running:
-    // observed at the next I/O boundary via check_cancelled()
+    // observed immediately at the next submit() / sleep() / park_io() / park_suspend()
     break;
   case detail::FiberState::Finished:
     break;
   }
 }
 
-bool FiberScheduler::current_fiber_cancelled() const noexcept {
-  if (running_node_ == nullptr || running_node_->owner_switch == nullptr) {
-    return false;
-  }
-  return running_node_->owner_switch->is_cancelled();
-}
+bool FiberScheduler::current_fiber_cancelled() const noexcept { return is_node_cancelled(running_node_); }
 
 void FiberScheduler::handle_deadlock() {
   // live fibers remain, the ready queue is empty and no ring op is pending:
   // cancel everything, then run until all fibers are done (bounded, deterministic)
-  for (auto& node : fibers_) {
-    if (node->state != detail::FiberState::Finished) {
-      cancel_fiber(node->id);
-    }
-  }
+  cancel_all_fibers();
   std::uint32_t rounds = 0;
   while (live_fibers_ > 0 && rounds < 1024) {
     rounds += 1;
@@ -232,17 +311,18 @@ void FiberScheduler::handle_deadlock() {
       static_cast<void>(engine_.process(RingEngine::ProcessMode::WaitOnce));
       continue;
     }
-    // nothing runnable and nothing in flight: discontinue the remaining suspended
-    // fibers so their stacks unwind instead of hanging forever
-    bool discontinued_any = false;
-    for (auto& node : fibers_) {
-      if (node->state == detail::FiberState::Suspended && node->suspend_continuation.valid()) {
+    // nothing runnable and nothing in flight: wake remaining suspended fibers with
+    // cancelled = true so they unwind cleanly instead of hanging forever
+    bool woken_any = false;
+    fibers_.for_each([&](FiberId id, BoxPtr<detail::FiberNode>& node) {
+      if (node->state == detail::FiberState::Suspended && node->bool_continuation.valid()) {
+        node->flags.set(detail::k_fiber_flag_woken_cancelled);
         node->state = detail::FiberState::Ready;
-        ready_queue_.push_back(node->id);
-        discontinued_any = true;
+        ready_queue_.push_back(id);
+        woken_any = true;
       }
-    }
-    if (!discontinued_any) {
+    });
+    if (!woken_any) {
       break;
     }
   }
