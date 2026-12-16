@@ -34,8 +34,6 @@
 // effio::pread / effio::recv / effio::sleep ... suspend the fiber transparently
 // onto the RingEngine and resume it when the CQE arrives — no callback nesting.
 
-#include <sys/stat.h> // struct stat, used by fstat/ReadDirOp results below
-
 #include <cerrno> // ECANCELED: a cancelled op reports Cancelled, not IoError
 
 #include <bitset>
@@ -374,10 +372,11 @@ inline void yield() { effio::perform(YieldEffect{}); }
 
 // --- Direct-style wrappers for all Dojio operations ---
 
-inline auto open_at(std::string_view path, std::int32_t flags, std::uint32_t mode = 0644U) {
+inline auto open_at(std::string_view path, OpenFlag flags = OpenFlag::read, FileMode mode = k_default_file_mode) {
   return submit(dojio::open_at(path, flags, mode));
 }
-inline auto open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags, std::uint32_t mode = 0644U) {
+inline auto open_at(FileDescriptor dirfd, std::string_view path, OpenFlag flags = OpenFlag::read,
+                    FileMode mode = k_default_file_mode) {
   return submit(dojio::open_at(dirfd, path, flags, mode));
 }
 template <BufferLike Buffer> auto read(FileDescriptor fd, Buffer buffer) {
@@ -396,40 +395,42 @@ inline auto fsync(FileDescriptor fd, bool use_datasync = false) { return submit(
 inline auto ftruncate(FileDescriptor fd, std::uint64_t length) { return submit(dojio::ftruncate(fd, length)); }
 inline auto fstat(FileDescriptor fd) { return submit(dojio::fstat(fd)); }
 inline auto close(FileDescriptor fd) { return submit(dojio::close(fd)); }
-inline auto mkdir_at(std::string_view path, std::uint32_t mode = 0755U) { return submit(dojio::mkdir_at(path, mode)); }
-inline auto mkdir_at(FileDescriptor dirfd, std::string_view path, std::uint32_t mode = 0755U) {
+inline auto mkdir_at(std::string_view path, FileMode mode = k_default_directory_mode) {
+  return submit(dojio::mkdir_at(path, mode));
+}
+inline auto mkdir_at(FileDescriptor dirfd, std::string_view path, FileMode mode = k_default_directory_mode) {
   return submit(dojio::mkdir_at(dirfd, path, mode));
 }
-inline auto unlink_at(std::string path, std::uint32_t flags = 0) {
+inline auto unlink_at(std::string path, UnlinkFlag flags = {}) {
   return submit(dojio::unlink_at(std::move(path), flags));
 }
-inline auto unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0) {
+inline auto unlink_at(FileDescriptor dirfd, std::string path, UnlinkFlag flags = {}) {
   return submit(dojio::unlink_at(dirfd, std::move(path), flags));
 }
 inline auto rmdir_at(std::string path) { return submit(dojio::rmdir_at(std::move(path))); }
 inline auto rmdir_at(FileDescriptor dirfd, std::string path) { return submit(dojio::rmdir_at(dirfd, std::move(path))); }
-inline auto pipe(std::int32_t flags = 0) { return submit(dojio::pipe(flags)); }
+inline auto pipe(PipeFlag flags = {}) { return submit(dojio::pipe(flags)); }
 inline auto bind(FileDescriptor fd, Ipv4Endpoint endpoint) { return submit(dojio::bind(fd, endpoint)); }
 inline auto bind(FileDescriptor fd, Ipv6Endpoint endpoint) { return submit(dojio::bind(fd, endpoint)); }
 inline auto listen(FileDescriptor fd, std::int32_t backlog) { return submit(dojio::listen(fd, backlog)); }
-inline auto accept(FileDescriptor fd, std::int32_t flags = 0) { return submit(dojio::accept(fd, flags)); }
+inline auto accept(FileDescriptor fd, SocketFlag flags = {}) { return submit(dojio::accept(fd, flags)); }
 inline auto connect(FileDescriptor fd, Ipv4Endpoint endpoint) { return submit(dojio::connect(fd, endpoint)); }
 inline auto connect(FileDescriptor fd, Ipv6Endpoint endpoint) { return submit(dojio::connect(fd, endpoint)); }
-template <BufferLike Buffer> auto send(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <BufferLike Buffer> auto send(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   return submit(dojio::send(fd, std::move(buffer), flags));
 }
-template <BufferLike Buffer> auto recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <BufferLike Buffer> auto recv(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   return submit(dojio::recv(fd, std::move(buffer), flags));
 }
-template <BufferLike Buffer> auto send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, std::int32_t flags = 0) {
+template <BufferLike Buffer> auto send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, MessageFlag flags = {}) {
   return submit(dojio::send_to(fd, std::move(buffer), peer, flags));
 }
-template <BufferLike Buffer> auto recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <BufferLike Buffer> auto recv_from(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   return submit(dojio::recv_from(fd, std::move(buffer), flags));
 }
 
 #if defined(__linux__)
-/// Opens a directory for streaming with DirStream (openat(2) with O_DIRECTORY).
+/// Opens a directory for streaming with DirStream (openat(2) with OpenFlag::directory).
 inline Result<DirHandle> open_dir(std::string_view path) { return submit(dojio::opendir(std::pmr::string{path})); }
 inline Result<DirHandle> open_dir(FileDescriptor parent, std::string_view path) {
   return submit(dojio::opendir(parent, std::pmr::string{path}));
@@ -955,8 +956,8 @@ inline void LockGuard::release() noexcept {
 /// Runs fn_a and fn_b concurrently; waits for both; returns both results.
 /// If either throws, the other is cancelled and awaited.
 template <typename FnA, typename FnB>
-auto both(FnA&& fn_a,
-          FnB&& fn_b) -> std::pair<std::invoke_result_t<std::decay_t<FnA>&>, std::invoke_result_t<std::decay_t<FnB>&>> {
+auto both(FnA&& fn_a, FnB&& fn_b)
+    -> std::pair<std::invoke_result_t<std::decay_t<FnA>&>, std::invoke_result_t<std::decay_t<FnB>&>> {
   using RA = std::invoke_result_t<std::decay_t<FnA>&>;
   using RB = std::invoke_result_t<std::decay_t<FnB>&>;
   // the result slots live in this frame (alive until Switch::run returns, i.e. after

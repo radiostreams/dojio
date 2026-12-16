@@ -112,10 +112,11 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs ftruncate and pipe through the sync
     const std::string path = make_tmp_file("old_linux_kernel", "0123456789");
 
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDWR), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-      REQUIRE(r.has_value());
-      fd = r->fd;
-    });
+    engine->submit(dojio::open_at(path, dojio::OpenFlag::read | dojio::OpenFlag::write),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                     REQUIRE(r.has_value());
+                     fd = r->fd;
+                   });
     engine->process(Mode::Batch);
     REQUIRE(fd.value() >= 0);
 
@@ -125,15 +126,15 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs ftruncate and pipe through the sync
       CHECK(r->length == 4);
     });
     engine->process(Mode::Batch);
-    engine->submit(dojio::fstat(fd), [&](dojio::RingEngine&, dojio::Result<struct stat> r) {
+    engine->submit(dojio::fstat(fd), [&](dojio::RingEngine&, dojio::Result<dojio::Stat> r) {
       REQUIRE(r.has_value());
-      CHECK(r->st_size == 4);
+      CHECK(r->size == 4);
     });
     engine->process(Mode::Batch);
 
     // pipe runs inline (old kernel) and yields two usable descriptors
     dojio::PipeBuffer pipe_fds{};
-    engine->submit(dojio::pipe(0), [&](dojio::RingEngine&, dojio::Result<dojio::PipeResult> r) {
+    engine->submit(dojio::pipe(), [&](dojio::RingEngine&, dojio::Result<dojio::PipeResult> r) {
       REQUIRE(r.has_value());
       pipe_fds = r->fds;
     });
@@ -168,15 +169,17 @@ TEST_CASE("Batch runs inline operations chained from a completion callback") {
     bool truncated = false;
     // open_at completes on the ring; its callback chains an ftruncate, which runs
     // inline under DOJIO_FORCE_LINUX_OLD_KERNEL and must still be drained by Batch
-    engine->submit(dojio::open_at(path, O_RDWR), [&](dojio::RingEngine& ring, dojio::Result<dojio::OpenAtResult> r) {
-      REQUIRE(r.has_value());
-      fd = r->fd;
-      ring.submit(dojio::ftruncate(fd, 4), [&](dojio::RingEngine&, dojio::Result<dojio::FtruncateResult> r2) {
-        REQUIRE(r2.has_value());
-        CHECK(r2->length == 4);
-        truncated = true;
-      });
-    });
+    engine->submit(dojio::open_at(path, dojio::OpenFlag::read | dojio::OpenFlag::write),
+                   [&](dojio::RingEngine& ring, dojio::Result<dojio::OpenAtResult> r) {
+                     REQUIRE(r.has_value());
+                     fd = r->fd;
+                     ring.submit(dojio::ftruncate(fd, 4),
+                                 [&](dojio::RingEngine&, dojio::Result<dojio::FtruncateResult> r2) {
+                                   REQUIRE(r2.has_value());
+                                   CHECK(r2->length == 4);
+                                   truncated = true;
+                                 });
+                   });
     engine->process(Mode::Batch);
     CHECK(truncated);
     CHECK(engine->count_operations(State::Pending) == 0);
@@ -233,7 +236,7 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs mkdirat through the synchronous pat
 
     // the old-kernel build forces the inline mkdirat(2) path
     bool created = false;
-    engine->submit(dojio::mkdir_at(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::mkdir_at(dir), [&](dojio::RingEngine&, dojio::Result<void> r) {
       CHECK(r.has_value());
       created = true;
     });
@@ -263,10 +266,11 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs mkdir_recursive through the synchro
 
     // every mkdirat of the chain is forced inline on this build
     bool done = false;
-    dojio::mkdir_recursive(*engine, deep, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
-      REQUIRE(r.has_value());
-      done = true;
-    });
+    dojio::mkdir_recursive(*engine, deep, dojio::k_default_directory_mode,
+                           [&](dojio::RingEngine&, dojio::Result<void> r) {
+                             REQUIRE(r.has_value());
+                             done = true;
+                           });
     engine->process(Mode::Batch);
     CHECK(done);
     struct stat st {};
@@ -325,7 +329,7 @@ TEST_CASE("DOJIO_FORCE_LINUX_OLD_KERNEL runs send_to/recv_from through the synch
     using State = dojio::RingEngine::OperationState;
 
     auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+                                     dojio::SocketFlag::non_block | dojio::SocketFlag::cloexec);
     REQUIRE(sock.has_value());
     const dojio::FileDescriptor fd = *sock;
 

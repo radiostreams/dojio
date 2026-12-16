@@ -29,7 +29,7 @@
 
 #include <dojio/dir.hpp>
 
-#include <fcntl.h>
+#include <dirent.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -41,6 +41,29 @@
 namespace dojio {
 
 namespace detail {
+
+/// Maps the Linux d_type value of a linux_dirent64 record onto the portable FileType.
+/// The DT_* constants stay in the library, never in the public header.
+FileType map_dir_entry_type(unsigned char d_type) {
+  switch (d_type) {
+  case DT_FIFO:
+    return FileType::Fifo;
+  case DT_CHR:
+    return FileType::CharDevice;
+  case DT_DIR:
+    return FileType::Directory;
+  case DT_BLK:
+    return FileType::BlockDevice;
+  case DT_REG:
+    return FileType::Regular;
+  case DT_LNK:
+    return FileType::Symlink;
+  case DT_SOCK:
+    return FileType::Socket;
+  default:
+    return FileType::Unknown;
+  }
+}
 
 /// Implementation of DirHandle: the directory descriptor, the getdents64(2) scratch
 /// buffer and the parse position. Hidden from the public header (pimpl).
@@ -185,11 +208,6 @@ std::int32_t getdents64_fd(std::int32_t fd, std::byte* buffer, std::uint64_t siz
   return static_cast<std::int32_t>(res);
 }
 
-std::int32_t open_directory_flags() {
-  return static_cast<std::int32_t>(O_RDONLY) | static_cast<std::int32_t>(O_DIRECTORY) |
-         static_cast<std::int32_t>(O_CLOEXEC);
-}
-
 bool parse_dir_entry(std::span<const std::byte> buffer, std::uint64_t& cursor, DirEntry& out) {
   constexpr std::size_t header_size = offsetof(LinuxDirent64, d_name);
   if (cursor + static_cast<std::uint64_t>(header_size) > static_cast<std::uint64_t>(buffer.size())) {
@@ -211,7 +229,7 @@ bool parse_dir_entry(std::span<const std::byte> buffer, std::uint64_t& cursor, D
   }
   out.name = std::string_view{name, name_length};
   out.inode = record.d_ino;
-  out.type = static_cast<DirEntryType>(record.d_type);
+  out.type = map_dir_entry_type(record.d_type);
   cursor += static_cast<std::uint64_t>(record.d_reclen);
   return true;
 }
@@ -225,7 +243,7 @@ public:
   struct EntryRecord {
     std::pmr::string name;
     std::uint64_t inode = 0;
-    DirEntryType type = DirEntryType::Unknown;
+    FileType type = FileType::Unknown;
   };
 
   /// One directory of the current depth-first path.
@@ -424,7 +442,7 @@ OperationId recursive_advance(RingEngine& engine, SharedValue<RecursiveDriver> d
   for (;;) {
     if (!state->root_reported) {
       // the open point itself, reported first, relative to itself
-      const DirEntry root_entry{std::string_view{"."}, 0, DirEntryType::Directory};
+      const DirEntry root_entry{std::string_view{"."}, 0, FileType::Directory};
       if (recursive_report(engine, driver, DirRecursiveEntryOpt(root_entry)) == RecursiveCallback::Interrupted) {
         return k_invalid_operation_id;
       }
@@ -461,8 +479,8 @@ OperationId recursive_advance(RingEngine& engine, SharedValue<RecursiveDriver> d
       return k_invalid_operation_id;
     }
     frame.index += 1;
-    const bool is_directory = record.type == DirEntryType::Directory || record.type == DirEntryType::Unknown;
-    const bool is_followed_link = state->options.follow_symlinks && record.type == DirEntryType::Symlink;
+    const bool is_directory = record.type == FileType::Directory || record.type == FileType::Unknown;
+    const bool is_followed_link = state->options.follow_symlinks && record.type == FileType::Symlink;
     if ((is_directory || is_followed_link) && child_depth < state->options.max_depth) {
       // open descendants relative to the open point, so a walk keeps only the root
       // descriptor plus the directory currently being read

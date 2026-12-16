@@ -472,7 +472,7 @@ TEST_CASE("destroying the RingEngine with in-flight operations is safe (ring fd 
     // a read on an empty pipe never completes: its action (and the moved-in buffer)
     // must not be freed while the kernel may still write into the buffer
     dojio::PipeBuffer fds{};
-    engine->submit(dojio::pipe(0), [&](dojio::RingEngine&, dojio::Result<dojio::PipeResult> r) {
+    engine->submit(dojio::pipe(), [&](dojio::RingEngine&, dojio::Result<dojio::PipeResult> r) {
       REQUIRE(r.has_value());
       fds = r->fds;
     });

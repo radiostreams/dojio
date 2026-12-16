@@ -10,7 +10,7 @@
 // To serve more than a million round trips per second from a single server core, the
 // demo amortizes the per-operation cost over `batch` messages. The client fills a
 // buffer with `batch` copies of "hello" and sends the whole buffer in one send(2); the
-// server receives a whole batch (MSG_WAITALL), replies with a pre-filled buffer of
+// server receives a whole batch (MessageFlag::wait_all), replies with a pre-filled buffer of
 // `batch` copies of "world" in one send(2). Each connection runs `window` independent
 // worker fibers, so `window * batch` requests are in flight and the server performs
 // one recv(2) + one send(2) per batch of messages. The demo reports the aggregate
@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
         "server: memory pool");
     const std::int32_t lfd =
         dojio::result_or_fail(dojio::create_socket(family, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
-                                                   dojio::SocketFlag::CloExec),
+                                                   dojio::SocketFlag::cloexec),
                               "server: socket")
             .value();
     const std::int32_t one = 1;
@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
                 sw.fork(
                     [&, conn_fd = acc->fd, recv_buf = std::move(recv_buf), send_buf = std::move(send_buf)]() mutable {
                       while (true) {
-                        auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
+                        auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), dojio::MessageFlag::wait_all);
                         if (!recvd.has_value() || recvd->size == 0) {
                           return; // client went away
                         }
@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
                       return;
                     }
                     send_buf = std::move(sent->buffer);
-                    auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
+                    auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), dojio::MessageFlag::wait_all);
                     if (!recvd.has_value() || recvd->size == 0) {
                       return;
                     }

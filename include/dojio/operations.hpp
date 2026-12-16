@@ -43,13 +43,11 @@
 #include <dojio/buffer.hpp>
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
+#include <dojio/io_flags.hpp>
 #include <dojio/result.hpp>
 #include <dojio/socket.hpp>
 #include <dojio/sqe.hpp>
-
-// FstatResult is a struct stat. It is forward declared here so the public headers stay
-// free of the POSIX <sys/stat.h> include; a caller that submits an fstat must include it.
-struct stat;
+#include <dojio/stat.hpp>
 
 namespace dojio {
 
@@ -95,9 +93,6 @@ template <class Buffer> struct PwriteResult {
 struct FtruncateResult {
   std::uint64_t length = 0;
 };
-
-/// Result value of an FstatOp: the stat of the descriptor.
-using FstatResult = struct stat;
 
 /// Result value of a CloseOp: the descriptor that was closed.
 struct CloseResult {
@@ -166,27 +161,31 @@ struct PipeResult {
   PipeBuffer fds;
 };
 
-/// Opens path with flags/mode (openat(2) semantics; open(2) when dirfd is AT_FDCWD).
-/// Completes with the new FileDescriptor.
+/// Opens path with openat(2) semantics (open(2) when dirfd is AT_FDCWD).
+///
+/// `flags` is the portable dojio::OpenFlag set and `mode` the portable dojio::FileMode set
+/// (no POSIX <fcntl.h> constant, no O_* / S_I* name is needed by the caller); `mode` is only
+/// used when OpenFlag::create (or OpenFlag::tmpfile) is set. The opened descriptor is
+/// close-on-exec by default, unless OpenFlag::no_cloexec is set. Completes with the new
+/// FileDescriptor.
 struct OpenAtOp {
   FileDescriptor dirfd{k_at_fdcwd};
   std::string path;
-  std::int32_t flags = 0;
-  std::uint32_t mode = 0;
+  OpenFlag flags{};
+  FileMode mode = k_default_file_mode;
   using result_value = OpenAtResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs an OpenAtOp operation with open(2) semantics (path relative to the
 /// current working directory).
-inline OpenAtOp open_at(std::string_view path, std::int32_t flags,
-                        std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
+inline OpenAtOp open_at(std::string_view path, OpenFlag flags = OpenFlag::read, FileMode mode = k_default_file_mode) {
   return OpenAtOp{FileDescriptor{k_at_fdcwd}, std::string{path}, flags, mode};
 }
 
 /// Constructs an OpenAtOp operation with openat(2) semantics (path relative to dirfd).
-inline OpenAtOp open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
-                        std::uint32_t mode = static_cast<std::uint32_t>(0644)) {
+inline OpenAtOp open_at(FileDescriptor dirfd, std::string_view path, OpenFlag flags = OpenFlag::read,
+                        FileMode mode = k_default_file_mode) {
   return OpenAtOp{dirfd, std::string{path}, flags, mode};
 }
 
@@ -200,20 +199,19 @@ inline OpenAtOp open_at(FileDescriptor dirfd, std::string_view path, std::int32_
 struct MkdirAtOp {
   FileDescriptor dirfd{k_at_fdcwd};
   std::string path;
-  std::uint32_t mode = 0;
+  FileMode mode = k_default_directory_mode;
   using result_value = void;
   using result = Result<void>;
 };
 
 /// Constructs a MkdirAtOp operation with mkdir(2) semantics (path relative to the
 /// current working directory).
-inline MkdirAtOp mkdir_at(std::string_view path, std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
+inline MkdirAtOp mkdir_at(std::string_view path, FileMode mode = k_default_directory_mode) {
   return MkdirAtOp{FileDescriptor{k_at_fdcwd}, std::string{path}, mode};
 }
 
 /// Constructs a MkdirAtOp operation with mkdirat(2) semantics (path relative to dirfd).
-inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string_view path,
-                          std::uint32_t mode = static_cast<std::uint32_t>(0755)) {
+inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string_view path, FileMode mode = k_default_directory_mode) {
   return MkdirAtOp{dirfd, std::string{path}, mode};
 }
 
@@ -222,40 +220,41 @@ inline MkdirAtOp mkdir_at(FileDescriptor dirfd, std::string_view path,
 ///
 /// The RingEngine uses IORING_OP_UNLINKAT when the running kernel exposes it
 /// (Linux 6.5+) and falls back to a synchronous unlinkat(2) otherwise. flags
-/// selects the mode: 0 unlinks a file, k_at_removedir removes an empty directory
-/// (see rmdir_at for that case). The operation carries no caller buffer and
+/// selects the mode: an empty UnlinkFlag set unlinks a file, UnlinkFlag::remove_dir
+/// removes an empty directory (see rmdir_at for that case). The operation carries no
+/// caller buffer and
 /// completes with an empty result: the entry is removed on success, otherwise the
 /// completion carries the mapped I/O code.
 struct UnlinkAtOp {
   FileDescriptor dirfd{k_at_fdcwd};
   std::string path;
-  std::uint32_t flags = 0;
+  UnlinkFlag flags{};
   using result_value = void;
   using result = Result<void>;
 };
 
 /// Constructs an UnlinkAtOp removing a file relative to the current working
 /// directory (unlink(2) semantics).
-inline UnlinkAtOp unlink_at(std::string path, std::uint32_t flags = 0) {
+inline UnlinkAtOp unlink_at(std::string path, UnlinkFlag flags = {}) {
   return UnlinkAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), flags};
 }
 
 /// Constructs an UnlinkAtOp removing a file relative to dirfd (unlinkat(2)
 /// semantics).
-inline UnlinkAtOp unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0) {
+inline UnlinkAtOp unlink_at(FileDescriptor dirfd, std::string path, UnlinkFlag flags = {}) {
   return UnlinkAtOp{dirfd, std::move(path), flags};
 }
 
 /// Constructs an UnlinkAtOp removing an empty directory relative to the current
 /// working directory (rmdir(2) semantics).
 inline UnlinkAtOp rmdir_at(std::string path) {
-  return UnlinkAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), k_at_removedir};
+  return UnlinkAtOp{FileDescriptor{k_at_fdcwd}, std::move(path), UnlinkFlag::remove_dir};
 }
 
 /// Constructs an UnlinkAtOp removing an empty directory relative to dirfd
 /// (unlinkat(2) with AT_REMOVEDIR semantics).
 inline UnlinkAtOp rmdir_at(FileDescriptor dirfd, std::string path) {
-  return UnlinkAtOp{dirfd, std::move(path), k_at_removedir};
+  return UnlinkAtOp{dirfd, std::move(path), UnlinkFlag::remove_dir};
 }
 
 /// Reads from fd at the current file position (read(2) semantics). The result returns the
@@ -336,23 +335,23 @@ inline FtruncateOp ftruncate(FileDescriptor fd, std::uint64_t length) { return F
 /// The RingEngine uses IORING_OP_PIPE when the running kernel exposes it (Linux 6.16+)
 /// and falls back to a synchronous pipe2(2) otherwise.
 struct PipeOp {
-  std::int32_t flags = 0;
+  PipeFlag flags{};
   PipeBuffer fds{};
   using result_value = PipeResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
-/// Constructs a PipeOp operation (pipe2(2) semantics); flags are the pipe2(2) flags.
-inline PipeOp pipe(std::int32_t flags = 0) { return PipeOp{flags}; }
+/// Constructs a PipeOp operation (pipe2(2) semantics); flags are the portable PipeFlag set.
+inline PipeOp pipe(PipeFlag flags = {}) { return PipeOp{flags}; }
 
 /// Stats fd (fstat(2) semantics) through IORING_OP_STATX with AT_EMPTY_PATH.
 ///
 /// The statx scratch buffer is embedded in the operation and the result returns the
-/// equivalent struct stat.
+/// portable Stat value.
 struct FstatOp {
   FileDescriptor fd;
   StaticBuffer<k_statx_size> statx{};
-  using result_value = FstatResult;
+  using result_value = Stat;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
@@ -388,28 +387,29 @@ inline ListenOp listen(FileDescriptor fd, std::int32_t backlog) { return ListenO
 /// buffer is passed to submit().
 struct AcceptOp {
   FileDescriptor fd;
-  std::int32_t flags = 0;
+  SocketFlag flags{};
   std::uint32_t addr_len = 0; // filled by the RingEngine from the embedded buffer size
   AcceptBuffer peer{};
   using result_value = AcceptResult;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
-/// Constructs an AcceptOp operation.
-inline AcceptOp accept(FileDescriptor fd, std::int32_t flags = 0) { return AcceptOp{fd, flags, 0}; }
+/// Constructs an AcceptOp operation. `flags` is the portable dojio::SocketFlag set
+/// (non_block / cloexec), like accept4(2).
+inline AcceptOp accept(FileDescriptor fd, SocketFlag flags = {}) { return AcceptOp{fd, flags, 0}; }
 
 /// Sends the buffer on a connected socket (send(2) semantics). The result returns the
 /// buffer for reuse.
 template <class Buffer> struct SendOp {
   FileDescriptor fd;
-  std::int32_t flags = 0;
+  MessageFlag flags{};
   Buffer buffer;
   using result_value = SendResult<Buffer>;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs a SendOp operation (send(2) semantics on a connected socket).
-template <BufferLike Buffer> SendOp<Buffer> send(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <BufferLike Buffer> SendOp<Buffer> send(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   return SendOp<Buffer>{fd, flags, std::move(buffer)};
 }
 
@@ -417,14 +417,14 @@ template <BufferLike Buffer> SendOp<Buffer> send(FileDescriptor fd, Buffer buffe
 /// returns the buffer, holding the received content.
 template <class Buffer> struct RecvOp {
   FileDescriptor fd;
-  std::int32_t flags = 0;
+  MessageFlag flags{};
   Buffer buffer;
   using result_value = RecvResult<Buffer>;
   using result = tl::expected<result_value, ErrorCode>;
 };
 
 /// Constructs a RecvOp operation (recv(2) semantics on a connected socket).
-template <BufferLike Buffer> RecvOp<Buffer> recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <BufferLike Buffer> RecvOp<Buffer> recv(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   return RecvOp<Buffer>{fd, flags, std::move(buffer)};
 }
 
@@ -490,7 +490,7 @@ template <class Buffer> struct SendToResult {
 /// carries the peer endpoint alongside the received content.
 template <class Buffer> struct RecvFromOp {
   FileDescriptor fd;
-  std::int32_t flags = 0;
+  MessageFlag flags{};
   Buffer buffer;
   MsgScratch msg{}; // msghdr + iovec + sockaddr_storage scratch, wired by Action::fill_sqe
   using result_value = RecvFromResult<Buffer>;
@@ -498,14 +498,14 @@ template <class Buffer> struct RecvFromOp {
 };
 
 /// Constructs a RecvFromOp operation (recvmsg(2) semantics on an unconnected socket).
-template <BufferLike Buffer> RecvFromOp<Buffer> recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <BufferLike Buffer> RecvFromOp<Buffer> recv_from(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   return RecvFromOp<Buffer>{fd, flags, std::move(buffer), MsgScratch{}};
 }
 
 /// Sends a datagram on an unconnected socket to a peer endpoint (sendmsg(2) semantics).
 template <class Buffer> struct SendToOp {
   FileDescriptor fd;
-  std::int32_t flags = 0;
+  MessageFlag flags{};
   Buffer buffer;
   IpEndpoint peer{};
   MsgScratch msg{}; // msghdr + iovec + sockaddr_storage scratch, the sockaddr filled by send_to
@@ -523,7 +523,7 @@ void fill_sockaddr(MsgScratch& msg, const IpEndpoint& endpoint);
 
 /// Constructs a SendToOp operation (sendmsg(2) semantics on an unconnected socket).
 template <BufferLike Buffer>
-SendToOp<Buffer> send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, std::int32_t flags = 0) {
+SendToOp<Buffer> send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, MessageFlag flags = {}) {
   SendToOp<Buffer> op{};
   op.fd = fd;
   op.flags = flags;
@@ -532,12 +532,6 @@ SendToOp<Buffer> send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, std:
   detail::fill_sockaddr(op.msg, peer);
   return op;
 }
-
-/// Plain mirror of __kernel_timespec (identical layout: two 64-bit fields).
-struct Timespec {
-  std::int64_t sec = 0;
-  std::int64_t nsec = 0;
-};
 
 /// fsync(2) on fd; datasync selects fdatasync(2) semantics.
 struct FsyncOp {

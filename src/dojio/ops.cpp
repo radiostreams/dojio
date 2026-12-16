@@ -69,23 +69,23 @@ std::int32_t ftruncate_fd(std::int32_t fd, std::uint64_t length) {
   return 0;
 }
 
-std::int32_t mkdirat_fd(std::int32_t dirfd, const char* path, std::uint32_t mode) {
+std::int32_t mkdirat_fd(std::int32_t dirfd, const char* path, FileMode mode) {
   // mkdirat(2) uses mode_t (C ABI boundary)
-  if (::mkdirat(dirfd, path, static_cast<mode_t>(mode)) != 0) {
+  if (::mkdirat(dirfd, path, static_cast<mode_t>(map_file_mode(mode))) != 0) {
     return -errno;
   }
   return 0;
 }
 
-std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, std::uint32_t flags) {
+std::int32_t unlinkat_fd(std::int32_t dirfd, const char* path, UnlinkFlag flags) {
   // unlinkat(2) uses int flags (C ABI boundary)
-  if (::unlinkat(dirfd, path, static_cast<int>(flags)) != 0) {
+  if (::unlinkat(dirfd, path, static_cast<int>(map_unlink_flag(flags))) != 0) {
     return -errno;
   }
   return 0;
 }
 
-std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len, std::uint32_t flags) {
+std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, std::uint64_t len, MessageFlag flags) {
   // the inline path never went through Action::fill_sqe, so the msghdr is rebuilt here
   // from the scratch; the C msghdr / iovec types only appear at this syscall boundary
   msghdr msg{};
@@ -97,14 +97,14 @@ std::int32_t sendmsg_fd(std::int32_t fd, MsgScratch& scratch, const void* buf, s
   iov.iov_len = static_cast<std::size_t>(len);
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
-  const ::ssize_t n = ::sendmsg(fd, &msg, static_cast<int>(flags));
+  const ::ssize_t n = ::sendmsg(fd, &msg, static_cast<int>(map_message_flag(flags)));
   if (n < 0) {
     return -errno;
   }
   return static_cast<std::int32_t>(n);
 }
 
-std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags) {
+std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, MessageFlag flags) {
   msghdr msg{};
   msg.msg_name = scratch.addr.data();
   msg.msg_namelen = static_cast<socklen_t>(k_sockaddr_storage_size);
@@ -113,7 +113,7 @@ std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::ui
   iov.iov_len = static_cast<std::size_t>(capacity);
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
-  const ::ssize_t n = ::recvmsg(fd, &msg, static_cast<int>(flags));
+  const ::ssize_t n = ::recvmsg(fd, &msg, static_cast<int>(map_message_flag(flags)));
   if (n < 0) {
     return -errno;
   }
@@ -123,9 +123,9 @@ std::int32_t recvmsg_fd(std::int32_t fd, MsgScratch& scratch, void* buf, std::ui
   return static_cast<std::int32_t>(n);
 }
 
-std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] std::int32_t flags) {
+std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] PipeFlag flags) {
 #if defined(__linux__)
-  if (::pipe2(fds, flags) != 0) {
+  if (::pipe2(fds, static_cast<int>(map_pipe_flag(flags))) != 0) {
     return -errno;
   }
 #else
@@ -137,8 +137,8 @@ std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] std::int32_t flags) {
   return 0;
 }
 
-struct stat statx_to_stat([[maybe_unused]] const void* data, [[maybe_unused]] std::uint64_t size) {
-  struct stat tmp {};
+Stat statx_to_stat([[maybe_unused]] const void* data, [[maybe_unused]] std::uint64_t size) {
+  Stat tmp{};
 #if defined(__linux__)
   if (size < static_cast<std::uint64_t>(sizeof(struct statx))) {
     return tmp;
@@ -147,22 +147,24 @@ struct stat statx_to_stat([[maybe_unused]] const void* data, [[maybe_unused]] st
   // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: lift the kernel-written statx bytes into a real
   // statx object
   std::memcpy(&stx, data, sizeof(stx));
-  tmp.st_dev = makedev(stx.stx_dev_major, stx.stx_dev_minor);
-  tmp.st_ino = static_cast<decltype(tmp.st_ino)>(stx.stx_ino);
-  tmp.st_mode = static_cast<decltype(tmp.st_mode)>(stx.stx_mode);
-  tmp.st_nlink = static_cast<decltype(tmp.st_nlink)>(stx.stx_nlink);
-  tmp.st_uid = static_cast<decltype(tmp.st_uid)>(stx.stx_uid);
-  tmp.st_gid = static_cast<decltype(tmp.st_gid)>(stx.stx_gid);
-  tmp.st_rdev = makedev(stx.stx_rdev_major, stx.stx_rdev_minor);
-  tmp.st_size = static_cast<decltype(tmp.st_size)>(stx.stx_size);
-  tmp.st_blksize = static_cast<decltype(tmp.st_blksize)>(stx.stx_blksize);
-  tmp.st_blocks = static_cast<decltype(tmp.st_blocks)>(stx.stx_blocks);
-  tmp.st_atim.tv_sec = static_cast<decltype(tmp.st_atim.tv_sec)>(stx.stx_atime.tv_sec);
-  tmp.st_atim.tv_nsec = static_cast<decltype(tmp.st_atim.tv_nsec)>(stx.stx_atime.tv_nsec);
-  tmp.st_mtim.tv_sec = static_cast<decltype(tmp.st_mtim.tv_sec)>(stx.stx_mtime.tv_sec);
-  tmp.st_mtim.tv_nsec = static_cast<decltype(tmp.st_mtim.tv_nsec)>(stx.stx_mtime.tv_nsec);
-  tmp.st_ctim.tv_sec = static_cast<decltype(tmp.st_ctim.tv_sec)>(stx.stx_ctime.tv_sec);
-  tmp.st_ctim.tv_nsec = static_cast<decltype(tmp.st_ctim.tv_nsec)>(stx.stx_ctime.tv_nsec);
+  const std::uint32_t raw_mode = static_cast<std::uint32_t>(stx.stx_mode);
+  tmp.device = static_cast<std::uint64_t>(makedev(stx.stx_dev_major, stx.stx_dev_minor));
+  tmp.inode = static_cast<std::uint64_t>(stx.stx_ino);
+  tmp.mode = decode_file_mode(raw_mode);
+  tmp.type = decode_file_type(raw_mode);
+  tmp.links = static_cast<std::uint64_t>(stx.stx_nlink);
+  tmp.owner = static_cast<std::uint32_t>(stx.stx_uid);
+  tmp.group = static_cast<std::uint32_t>(stx.stx_gid);
+  tmp.special_device = static_cast<std::uint64_t>(makedev(stx.stx_rdev_major, stx.stx_rdev_minor));
+  tmp.size = static_cast<std::uint64_t>(stx.stx_size);
+  tmp.block_size = static_cast<std::uint32_t>(stx.stx_blksize);
+  tmp.blocks = static_cast<std::uint64_t>(stx.stx_blocks);
+  tmp.access_time =
+      Timespec{static_cast<std::int64_t>(stx.stx_atime.tv_sec), static_cast<std::int64_t>(stx.stx_atime.tv_nsec)};
+  tmp.modification_time =
+      Timespec{static_cast<std::int64_t>(stx.stx_mtime.tv_sec), static_cast<std::int64_t>(stx.stx_mtime.tv_nsec)};
+  tmp.change_time =
+      Timespec{static_cast<std::int64_t>(stx.stx_ctime.tv_sec), static_cast<std::int64_t>(stx.stx_ctime.tv_nsec)};
 #else
   // statx(2) is Linux-specific: there is no statx buffer to read on other platforms
 #endif

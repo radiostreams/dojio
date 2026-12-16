@@ -57,7 +57,7 @@ TEST_CASE("create_socket creates sockets without exposing C flags") {
 
   auto flagged =
       dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Default,
-                           dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+                           dojio::SocketFlag::non_block | dojio::SocketFlag::cloexec);
   REQUIRE(flagged.has_value());
   ::close(flagged->value());
 }
@@ -356,7 +356,7 @@ TEST_CASE("OpenAt operation opens a file relative to a dirfd") {
     REQUIRE(dirfd >= 0);
 
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(dojio::FileDescriptor{dirfd}, name, O_RDONLY),
+    engine->submit(dojio::open_at(dojio::FileDescriptor{dirfd}, name, dojio::OpenFlag::read),
                    [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
                      REQUIRE(r.has_value());
                      fd = r->fd;

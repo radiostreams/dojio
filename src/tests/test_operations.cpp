@@ -36,45 +36,48 @@ TEST_CASE("every operation embeds its buffer and exposes its result aliases") {
   const dojio::FileDescriptor fd{7};
   const std::vector<std::byte> buffer(4);
 
-  const auto open = dojio::open_at("/tmp/some_file", O_RDWR, 0644);
+  constexpr auto private_mode =
+      dojio::FileMode::owner_read | dojio::FileMode::owner_write | dojio::FileMode::owner_exec;
+
+  const auto open = dojio::open_at("/tmp/some_file", dojio::OpenFlag::read | dojio::OpenFlag::write, private_mode);
   CHECK(open.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
   CHECK(open.path == "/tmp/some_file");
-  CHECK(open.flags == O_RDWR);
-  CHECK(open.mode == 0644);
-  const auto open_default_mode = dojio::open_at("/tmp/some_file", O_RDONLY);
-  CHECK(open_default_mode.mode == 0644);
-  const auto openat = dojio::open_at(fd, "/tmp/some_file", O_RDONLY);
+  CHECK(open.flags == (dojio::OpenFlag::read | dojio::OpenFlag::write));
+  CHECK(open.mode == private_mode);
+  const auto open_default_mode = dojio::open_at("/tmp/some_file", dojio::OpenFlag::read);
+  CHECK(open_default_mode.mode == dojio::k_default_file_mode);
+  const auto openat = dojio::open_at(fd, "/tmp/some_file", dojio::OpenFlag::read);
   CHECK(openat.dirfd == fd);
   CHECK(openat.path == "/tmp/some_file");
-  CHECK(openat.flags == O_RDONLY);
-  CHECK(openat.mode == 0644);
+  CHECK(openat.flags == dojio::OpenFlag::read);
+  CHECK(openat.mode == dojio::k_default_file_mode);
 
-  const auto mkdir_cwd = dojio::mkdir_at("/tmp/some_dir", 0755);
+  const auto mkdir_cwd = dojio::mkdir_at("/tmp/some_dir", private_mode);
   CHECK(mkdir_cwd.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
   CHECK(mkdir_cwd.path == "/tmp/some_dir");
-  CHECK(mkdir_cwd.mode == 0755);
+  CHECK(mkdir_cwd.mode == private_mode);
   const auto mkdir_default_mode = dojio::mkdir_at("/tmp/some_dir");
-  CHECK(mkdir_default_mode.mode == 0755);
-  const auto mkdirat = dojio::mkdir_at(fd, "/tmp/some_dir", 0700);
+  CHECK(mkdir_default_mode.mode == dojio::k_default_directory_mode);
+  const auto mkdirat = dojio::mkdir_at(fd, "/tmp/some_dir", private_mode);
   CHECK(mkdirat.dirfd == fd);
   CHECK(mkdirat.path == "/tmp/some_dir");
-  CHECK(mkdirat.mode == 0700);
+  CHECK(mkdirat.mode == private_mode);
 
   const auto unlink_cwd = dojio::unlink_at("/tmp/some_file");
   CHECK(unlink_cwd.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
   CHECK(unlink_cwd.path == "/tmp/some_file");
-  CHECK(unlink_cwd.flags == 0);
-  const auto unlinkat = dojio::unlink_at(fd, "/tmp/some_file", dojio::k_at_removedir);
+  CHECK(unlink_cwd.flags.none());
+  const auto unlinkat = dojio::unlink_at(fd, "/tmp/some_file", dojio::UnlinkFlag::remove_dir);
   CHECK(unlinkat.dirfd == fd);
   CHECK(unlinkat.path == "/tmp/some_file");
-  CHECK(unlinkat.flags == dojio::k_at_removedir);
+  CHECK(unlinkat.flags == dojio::UnlinkFlag::remove_dir);
   const auto rmdir_cwd = dojio::rmdir_at("/tmp/some_dir");
   CHECK(rmdir_cwd.dirfd == dojio::FileDescriptor{dojio::k_at_fdcwd});
   CHECK(rmdir_cwd.path == "/tmp/some_dir");
-  CHECK(rmdir_cwd.flags == dojio::k_at_removedir);
+  CHECK(rmdir_cwd.flags == dojio::UnlinkFlag::remove_dir);
   const auto rmdirat = dojio::rmdir_at(fd, "/tmp/some_dir");
   CHECK(rmdirat.dirfd == fd);
-  CHECK(rmdirat.flags == dojio::k_at_removedir);
+  CHECK(rmdirat.flags == dojio::UnlinkFlag::remove_dir);
 
   // the buffer is a member of the operation struct
   CHECK(dojio::read(fd, buffer).fd == fd);
@@ -87,20 +90,16 @@ TEST_CASE("every operation embeds its buffer and exposes its result aliases") {
   const auto ftruncate = dojio::ftruncate(fd, 4096);
   CHECK(ftruncate.fd == fd);
   CHECK(ftruncate.length == 4096);
-  CHECK(dojio::pipe(O_CLOEXEC).flags == O_CLOEXEC);
+  CHECK(dojio::pipe(dojio::PipeFlag::cloexec).flags == dojio::PipeFlag::cloexec);
   CHECK(dojio::fstat(fd).fd == fd);
   CHECK(dojio::close(fd).fd == fd);
   CHECK(dojio::listen(fd, 128).backlog == 128);
-  const auto accept = dojio::accept(fd, 0);
+  const auto accept = dojio::accept(fd, dojio::SocketFlag::cloexec);
   CHECK(accept.fd == fd);
-  CHECK(accept.flags == 0);
+  CHECK(accept.flags == dojio::SocketFlag::cloexec);
   CHECK(accept.addr_len == 0);
-#if defined(MSG_NOSIGNAL)
-  // MSG_NOSIGNAL is Linux-specific: exercise the flags pass-through where available
-  CHECK(dojio::send(fd, buffer, MSG_NOSIGNAL).flags == MSG_NOSIGNAL);
-#else
-  CHECK(dojio::send(fd, buffer, 0).flags == 0);
-#endif
+  CHECK(dojio::send(fd, buffer, dojio::MessageFlag::no_signal).flags == dojio::MessageFlag::no_signal);
+  CHECK(dojio::send(fd, buffer).flags.none());
   CHECK(dojio::recv(fd, buffer).fd == fd);
 
   const auto timeout = dojio::timeout(std::chrono::milliseconds(1500));

@@ -54,8 +54,6 @@
 // the peer is a dojio::IpEndpoint, and the buffers are plain data/size views. The
 // real system calls live in src/dojio/blocking.cpp.
 
-struct stat;
-
 namespace dojio::detail {
 
 /// Type-erased view over a buffer the kernel is allowed to write into (read, recv,
@@ -80,10 +78,10 @@ struct RecvFromInternalResult {
 
 // --- File operations -------------------------------------------------------
 
-[[nodiscard]] Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
-                                                    std::uint32_t mode);
-[[nodiscard]] Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, std::uint32_t mode);
-[[nodiscard]] Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, std::uint32_t flags);
+[[nodiscard]] Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view path, OpenFlag flags,
+                                                    FileMode mode);
+[[nodiscard]] Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, FileMode mode);
+[[nodiscard]] Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, UnlinkFlag flags);
 [[nodiscard]] Result<void> rmdir_at_internal(FileDescriptor dirfd, std::string path);
 /// Returns the number of bytes read, or the mapped I/O code (Option A: the caller
 /// rebuilds the typed ReadResult<Buffer>).
@@ -92,25 +90,25 @@ struct RecvFromInternalResult {
 [[nodiscard]] Result<std::uint64_t> write_internal(FileDescriptor fd, ConstBufferView buffer);
 [[nodiscard]] Result<std::uint64_t> pwrite_internal(FileDescriptor fd, ConstBufferView buffer, std::uint64_t offset);
 [[nodiscard]] Result<FtruncateResult> ftruncate_internal(FileDescriptor fd, std::uint64_t length);
-[[nodiscard]] Result<FstatResult> fstat_internal(FileDescriptor fd);
+[[nodiscard]] Result<Stat> fstat_internal(FileDescriptor fd);
 [[nodiscard]] Result<FsyncResult> fsync_internal(FileDescriptor fd, bool use_datasync);
-[[nodiscard]] Result<PipeResult> pipe_internal(std::int32_t flags);
+[[nodiscard]] Result<PipeResult> pipe_internal(PipeFlag flags);
 [[nodiscard]] Result<CloseResult> close_internal(FileDescriptor fd);
 
 // --- Socket operations -----------------------------------------------------
 
 [[nodiscard]] Result<ListenResult> listen_internal(FileDescriptor fd, std::int32_t backlog);
-[[nodiscard]] Result<AcceptResult> accept_internal(FileDescriptor fd, std::int32_t flags);
+[[nodiscard]] Result<AcceptResult> accept_internal(FileDescriptor fd, SocketFlag flags);
 [[nodiscard]] Result<BindResult> bind_internal(FileDescriptor fd, Ipv4Endpoint endpoint);
 [[nodiscard]] Result<BindResult> bind_internal(FileDescriptor fd, Ipv6Endpoint endpoint);
 [[nodiscard]] Result<ConnectResult> connect_internal(FileDescriptor fd, Ipv4Endpoint endpoint);
 [[nodiscard]] Result<ConnectResult> connect_internal(FileDescriptor fd, Ipv6Endpoint endpoint);
-[[nodiscard]] Result<std::uint64_t> send_internal(FileDescriptor fd, ConstBufferView buffer, std::int32_t flags);
-[[nodiscard]] Result<std::uint64_t> recv_internal(FileDescriptor fd, MutableBufferView buffer, std::int32_t flags);
+[[nodiscard]] Result<std::uint64_t> send_internal(FileDescriptor fd, ConstBufferView buffer, MessageFlag flags);
+[[nodiscard]] Result<std::uint64_t> recv_internal(FileDescriptor fd, MutableBufferView buffer, MessageFlag flags);
 [[nodiscard]] Result<std::uint64_t> send_to_internal(FileDescriptor fd, ConstBufferView buffer, IpEndpoint peer,
-                                                     std::int32_t flags);
+                                                     MessageFlag flags);
 [[nodiscard]] Result<RecvFromInternalResult> recv_from_internal(FileDescriptor fd, MutableBufferView buffer,
-                                                                std::int32_t flags);
+                                                                MessageFlag flags);
 
 // --- Directory operations (Linux) ------------------------------------------
 

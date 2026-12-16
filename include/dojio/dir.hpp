@@ -75,18 +75,6 @@ struct ReaddirOptions {
   bool include_dot_entries = false;
 };
 
-/// Kind of a directory entry, mirroring the Linux d_type values.
-enum class DirEntryType : std::uint8_t {
-  Unknown = 0,     ///< DT_UNKNOWN
-  Fifo = 1,        ///< DT_FIFO
-  CharDevice = 2,  ///< DT_CHR
-  Directory = 4,   ///< DT_DIR
-  BlockDevice = 6, ///< DT_BLK
-  Regular = 8,     ///< DT_REG
-  Symlink = 10,    ///< DT_LNK
-  Socket = 12,     ///< DT_SOCK
-};
-
 /// One directory entry.
 ///
 /// name is a non-owning view into the readdir internal buffer (or into the
@@ -95,7 +83,7 @@ enum class DirEntryType : std::uint8_t {
 struct DirEntry {
   std::string_view name;
   std::uint64_t inode = 0;
-  DirEntryType type = DirEntryType::Unknown;
+  FileType type = FileType::Unknown;
 };
 
 /// Item yielded by a directory listing: a DirEntry while entries remain, or
@@ -130,10 +118,6 @@ std::int32_t fetch_dir_bulk(DirHandle& handle, std::uint64_t entries, std::pmr::
 /// getdents64(2) wrapper, implemented in the library (src/dojio/dir.cpp). Returns
 /// the number of bytes read (positive), 0 at end of directory, or a negated errno.
 std::int32_t getdents64_fd(std::int32_t fd, std::byte* buffer, std::uint64_t size);
-
-/// open(2) flags used by opendir (O_RDONLY | O_DIRECTORY | O_CLOEXEC), implemented in
-/// the library so the POSIX <fcntl.h> constants stay out of the public header.
-std::int32_t open_directory_flags();
 
 /// Parses the linux_dirent64 record at buffer[cursor], advances cursor past it and
 /// fills out (name views buffer). Returns false at the end of buffer or on a
@@ -216,12 +200,13 @@ private:
   BoxPtr<detail::DirHandleImpl> impl_;
 };
 
-/// Opens a directory (openat(2) with O_DIRECTORY). Completes with a DirHandle
-/// owning the descriptor, or an ErrorCode.
+/// Opens a directory with the portable k_directory_open_flags set (a read only
+/// directory open, close-on-exec by default). Completes with a DirHandle owning the
+/// descriptor, or an ErrorCode.
 struct OpenDirOp {
   FileDescriptor parent{k_at_fdcwd};
   std::pmr::string path;
-  std::int32_t flags = 0;
+  OpenFlag flags = k_directory_open_flags;
   using result_value = DirHandle;
   using result = tl::expected<DirHandle, ErrorCode>;
 };
@@ -285,7 +270,7 @@ struct ReaddirRecursiveOptions {
 
 namespace detail {
 
-/// Single-shot action backing opendir: openat(2) with O_DIRECTORY.
+/// Single-shot action backing opendir: openat(2) with OpenFlag::directory.
 template <typename Callback> class OpenDirAction final : public ActionBase {
 public:
   OpenDirAction(OperationId id, OpenDirOp op, Callback callback)
@@ -295,7 +280,7 @@ public:
     out.opcode = static_cast<std::uint8_t>(IoOp::OpenAt);
     out.fd = op_.parent.value();
     out.addr = detail::uring_cast<std::uintptr_t>(op_.path.c_str());
-    out.op_flags = static_cast<std::uint32_t>(op_.flags);
+    out.op_flags = static_cast<std::uint32_t>(detail::map_open_flag(op_.flags));
     out.len = 0;
   }
 
@@ -395,7 +380,7 @@ inline OpenDirOp opendir(std::pmr::string path) {
   OpenDirOp op;
   op.parent = FileDescriptor{k_at_fdcwd};
   op.path = std::move(path);
-  op.flags = detail::open_directory_flags();
+  op.flags = k_directory_open_flags;
   return op;
 }
 
@@ -403,7 +388,7 @@ inline OpenDirOp opendir(FileDescriptor parent, std::pmr::string path) {
   OpenDirOp op;
   op.parent = parent;
   op.path = std::move(path);
-  op.flags = detail::open_directory_flags();
+  op.flags = k_directory_open_flags;
   return op;
 }
 

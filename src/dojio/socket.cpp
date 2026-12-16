@@ -111,22 +111,10 @@ std::int32_t map_protocol(SocketProtocol protocol) {
   }
 }
 
-std::uint32_t map_flags(SocketFlag flags) {
-  const std::uint32_t f = static_cast<std::uint32_t>(flags);
-  std::uint32_t out = 0;
-  if ((f & static_cast<std::uint32_t>(SocketFlag::NonBlock)) != 0) {
-    out |= static_cast<std::uint32_t>(SOCK_NONBLOCK);
-  }
-  if ((f & static_cast<std::uint32_t>(SocketFlag::CloExec)) != 0) {
-    out |= static_cast<std::uint32_t>(SOCK_CLOEXEC);
-  }
-  return out;
-}
-
 } // namespace
 
 Result<FileDescriptor> create_socket(AddressFamily family, SocketType type, SocketProtocol protocol, SocketFlag flags) {
-  const std::int32_t type_and_flags = static_cast<std::int32_t>(map_type(type) | map_flags(flags));
+  const std::int32_t type_and_flags = static_cast<std::int32_t>(map_type(type) | detail::map_socket_flag(flags));
   const std::int32_t fd =
       static_cast<std::int32_t>(::socket(map_family(family), type_and_flags, map_protocol(protocol)));
   if (fd < 0) {

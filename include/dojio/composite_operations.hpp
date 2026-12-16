@@ -32,7 +32,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <fcntl.h>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -54,15 +53,11 @@ namespace dojio {
 namespace detail {
 
 // Flags used to confirm, without reading the directory, that a path that already
-// exists is a directory. O_DIRECTORY makes the kernel reject a non-directory at open
-// time, and O_PATH (Linux) resolves the entry without requiring read permission on
+// exists is a directory. OpenFlag::directory makes the kernel reject a non-directory at
+// open time, and OpenFlag::path resolves the entry without requiring read permission on
 // it, so an unreadable but existing directory is still reported as a directory (as
 // Rust's Path::is_dir() does). Symlinks are followed, like Path::is_dir().
-#if defined(O_PATH)
-inline constexpr std::int32_t k_mkdir_recursive_dir_check_flags = static_cast<std::int32_t>(O_PATH | O_DIRECTORY);
-#else
-inline constexpr std::int32_t k_mkdir_recursive_dir_check_flags = static_cast<std::int32_t>(O_RDONLY | O_DIRECTORY);
-#endif
+inline constexpr OpenFlag k_mkdir_recursive_dir_check_flags = OpenFlag::path | OpenFlag::directory;
 
 /// Strips the trailing '/' of a directory path, keeping the root "/" intact. The
 /// result is allocated from resource.
@@ -117,7 +112,7 @@ template <typename Callback> struct MkdirRecursiveState {
   std::size_t index = 0;
   std::size_t create_index = 0;
   FileDescriptor dirfd{k_at_fdcwd};
-  std::uint32_t mode = 0;
+  FileMode mode = k_default_directory_mode;
   std::pmr::memory_resource* resource = nullptr;
   Callback callback;
 };
@@ -133,7 +128,7 @@ template <typename Callback>
 void mkdir_recursive_create_next(RingEngine& engine, SharedValue<MkdirRecursiveState<Callback>> state);
 
 /// Confirms that an entry that made mkdirat(2) fail with EEXIST is a directory by
-/// opening it with O_DIRECTORY (an atomic kernel check), then closes the descriptor
+/// opening it with OpenFlag::directory (an atomic kernel check), then closes the descriptor
 /// and resumes the chain. A non-directory entry fails the whole operation with the
 /// original EEXIST.
 template <typename Callback>
@@ -240,7 +235,7 @@ void mkdir_recursive_descend(RingEngine& engine, SharedValue<MkdirRecursiveState
 /// TOCTOU safety: the implementation never checks for existence before acting. It
 /// always attempts mkdirat(2) first and interprets its result, so an entry created
 /// concurrently is never lost to a check-then-create race. EEXIST is only accepted
-/// after opening the entry with O_DIRECTORY, which lets the kernel confirm, in one
+/// after opening the entry with OpenFlag::directory, which lets the kernel confirm, in one
 /// atomic step, that the entry is a directory (rather than stat()ing it and then
 /// using the stale result). As with create_dir_all, intermediate path components are
 /// still resolved lexically, so a hostile component swapped for a symlink after it
@@ -263,11 +258,11 @@ void mkdir_recursive_descend(RingEngine& engine, SharedValue<MkdirRecursiveState
 /// creation ultimately succeeds.
 ///
 /// Example:
-///   dojio::mkdir_recursive(engine, "/tmp/dojio/a/b/c", 0755,
+///   dojio::mkdir_recursive(engine, "/tmp/dojio/a/b/c", dojio::k_default_directory_mode,
 ///                          [](dojio::RingEngine&, dojio::Result<void> r) { ... });
 template <typename Callback>
-void mkdir_recursive(RingEngine& engine, FileDescriptor dirfd, std::string_view path, std::uint32_t mode,
-                     Callback callback, std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
+void mkdir_recursive(RingEngine& engine, FileDescriptor dirfd, std::string_view path, FileMode mode, Callback callback,
+                     std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
   static_assert(std::is_invocable_v<Callback&, RingEngine&, Result<void>>,
                 "callback must be invocable as callback(RingEngine&, Result<void>)");
   std::pmr::string normalized = detail::normalize_dir_path(path, resource);
@@ -292,7 +287,7 @@ void mkdir_recursive(RingEngine& engine, FileDescriptor dirfd, std::string_view 
 /// semantics); see the FileDescriptor overload for the mkdirat(2) semantics and the
 /// memory resource contract.
 template <typename Callback>
-void mkdir_recursive(RingEngine& engine, std::string_view path, std::uint32_t mode, Callback callback,
+void mkdir_recursive(RingEngine& engine, std::string_view path, FileMode mode, Callback callback,
                      std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
   mkdir_recursive(engine, FileDescriptor{k_at_fdcwd}, path, mode, std::move(callback), resource);
 }

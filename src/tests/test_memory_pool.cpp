@@ -147,10 +147,11 @@ TEST_CASE("a second RegisteredMemoryPool on the same ring fails without crashing
     ::close(raw_fd);
   }
   dojio::FileDescriptor fd{-1};
-  engine->submit(dojio::open_at(path, O_RDONLY, 0), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-    REQUIRE(r.has_value());
-    fd = r->fd;
-  });
+  engine->submit(dojio::open_at(path, dojio::OpenFlag::read),
+                 [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                   REQUIRE(r.has_value());
+                   fd = r->fd;
+                 });
   engine->process(dojio::RingEngine::ProcessMode::Batch);
   REQUIRE(fd.value() >= 0);
 
@@ -247,10 +248,11 @@ TEST_CASE("RegisteredBuffer is usable as an io_uring fixed buffer for read") {
     ::close(fd);
   }
   dojio::FileDescriptor fd{-1};
-  engine->submit(dojio::open_at(path, O_RDONLY, 0), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-    REQUIRE(r.has_value());
-    fd = r->fd;
-  });
+  engine->submit(dojio::open_at(path, dojio::OpenFlag::read),
+                 [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                   REQUIRE(r.has_value());
+                   fd = r->fd;
+                 });
   engine->process(dojio::RingEngine::ProcessMode::Batch);
   REQUIRE(fd.value() >= 0);
 

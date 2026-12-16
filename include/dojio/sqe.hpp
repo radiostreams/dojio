@@ -116,9 +116,6 @@ struct OpCapabilities {
 inline constexpr std::int32_t k_at_fdcwd = -100;
 /// AT_EMPTY_PATH (stable kernel uapi value), used for the Fstat operation.
 inline constexpr std::uint32_t k_at_empty_path = 0x1000;
-/// AT_REMOVEDIR (stable kernel uapi value): unlinkat removes an empty directory
-/// instead of a file.
-inline constexpr std::uint32_t k_at_removedir = 0x200;
 /// STATX_BASIC_STATS (stable kernel uapi value), used for the Fstat operation.
 inline constexpr std::uint32_t k_statx_basic_stats = 0x7ff;
 /// IORING_FSYNC_DATASYNC (stable kernel uapi value), used for the Fsync operation.

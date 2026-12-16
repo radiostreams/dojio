@@ -64,10 +64,11 @@ TEST_CASE("open, write, pwrite, pread, read, fstat, close on a file") {
 
     // open
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDWR), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-      REQUIRE(r.has_value());
-      fd = r->fd;
-    });
+    engine->submit(dojio::open_at(path, dojio::OpenFlag::read | dojio::OpenFlag::write),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                     REQUIRE(r.has_value());
+                     fd = r->fd;
+                   });
     engine->process(Mode::Batch);
     REQUIRE(fd.value() >= 0);
 
@@ -117,10 +118,10 @@ TEST_CASE("open, write, pwrite, pread, read, fstat, close on a file") {
     CHECK(read_out == "o woWX");
 
     // fstat: the result is the struct stat built from the kernel-filled statx buffer
-    engine->submit(dojio::fstat(fd), [&](dojio::RingEngine&, dojio::Result<struct stat> r) {
+    engine->submit(dojio::fstat(fd), [&](dojio::RingEngine&, dojio::Result<dojio::Stat> r) {
       REQUIRE(r.has_value());
-      CHECK(r->st_size == 18);
-      CHECK(S_ISREG(r->st_mode));
+      CHECK(r->size == 18);
+      CHECK(r->is_regular());
     });
     engine->process(Mode::Batch);
 
@@ -158,10 +159,11 @@ TEST_CASE("pread into a std::array buffer") {
     using Mode = dojio::RingEngine::ProcessMode;
     const std::string path = make_tmp_file("array_buf", "0123456789");
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDONLY, 0), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-      REQUIRE(r.has_value());
-      fd = r->fd;
-    });
+    engine->submit(dojio::open_at(path, dojio::OpenFlag::read),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                     REQUIRE(r.has_value());
+                     fd = r->fd;
+                   });
     engine->process(Mode::Batch);
     REQUIRE(fd.value() >= 0);
 
@@ -195,7 +197,7 @@ TEST_CASE("open of a missing file fails with the mapped I/O code") {
     CHECK(engine->sqpoll_enabled() == sqpoll);
     using State = dojio::RingEngine::OperationState;
     bool called = false;
-    engine->submit(dojio::open_at("/tmp/dojio_definitely_missing_file_xyz", O_RDONLY, 0),
+    engine->submit(dojio::open_at("/tmp/dojio_definitely_missing_file_xyz", dojio::OpenFlag::read),
                    [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
                      called = true;
                      CHECK_FALSE(r.has_value());
@@ -226,10 +228,11 @@ TEST_CASE("read on a closed fd fails with EBADF") {
     using State = dojio::RingEngine::OperationState;
     const std::string path = make_tmp_file("ebadf", "data");
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDONLY, 0), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-      REQUIRE(r.has_value());
-      fd = r->fd;
-    });
+    engine->submit(dojio::open_at(path, dojio::OpenFlag::read),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                     REQUIRE(r.has_value());
+                     fd = r->fd;
+                   });
     engine->process(Mode::Batch);
     engine->submit(dojio::close(fd), [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
     engine->process(Mode::Batch);
@@ -267,10 +270,11 @@ TEST_CASE("ftruncate shrinks and grows a file") {
     const std::string path = make_tmp_file("ftruncate", "0123456789"); // 10 bytes
 
     dojio::FileDescriptor fd{-1};
-    engine->submit(dojio::open_at(path, O_RDWR), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-      REQUIRE(r.has_value());
-      fd = r->fd;
-    });
+    engine->submit(dojio::open_at(path, dojio::OpenFlag::read | dojio::OpenFlag::write),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                     REQUIRE(r.has_value());
+                     fd = r->fd;
+                   });
     engine->process(Mode::Batch);
     REQUIRE(fd.value() >= 0);
 
@@ -285,9 +289,9 @@ TEST_CASE("ftruncate shrinks and grows a file") {
     CHECK(truncated);
 
     // the file is now exactly 4 bytes long
-    engine->submit(dojio::fstat(fd), [&](dojio::RingEngine&, dojio::Result<struct stat> r) {
+    engine->submit(dojio::fstat(fd), [&](dojio::RingEngine&, dojio::Result<dojio::Stat> r) {
       REQUIRE(r.has_value());
-      CHECK(r->st_size == 4);
+      CHECK(r->size == 4);
     });
     engine->process(Mode::Batch);
 
@@ -308,9 +312,9 @@ TEST_CASE("ftruncate shrinks and grows a file") {
       CHECK(r->length == 12);
     });
     engine->process(Mode::Batch);
-    engine->submit(dojio::fstat(fd), [&](dojio::RingEngine&, dojio::Result<struct stat> r) {
+    engine->submit(dojio::fstat(fd), [&](dojio::RingEngine&, dojio::Result<dojio::Stat> r) {
       REQUIRE(r.has_value());
-      CHECK(r->st_size == 12);
+      CHECK(r->size == 12);
     });
     engine->process(Mode::Batch);
     std::string grown;
@@ -347,7 +351,7 @@ TEST_CASE("mkdir_at creates a directory and reports EEXIST when it already exist
     const std::string dir = make_tmp_path("mkdir_at");
 
     bool created = false;
-    engine->submit(dojio::mkdir_at(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::mkdir_at(dir), [&](dojio::RingEngine&, dojio::Result<void> r) {
       CHECK(r.has_value());
       created = true;
     });
@@ -361,7 +365,7 @@ TEST_CASE("mkdir_at creates a directory and reports EEXIST when it already exist
 
     // creating it a second time fails with the mapped I/O code
     bool failed = false;
-    engine->submit(dojio::mkdir_at(dir, 0755), [&](dojio::RingEngine&, dojio::Result<void> r) {
+    engine->submit(dojio::mkdir_at(dir), [&](dojio::RingEngine&, dojio::Result<void> r) {
       failed = true;
       CHECK_FALSE(r.has_value());
       REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
@@ -394,18 +398,22 @@ TEST_CASE("mkdir_at creates a directory relative to a dirfd") {
     REQUIRE(::mkdir(base.c_str(), 0755) == 0);
 
     dojio::FileDescriptor dirfd{-1};
-    engine->submit(dojio::open_at(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-      REQUIRE(r.has_value());
-      dirfd = r->fd;
-    });
+    engine->submit(dojio::open_at(base, dojio::OpenFlag::read),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                     REQUIRE(r.has_value());
+                     dirfd = r->fd;
+                   });
     engine->process(Mode::Batch);
     REQUIRE(dirfd.value() >= 0);
 
     bool created = false;
-    engine->submit(dojio::mkdir_at(dirfd, "child", 0700), [&](dojio::RingEngine&, dojio::Result<void> r) {
-      CHECK(r.has_value());
-      created = true;
-    });
+    engine->submit(
+        dojio::mkdir_at(dirfd, "child",
+                        dojio::FileMode::owner_read | dojio::FileMode::owner_write | dojio::FileMode::owner_exec),
+        [&](dojio::RingEngine&, dojio::Result<void> r) {
+          CHECK(r.has_value());
+          created = true;
+        });
     engine->process(Mode::Batch);
     CHECK(created);
 
@@ -546,10 +554,11 @@ TEST_CASE("unlink_at and rmdir_at operate relative to a dirfd") {
     REQUIRE(::mkdir(sub.c_str(), 0755) == 0);
 
     dojio::FileDescriptor dirfd{-1};
-    engine->submit(dojio::open_at(base, O_RDONLY), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-      REQUIRE(r.has_value());
-      dirfd = r->fd;
-    });
+    engine->submit(dojio::open_at(base, dojio::OpenFlag::read),
+                   [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                     REQUIRE(r.has_value());
+                     dirfd = r->fd;
+                   });
     engine->process(Mode::Batch);
     REQUIRE(dirfd.value() >= 0);
 

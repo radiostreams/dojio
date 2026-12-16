@@ -36,6 +36,7 @@
 
 #include <dojio/buffer.hpp>
 #include <dojio/fd.hpp>
+#include <dojio/io_flags.hpp>
 #include <dojio/result.hpp>
 
 namespace dojio {
@@ -63,22 +64,12 @@ enum class SocketProtocol : std::int32_t {
   Udp = 2,
 };
 
-/// Extra flags for create_socket (mapped to SOCK_NONBLOCK / SOCK_CLOEXEC in the library).
-enum class SocketFlag : std::uint32_t {
-  None = 0,
-  NonBlock = 1,
-  CloExec = 2,
-};
-
-constexpr SocketFlag operator|(SocketFlag a, SocketFlag b) {
-  return static_cast<SocketFlag>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
-}
-
-/// Creates a socket. Implemented in the library, where the dojio enums are mapped
-/// onto the C API constants and socket(2) is called.
+/// Creates a socket. `flags` is the portable dojio::SocketFlag set (SocketFlag::non_block /
+/// SocketFlag::cloexec); the default is a blocking, close-on-exec free descriptor, like
+/// socket(2). Implemented in the library, where the dojio enums are mapped onto the C API
+/// constants and socket(2) is called.
 Result<FileDescriptor> create_socket(AddressFamily family, SocketType type,
-                                     SocketProtocol protocol = SocketProtocol::Default,
-                                     SocketFlag flags = SocketFlag::None);
+                                     SocketProtocol protocol = SocketProtocol::Default, SocketFlag flags = {});
 
 /// Size of a sockaddr_in on Linux; used as the address storage of the Connect operation.
 inline constexpr std::uint64_t k_sockaddr_in_size = 16;

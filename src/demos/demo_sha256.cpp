@@ -20,7 +20,7 @@
 // parks in the RingEngine loop until a worker releases a buffer.
 //
 // Symlinks encountered during the walk are not hashed: the traversal only reports regular
-// entries and every file open uses O_NOFOLLOW, so a symlink entry is skipped and a
+// entries and every file open uses OpenFlag::no_follow, so a symlink entry is skipped and a
 // last-component symlink substituted by a race fails with ELOOP.
 //
 // Output: one "path checksum" line per successfully hashed file on stdout. Errors and
@@ -463,7 +463,7 @@ void drive_file(dojio::RingEngine& engine, DemoStateValue state, std::uint32_t f
 void open_file(dojio::RingEngine& engine, DemoStateValue state, std::uint32_t file_slot) {
   state->limiter.increment_and_do(engine, [state, file_slot](dojio::RingEngine& ring) {
     const std::string& path = state->file_slots[static_cast<std::size_t>(file_slot)].path;
-    ring.submit(dojio::open_at(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW),
+    ring.submit(dojio::open_at(path, dojio::OpenFlag::read | dojio::OpenFlag::no_follow),
                 [state, file_slot](dojio::RingEngine& open_ring, dojio::OpenAtOp::result opened_file) {
                   DemoStateValue local = state;
                   FileSlot& file = local->file_slots[static_cast<std::size_t>(file_slot)];
@@ -505,7 +505,7 @@ struct TraversalCallback {
       return dojio::OperationAction::Stop;
     }
     const dojio::DirEntry& entry = **result;
-    if (entry.type != dojio::DirEntryType::Regular) {
+    if (entry.type != dojio::FileType::Regular) {
       return dojio::OperationAction::Continue;
     }
     if (local->limiter.value() >= static_cast<std::int64_t>(local->max_in_flight)) {

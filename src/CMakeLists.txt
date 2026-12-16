@@ -130,7 +130,7 @@ configure_file(
 
 dojio_add_library(dojio
     SOURCES "dojio/contracts.cpp" "dojio/ops.cpp" "dojio/result.cpp" "dojio/socket.cpp" "dojio/version.cpp"
-            "dojio/blocking.cpp"
+            "dojio/blocking.cpp" "dojio/io_flags.cpp"
             ${DOJIO_PLATFORM_SOURCES} ${DOJIO_EFFECT_SOURCES}
     HEADERS ${DOJIO_PLATFORM_HEADERS}
     PUBLIC_LIBS Threads::Threads
@@ -154,7 +154,7 @@ dojio_add_test(dojio_unit_tests
             "tests/test_ring_engine.cpp" "tests/test_slot_table.cpp" "tests/test_ops_file.cpp" "tests/test_ops_socket.cpp"
             "tests/test_ops_pipe.cpp" "tests/test_socket.cpp" "tests/test_timer.cpp" "tests/test_version.cpp"
             "tests/test_mkdir_recursive.cpp" "tests/test_udp_sendto_recvfrom.cpp" "tests/test_blocking.cpp"
-            "tests/test_bitset.cpp" "tests/test_flag.cpp"
+            "tests/test_bitset.cpp" "tests/test_flag.cpp" "tests/test_io_flags.cpp"
             # effect/fiber runtime: C ABI helper (compiled as C) + context switch + effects
             "tests/c_compat_helper.c" "tests/test_context.cpp" "tests/test_effect.cpp"
             ${DOJIO_DIR_TEST_SOURCES}

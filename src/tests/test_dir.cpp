@@ -107,7 +107,8 @@ TEST_CASE("opendir and readdir operation objects expose the expected fields") {
   auto op = dojio::opendir(to_pmr("/tmp/some_directory", resource));
   CHECK(op.parent == dojio::FileDescriptor{dojio::k_at_fdcwd});
   CHECK(op.path == "/tmp/some_directory");
-  CHECK((op.flags & O_DIRECTORY) != 0);
+  CHECK((op.flags & dojio::OpenFlag::directory).any());
+  CHECK((op.flags & dojio::OpenFlag::no_cloexec).none());
 
   const dojio::FileDescriptor parent{7};
   auto relative = dojio::opendir(parent, to_pmr("child", resource));
@@ -239,10 +240,10 @@ TEST_CASE("readdir reports the entry types") {
                    REQUIRE(result.has_value());
                    if (const auto& entry = result->item) {
                      if (entry->name == "regular.txt") {
-                       saw_regular = entry->type == dojio::DirEntryType::Regular;
+                       saw_regular = entry->type == dojio::FileType::Regular;
                      }
                      if (entry->name == "a_directory") {
-                       saw_directory = entry->type == dojio::DirEntryType::Directory;
+                       saw_directory = entry->type == dojio::FileType::Directory;
                      }
                      return dojio::OperationAction::Continue;
                    }
@@ -433,7 +434,7 @@ TEST_CASE("readdir interleaves with other operations on the same engine") {
   // a few unrelated operations progress alongside the listing
   std::int32_t opened = 0;
   for (std::int32_t i = 0; i < 3; i++) {
-    engine->submit(dojio::open_at((dir.path() / "file_0.txt").string(), O_RDONLY),
+    engine->submit(dojio::open_at((dir.path() / "file_0.txt").string(), dojio::OpenFlag::read),
                    [&](dojio::RingEngine& ring, dojio::Result<dojio::OpenAtResult> result) {
                      REQUIRE(result.has_value());
                      opened += 1;

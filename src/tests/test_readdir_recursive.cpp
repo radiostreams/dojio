@@ -64,7 +64,7 @@ std::unique_ptr<dojio::RingEngine> make_engine() {
 
 struct Listing {
   std::vector<std::string> paths;
-  std::vector<dojio::DirEntryType> types;
+  std::vector<dojio::FileType> types;
   std::vector<std::string> errors;
   bool saw_done = false;
 };

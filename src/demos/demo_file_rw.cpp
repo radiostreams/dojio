@@ -121,8 +121,8 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
       dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256}), "async: ring engine");
 
   dojio::SharedValue<Counters> counters = dojio::SharedValue<Counters>::make();
-  const auto flags = static_cast<std::int32_t>(O_WRONLY | O_CREAT | O_TRUNC);
-  const auto mode = static_cast<std::uint32_t>(0644);
+  const auto flags = dojio::OpenFlag::write | dojio::OpenFlag::create | dojio::OpenFlag::truncate;
+  const auto mode = dojio::k_default_file_mode;
 
   const auto start = std::chrono::steady_clock::now();
   for (std::int32_t i = 0; i < k_file_count; ++i) {

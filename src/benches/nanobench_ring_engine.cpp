@@ -89,11 +89,12 @@ int main() {
     std::vector<std::int32_t> fds;
     fds.reserve(k_batch);
     for (std::int32_t i = 0; i < k_batch; ++i) {
-      engine->submit(dojio::open_at(path, O_RDONLY, 0), [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
-        if (r.has_value()) {
-          fds.push_back(r->fd.value());
-        }
-      });
+      engine->submit(dojio::open_at(path, dojio::OpenFlag::read),
+                     [&](dojio::RingEngine&, dojio::Result<dojio::OpenAtResult> r) {
+                       if (r.has_value()) {
+                         fds.push_back(r->fd.value());
+                       }
+                     });
     }
     engine->process(dojio::RingEngine::ProcessMode::Batch);
     for (const std::int32_t fd : fds) {

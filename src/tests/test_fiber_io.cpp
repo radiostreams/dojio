@@ -45,7 +45,9 @@ template <typename Fn> auto run_fiber(Fn&& fn) {
 TEST_CASE("fiber file I/O: open_at, pwrite, fsync, pread, fstat, ftruncate, close, mkdir_at, unlink_at") {
   const std::string path = make_tmp_path("file_io");
   run_fiber([&] {
-    auto opened = dojio::effio::open_at(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    auto opened = dojio::effio::open_at(
+        path, dojio::OpenFlag::read | dojio::OpenFlag::write | dojio::OpenFlag::create | dojio::OpenFlag::truncate,
+        dojio::k_default_file_mode);
     REQUIRE(opened.has_value());
     const dojio::FileDescriptor fd = opened->fd;
 
@@ -58,13 +60,13 @@ TEST_CASE("fiber file I/O: open_at, pwrite, fsync, pread, fstat, ftruncate, clos
 
     auto stat = dojio::effio::fstat(fd);
     REQUIRE(stat.has_value());
-    CHECK(stat->st_size == 17);
+    CHECK(stat->size == 17);
 
     auto truncated = dojio::effio::ftruncate(fd, 10);
     CHECK(truncated.has_value());
     auto stat2 = dojio::effio::fstat(fd);
     REQUIRE(stat2.has_value());
-    CHECK(stat2->st_size == 10);
+    CHECK(stat2->size == 10);
 
     auto read_back = dojio::effio::pread(fd, 0, std::vector<std::byte>(10));
     REQUIRE(read_back.has_value());
@@ -76,11 +78,11 @@ TEST_CASE("fiber file I/O: open_at, pwrite, fsync, pread, fstat, ftruncate, clos
 
     // mkdir_at / unlink_at on a temp directory entry
     const std::string dir = make_tmp_path("mkdir");
-    auto made = dojio::effio::mkdir_at(dir, 0755);
+    auto made = dojio::effio::mkdir_at(dir);
     CHECK(made.has_value());
     CHECK(std::filesystem::is_directory(dir));
     const std::string file_in_dir = dir + "/entry.txt";
-    auto opened2 = dojio::effio::open_at(file_in_dir, O_CREAT | O_WRONLY, 0644);
+    auto opened2 = dojio::effio::open_at(file_in_dir, dojio::OpenFlag::write | dojio::OpenFlag::create);
     REQUIRE(opened2.has_value());
     static_cast<void>(dojio::effio::close(opened2->fd));
     auto unlinked = dojio::effio::unlink_at(file_in_dir);
@@ -97,7 +99,7 @@ TEST_CASE("fiber pipe round-trip across two fibers") {
   run_fiber([&] {
     // the fds live in the root body frame (alive while the children run); capturing
     // locals of the Switch::run callback by reference would dangle once it returns
-    auto piped = dojio::effio::pipe(0);
+    auto piped = dojio::effio::pipe();
     REQUIRE(piped.has_value());
     const dojio::FileDescriptor read_fd = piped->fds[0];
     const dojio::FileDescriptor write_fd = piped->fds[1];
@@ -134,7 +136,7 @@ TEST_CASE("fiber TCP loopback echo with std::vector and RegisteredBuffer") {
     // fiber is parked in Switch::wait_children (locals of the Switch::run callback
     // would dangle once it returns)
     auto sock = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
-                                     dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+                                     dojio::SocketFlag::non_block | dojio::SocketFlag::cloexec);
     REQUIRE(sock.has_value());
     const dojio::FileDescriptor lfd = *sock;
     auto bound = dojio::effio::bind(lfd, dojio::Ipv4Endpoint::loopback(0));
@@ -169,7 +171,7 @@ TEST_CASE("fiber TCP loopback echo with std::vector and RegisteredBuffer") {
       sw.fork([&] {
         auto csock =
             dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
-                                 dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+                                 dojio::SocketFlag::non_block | dojio::SocketFlag::cloexec);
         REQUIRE(csock.has_value());
         auto connected = dojio::effio::connect(*csock, dojio::Ipv4Endpoint::loopback(port));
         REQUIRE(connected.has_value());
@@ -199,9 +201,9 @@ TEST_CASE("fiber UDP loopback send_to/recv_from") {
   run_fiber([&] {
     // hoisted to the root body frame so the forked children's captures stay valid
     auto rx = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                   dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+                                   dojio::SocketFlag::non_block | dojio::SocketFlag::cloexec);
     auto tx = dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                   dojio::SocketFlag::NonBlock | dojio::SocketFlag::CloExec);
+                                   dojio::SocketFlag::non_block | dojio::SocketFlag::cloexec);
     REQUIRE(rx.has_value());
     REQUIRE(tx.has_value());
     REQUIRE(dojio::effio::bind(*rx, dojio::Ipv4Endpoint::loopback(0)).has_value());
@@ -302,7 +304,7 @@ TEST_CASE("nested custom effect handler inside effio::run composes with fiber I/
   }
   run_fiber([&] {
     std::vector<std::string> log;
-    auto opened = dojio::effio::open_at(path, O_RDONLY);
+    auto opened = dojio::effio::open_at(path, dojio::OpenFlag::read);
     REQUIRE(opened.has_value());
     // wrap part of the fiber in a custom deep handler: LogEffect is handled
     // locally, while effio::pread delegates to the scheduler's SubmitIoEffect handler
@@ -351,7 +353,7 @@ extern "C" int pipe_read_cb(void* vctx, int step) {
 TEST_CASE("C library callback performing real fiber I/O suspends and resumes inside the C frame") {
   run_fiber([&] {
     // hoisted to the root body frame so the forked children's captures stay valid
-    auto piped = dojio::effio::pipe(0);
+    auto piped = dojio::effio::pipe();
     REQUIRE(piped.has_value());
     PipeReadCtx ctx{.fd = piped->fds[0]};
 

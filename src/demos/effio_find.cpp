@@ -40,17 +40,17 @@ namespace {
 /// Optional filter mirroring find(1)'s -type.
 struct TypeFilter {
   bool set = false;
-  dojio::DirEntryType type = dojio::DirEntryType::Unknown;
+  dojio::FileType type = dojio::FileType::Unknown;
 };
 
 /// Parses a find(1)-style -type letter (f, d, l). Returns false on an unknown letter.
 bool parse_type(std::string_view text, TypeFilter& filter) {
   if (text == "f") {
-    filter = TypeFilter{true, dojio::DirEntryType::Regular};
+    filter = TypeFilter{true, dojio::FileType::Regular};
   } else if (text == "d") {
-    filter = TypeFilter{true, dojio::DirEntryType::Directory};
+    filter = TypeFilter{true, dojio::FileType::Directory};
   } else if (text == "l") {
-    filter = TypeFilter{true, dojio::DirEntryType::Symlink};
+    filter = TypeFilter{true, dojio::FileType::Symlink};
   } else {
     return false;
   }
@@ -64,7 +64,7 @@ std::string basename_of(std::string_view path) { return std::filesystem::path(pa
 /// locally by the filtering/printing handler in main.
 struct EmitEntryEffect {
   std::string path;
-  dojio::DirEntryType type = dojio::DirEntryType::Unknown;
+  dojio::FileType type = dojio::FileType::Unknown;
   using result_type = void;
 };
 
@@ -76,21 +76,21 @@ struct Options {
 };
 
 /// Type of a path on disk (Unknown when stat fails).
-dojio::DirEntryType type_of_path(const std::string& path) {
-  struct stat st {};
+dojio::FileType type_of_path(const std::string& path) {
+  struct stat st{};
   if (::stat(path.c_str(), &st) != 0) {
-    return dojio::DirEntryType::Unknown;
+    return dojio::FileType::Unknown;
   }
   if (S_ISDIR(st.st_mode)) {
-    return dojio::DirEntryType::Directory;
+    return dojio::FileType::Directory;
   }
   if (S_ISREG(st.st_mode)) {
-    return dojio::DirEntryType::Regular;
+    return dojio::FileType::Regular;
   }
   if (S_ISLNK(st.st_mode)) {
-    return dojio::DirEntryType::Symlink;
+    return dojio::FileType::Symlink;
   }
-  return dojio::DirEntryType::Unknown;
+  return dojio::FileType::Unknown;
 }
 
 /// Direct-style recursive traversal of the directory at `dir_path` (which sits at
@@ -118,9 +118,9 @@ void traverse_dir(const std::string& dir_path, std::uint64_t depth, const Option
     const dojio::DirEntry& e = entry->value();
     std::string full_path = dir_path + "/" + std::string(e.name.data(), e.name.size());
     dojio::effio::perform(EmitEntryEffect{full_path, e.type});
-    bool descend = (e.type == dojio::DirEntryType::Directory);
-    if (!descend && opts.follow && e.type == dojio::DirEntryType::Symlink &&
-        type_of_path(full_path) == dojio::DirEntryType::Directory) {
+    bool descend = (e.type == dojio::FileType::Directory);
+    if (!descend && opts.follow && e.type == dojio::FileType::Symlink &&
+        type_of_path(full_path) == dojio::FileType::Directory) {
       descend = true;
     }
     if (descend && depth + 1 < opts.max_depth) {

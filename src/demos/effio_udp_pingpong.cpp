@@ -64,7 +64,7 @@ struct BoundAddress {
 std::int32_t make_udp_socket(dojio::AddressFamily family, bool ipv6, BoundAddress& bound) {
   const std::int32_t fd =
       dojio::result_or_fail(dojio::create_socket(family, dojio::SocketType::Dgram, dojio::SocketProtocol::Udp,
-                                                 dojio::SocketFlag::CloExec),
+                                                 dojio::SocketFlag::cloexec),
                             "socket")
           .value();
   const dojio::FileDescriptor dfd{fd};
