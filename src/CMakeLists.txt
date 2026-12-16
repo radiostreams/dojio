@@ -292,9 +292,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME demo_async_tcp_hello_test COMMAND demo_async_tcp_hello 2 500 42123)
     add_test(NAME demo_async_file_rw_test COMMAND demo_async_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME demo_async_find_test COMMAND demo_async_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
-    # Cap the worker count and the registered chunk pool explicitly: the demo otherwise
-    # sizes both from the detected core count, which asks for hundreds of MiB of pinned
-    # fixed buffers on a many-core CI runner and can fail the pool allocation.
+    # Cap the worker count and the registered chunk pool explicitly: the demos otherwise
+    # size both from the detected core count, which asks for hundreds of MiB of pinned
+    # fixed buffers on a many-core CI runner and can fail the pool allocation (io_uring
+    # charges registered buffers against RLIMIT_MEMLOCK and returns ENOMEM past it).
     add_test(NAME demo_async_sha256_test COMMAND demo_async_sha256 --jobs 2 --pool-size 4 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     # effio copies (distinct port for the effio TCP demo)
     add_test(NAME demo_effio_udp_pingpong_test COMMAND demo_effio_udp_pingpong 200 64)
@@ -302,7 +303,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME demo_effio_file_rw_test COMMAND demo_effio_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME demo_effio_find_test COMMAND demo_effio_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
     add_test(NAME effio_demo_interthread_test COMMAND effio_demo_interthread 2000 100)
-    add_test(NAME demo_effio_sha256_test COMMAND demo_effio_sha256 --jobs 2 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    add_test(NAME demo_effio_sha256_test COMMAND demo_effio_sha256 --jobs 2 --pool-size 4 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 
     # the demos use fixed ports and write large files: keep them from running
     # concurrently with each other or with a parallel `ctest -j`
