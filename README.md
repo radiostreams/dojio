@@ -131,8 +131,8 @@ static_cast<void>(dojio::effio::close(parent->fd));
 ```
 
 The demo programs prefixed with `demo_effio_` (`demo_effio_file_rw`, `demo_effio_find`,
-`demo_effio_tcp_hello`, `demo_effio_udp_pingpong`) show the same API on larger
-workloads, including a custom effect handler composed with fiber I/O. Their
+`demo_effio_tcp_hello`, `demo_effio_udp_pingpong`, `demo_effio_sha256`) show the same API
+on larger workloads, including a custom effect handler composed with fiber I/O. Their
 low-level asynchronous API counterparts are prefixed with `demo_async_`
 (`demo_async_file_rw`, `demo_async_find`, `demo_async_tcp_hello`,
 `demo_async_udp_pingpong`, `demo_async_sha256`).
