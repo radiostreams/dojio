@@ -43,39 +43,49 @@ namespace dojio {
 /// Address family for create_socket. The C constants (AF_*) never appear in the
 /// public API: they are mapped to these values inside the library.
 enum class AddressFamily : std::int32_t {
-  Unix = 0,
-  Inet = 1,
-  Inet6 = 2,
+  Unix = 0,  ///< AF_UNIX
+  Inet = 1,  ///< AF_INET (IPv4)
+  Inet6 = 2, ///< AF_INET6 (IPv6)
 };
 
 /// Socket type for create_socket (mapped to SOCK_STREAM / SOCK_DGRAM / ... in the library).
 enum class SocketType : std::int32_t {
-  Stream = 0,
-  Dgram = 1,
-  SeqPacket = 2,
-  Raw = 3,
+  Stream = 0,    ///< SOCK_STREAM (e.g. TCP)
+  Dgram = 1,     ///< SOCK_DGRAM (e.g. UDP)
+  SeqPacket = 2, ///< SOCK_SEQPACKET
+  Raw = 3,       ///< SOCK_RAW
 };
 
 /// Socket protocol for create_socket (mapped to IPPROTO_* in the library).
 enum class SocketProtocol : std::int32_t {
-  Default = 0,
-  Tcp = 1,
-  Udp = 2,
+  Default = 0, ///< let the type pick the protocol (IPPROTO_IP / TCP for streams, UDP for datagrams)
+  Tcp = 1,     ///< IPPROTO_TCP
+  Udp = 2,     ///< IPPROTO_UDP
 };
 
 /// Extra flags for create_socket (mapped to SOCK_NONBLOCK / SOCK_CLOEXEC in the library).
 enum class SocketFlag : std::uint32_t {
-  None = 0,
-  NonBlock = 1,
-  CloExec = 2,
+  None = 0,     ///< no extra flag
+  NonBlock = 1, ///< SOCK_NONBLOCK: the socket never blocks the caller
+  CloExec = 2,  ///< SOCK_CLOEXEC: the descriptor is closed on exec
 };
 
+/// Bitwise OR of two socket flags, combinable as SocketFlag::NonBlock | SocketFlag::CloExec.
+/// @param a first flag
+/// @param b second flag
+/// @return the union of both flag bits
 constexpr SocketFlag operator|(SocketFlag a, SocketFlag b) {
   return static_cast<SocketFlag>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
 }
 
 /// Creates a socket. Implemented in the library, where the dojio enums are mapped
 /// onto the C API constants and socket(2) is called.
+///
+/// @param family address family (Unix / Inet / Inet6)
+/// @param type socket type (Stream / Dgram / ...)
+/// @param protocol protocol, or Default to let the type choose
+/// @param flags extra flags, combinable with operator|
+/// @return the new descriptor, or the negated errno (IoError) on failure
 Result<FileDescriptor> create_socket(AddressFamily family, SocketType type,
                                      SocketProtocol protocol = SocketProtocol::Default,
                                      SocketFlag flags = SocketFlag::None);
@@ -87,13 +97,20 @@ inline constexpr std::uint64_t k_sockaddr_in6_size = 28;
 
 /// An IPv4 endpoint: address and port in host byte order.
 struct Ipv4Endpoint {
+  /// IPv4 address in host byte order (e.g. 0x7F000001 for 127.0.0.1).
   std::uint32_t address = 0;
+  /// Port in host byte order.
   std::uint16_t port = 0;
 
   /// 127.0.0.1:port
+  /// @param port port in host byte order
+  /// @return the loopback endpoint 127.0.0.1:port
   static constexpr Ipv4Endpoint loopback(std::uint16_t port) { return Ipv4Endpoint{0x7F000001u, port}; }
 
   /// Parses a dotted-quad IPv4 address (e.g. "127.0.0.1") with a port, both in host byte order.
+  /// @param ip dotted-quad IPv4 string, e.g. "127.0.0.1"
+  /// @param port port in host byte order
+  /// @return the parsed endpoint, or IoError{-EINVAL} when ip is not a valid IPv4 address
   static Result<Ipv4Endpoint> parse(std::string_view ip, std::uint16_t port);
 
   /// Endpoints are value types: member-wise ordering, which also makes std::variant
@@ -104,10 +121,14 @@ struct Ipv4Endpoint {
 /// An IPv6 endpoint: the 16 address bytes (as produced by inet_pton, i.e. network
 /// order) and the port in host byte order.
 struct Ipv6Endpoint {
+  /// The 16 address bytes as produced by inet_pton (network byte order).
   std::array<std::uint8_t, 16> address{};
+  /// Port in host byte order.
   std::uint16_t port = 0;
 
   /// [::1]:port
+  /// @param port port in host byte order
+  /// @return the IPv6 loopback endpoint [::1]:port
   static constexpr Ipv6Endpoint loopback(std::uint16_t port) {
     Ipv6Endpoint ep{};
     ep.address[15] = 1;
@@ -116,6 +137,9 @@ struct Ipv6Endpoint {
   }
 
   /// Parses an IPv6 address (e.g. "::1") with a port in host byte order.
+  /// @param ip IPv6 string, e.g. "::1" or "2001:db8::1"
+  /// @param port port in host byte order
+  /// @return the parsed endpoint, or IoError{-EINVAL} when ip is not a valid IPv6 address
   static Result<Ipv6Endpoint> parse(std::string_view ip, std::uint16_t port);
 
   /// Endpoints are value types: member-wise ordering, which also makes std::variant

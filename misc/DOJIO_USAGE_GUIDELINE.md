@@ -32,7 +32,7 @@
 *Reason*: Engine APIs, including submit are not thread safe and you will crash or trigger race conditions
 
 *Solution*: 
-- Use `Channel` for communicating between `Engine` with values inside or `std::variant` of values
+- Use `MailBox` / `MultiMailBox` for communicating between threads or `Engine` instances with values inside or `std::variant` of values
 
 *Consequences if not respected*: Crash, memory corruptions, deadlock
 
@@ -58,7 +58,7 @@
 
 *Solution*:
 - Move ownership of per-fiber state (buffers, handles, `BoxPtr`) directly into each `sw.fork(...)` lambda by value / move capture.
-- When multiple child fibers must share state (counters, `Promise`, `Channel`, `Mutex`), declare that state in the **enclosing scope outside** `Switch::run(...)` so it stays alive until `Switch::run(...)` returns (after all children have finished).
+- When multiple child fibers must share state (counters, `Promise`, `Mutex`, `MailBox`), declare that state in the **enclosing scope outside** `Switch::run(...)` so it stays alive until `Switch::run(...)` returns (after all children have finished).
 
 *Consequences if not respected*: Stack-use-after-return, dangling references, and memory corruption (immediately flagged by ASan).
 

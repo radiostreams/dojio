@@ -1,4 +1,9 @@
-// Single-threaded TCP hello-world server with N multi-threaded clients, effio edition.
+// demo_effio_tcp_hello: single-threaded TCP hello-world server with N multi-threaded
+// clients, effio edition.
+//
+// Demonstrates: the same share-nothing multi-engine TCP design as
+// demo_async_tcp_hello, but with the server written as plain recv -> send while loops
+// inside fibers (structured concurrency via Switch) instead of nested callbacks.
 //
 // One server thread owns a dojio::RingEngine, a single listening socket on
 // 127.0.0.1:<base_port> and a dojio::RegisteredMemoryPool of fixed buffers; inside
@@ -77,6 +82,16 @@ double thread_cpu_seconds() {
 void enable_nodelay(std::int32_t fd) {
   const std::int32_t one = 1;
   ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+/// Borrows a pool buffer and pre-fills it with `batch` copies of `message`.
+[[nodiscard]] dojio::RegisteredBuffer make_batch_buffer(dojio::RegisteredMemoryPool& pool, std::int32_t batch,
+                                                        std::string_view message, std::string_view context) {
+  dojio::RegisteredBuffer buffer = dojio::result_or_fail(pool.borrow(), context);
+  for (std::int32_t i = 0; i < batch; ++i) {
+    buffer.append(message);
+  }
+  return buffer;
 }
 
 } // namespace
@@ -184,10 +199,7 @@ int main(int argc, char** argv) {
               // pre-filled send buffer
               for (std::int32_t w = 0; w < window; ++w) {
                 auto recv_buf = dojio::result_or_fail(pool.borrow(), "server: borrow");
-                auto send_buf = dojio::result_or_fail(pool.borrow(), "server: borrow");
-                for (std::int32_t j = 0; j < batch; ++j) {
-                  send_buf.append(k_reply);
-                }
+                auto send_buf = make_batch_buffer(pool, batch, k_reply, "server: borrow");
                 sw.fork(
                     [&, conn_fd = acc->fd, recv_buf = std::move(recv_buf), send_buf = std::move(send_buf)]() mutable {
                       while (true) {
@@ -242,11 +254,9 @@ int main(int argc, char** argv) {
             dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
               const std::int32_t start_chains = std::min(window, counters.total_batches);
               for (std::int32_t c = 0; c < start_chains; ++c) {
-                auto send_buf = dojio::result_or_fail(pool.borrow(), fmt::format("client {}: borrow", i));
-                auto recv_buf = dojio::result_or_fail(pool.borrow(), fmt::format("client {}: borrow", i));
-                for (std::int32_t j = 0; j < batch; ++j) {
-                  send_buf.append(k_request);
-                }
+                const std::string borrow_context = fmt::format("client {}: borrow", i);
+                auto send_buf = make_batch_buffer(pool, batch, k_request, borrow_context);
+                auto recv_buf = dojio::result_or_fail(pool.borrow(), borrow_context);
                 sw.fork([&, conn_fd = dojio::FileDescriptor{fd}, send_buf = std::move(send_buf),
                          recv_buf = std::move(recv_buf)]() mutable {
                   while (counters.sent < counters.total_batches && counters.count < messages) {
@@ -286,28 +296,17 @@ int main(int argc, char** argv) {
   double wall = 0.0;
   for (std::int32_t i = 0; i < num_clients; ++i) {
     total_msgs += client_msgs[static_cast<std::size_t>(i)];
-    if (client_seconds[static_cast<std::size_t>(i)] > wall) {
-      wall = client_seconds[static_cast<std::size_t>(i)];
-    }
-    fmt::print("  client {}: {} round trips in {:.3f} s ({:.0f} rt/s, avg latency {:.2f} us)\n", i,
-               client_msgs[static_cast<std::size_t>(i)], client_seconds[static_cast<std::size_t>(i)],
-               static_cast<double>(client_msgs[static_cast<std::size_t>(i)]) /
-                   client_seconds[static_cast<std::size_t>(i)],
-               client_seconds[static_cast<std::size_t>(i)] * 1e6 /
-                   static_cast<double>(client_msgs[static_cast<std::size_t>(i)]));
+    wall = std::max(wall, client_seconds[static_cast<std::size_t>(i)]);
   }
   const double cpu = server_cpu.load();
   const double rt_per_s = wall > 0.0 ? static_cast<double>(total_msgs) / wall : 0.0;
   const double bytes_per_rt = static_cast<double>(k_request.size() + k_reply.size());
-  fmt::print("dojio effio TCP hello-world: 1 server thread + {} client threads x {} messages\n", num_clients, messages);
-  fmt::print("  sqpoll {} entries {} window {} batch {} ({} B buffers)\n", sqpoll ? "on" : "off", entries, window,
-             batch, batch_bytes);
-  fmt::print("  total round trips: {} in {:.3f} s\n", total_msgs, wall);
-  fmt::print("  throughput: {:.0f} round trips/s ({:.2f} MiB/s payload)\n", rt_per_s,
-             rt_per_s * bytes_per_rt / (1024.0 * 1024.0));
-  fmt::print("  avg round-trip latency: {:.2f} us\n", wall * 1e6 / static_cast<double>(total_msgs));
-  fmt::print("  server thread CPU: {:.3f} s ({:.2f} core busy during the run)\n", cpu, wall > 0.0 ? cpu / wall : 0.0);
-  fmt::print("  server throughput per server-CPU second: {:.0f} round trips/s\n",
-             cpu > 0.0 ? static_cast<double>(total_msgs) / cpu : 0.0);
+  fmt::print("dojio effio TCP hello-world: 1 server thread + {} client threads x {} messages, sqpoll {} entries {} "
+             "window {} batch {} ({} B buffers)\n",
+             num_clients, messages, sqpoll ? "on" : "off", entries, window, batch, batch_bytes);
+  fmt::print("  {} round trips in {:.3f} s | {:.0f} round trips/s ({:.2f} MiB/s) | avg rtt {:.2f} us\n", total_msgs,
+             wall, rt_per_s, rt_per_s * bytes_per_rt / (1024.0 * 1024.0), wall * 1e6 / static_cast<double>(total_msgs));
+  fmt::print("  server CPU {:.3f} s ({:.2f} core) | {:.0f} round trips/s per server-CPU second\n", cpu,
+             wall > 0.0 ? cpu / wall : 0.0, cpu > 0.0 ? static_cast<double>(total_msgs) / cpu : 0.0);
   return 0;
 }

@@ -1,6 +1,9 @@
-// demo_find, effio edition: a recursive directory listing driven by a
-// dojio::effio::FiberScheduler. Each directory is listed with
-// dojio::effio::opendir_generator and consumed as a normal single-pass range-for.
+// demo_effio_find: a recursive directory listing driven by a
+// dojio::effio::FiberScheduler — the effio (direct-style) edition of demo_async_find.
+//
+// Demonstrates: opendir_generator, the pull-based Generator built on algebraic effect
+// handlers — each directory is listed with a lazy generator consumed as a normal
+// single-pass range-for, so the recursive walk reads like synchronous code.
 //
 // Lists every entry under a root directory, depth-first and in order, like find(1).
 //

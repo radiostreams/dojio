@@ -220,6 +220,9 @@ ConnectOp connect(FileDescriptor fd, Ipv6Endpoint endpoint) {
 
 namespace detail {
 
+/// Fills the sockaddr_storage of a MsgScratch (and msg_namelen) from an IpEndpoint,
+/// in the network byte order the kernel expects. The C sockaddr types only appear at
+/// this boundary; the copy is bounded by a static_assert on sizeof(sockaddr_in[6]).
 void fill_sockaddr(MsgScratch& msg, const IpEndpoint& endpoint) {
   if (std::holds_alternative<Ipv4Endpoint>(endpoint)) {
     const Ipv4Endpoint& ep = std::get<Ipv4Endpoint>(endpoint);

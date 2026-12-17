@@ -1,4 +1,9 @@
-// Single-threaded TCP hello-world server with N multi-threaded clients.
+// demo_async_tcp_hello: single-threaded TCP hello-world server with N multi-threaded
+// clients, callback edition.
+//
+// Demonstrates: a share-nothing multi-engine design — one RingEngine per OS thread —
+// with io_uring fixed buffers (RegisteredMemoryPool) for zero-allocation I/O on the
+// hot path, and batched send/recv to amortize the per-operation cost.
 //
 // One server thread owns a dojio::RingEngine, a single listening socket on
 // 127.0.0.1:<base_port> and a dojio::RegisteredMemoryPool of fixed buffers; it
@@ -20,7 +25,7 @@
 // buffer memory is allocated on the I/O path and the layout is stable for the whole
 // run. Only the counters are shared, kept in a dojio::SharedValue.
 //
-// usage: demo_tcp_hello [options]  (see --help; positional clients/messages/port are accepted)
+// usage: demo_async_tcp_hello [options]  (see --help; positional clients/messages/port are accepted)
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -220,7 +225,8 @@ void client_recv(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::int32_t
 } // namespace
 
 int main(int argc, char** argv) {
-  cxxopts::Options options("demo_tcp_hello", "Single-threaded TCP hello-world server with N multi-threaded clients.");
+  cxxopts::Options options("demo_async_tcp_hello",
+                           "Single-threaded TCP hello-world server with N multi-threaded clients.");
   // clang-format off
   options.add_options()
       ("c,clients", "Number of client threads", cxxopts::value<std::int32_t>()->default_value("4"), "N")

@@ -46,6 +46,7 @@
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/error.hpp>
+#include <dojio/memory_pool.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/slot_table.hpp>
@@ -90,7 +91,7 @@ struct RingEngineOptions {
 /// NOT THREAD SAFE: a RingEngine, and every object it hands out (operation ids, buffers
 /// borrowed from a pool created on it), must be used from a single thread. For
 /// multi-threaded share-nothing designs, create one RingEngine per thread (see the
-/// demo_tcp_hello demo).
+/// demo_async_tcp_hello demo).
 ///
 /// Usage: auto engine = RingEngine::create(RingEngineOptions{...}); check the returned
 /// tl::expected, then submit() registers an operation straight onto the underlying
@@ -121,7 +122,11 @@ public:
   /// Returns a DojioError (opcode + message) when the underlying io_uring ring
   /// cannot be created (io_uring_setup(2) or ring mmap failure) instead of
   /// throwing.
+  /// @param options ring setup options (entries, SQPOLL, poll time)
+  /// @return a heap-allocated engine on success, or a DojioError on failure
   static tl::expected<std::unique_ptr<RingEngine>, DojioError> create(RingEngineOptions options = RingEngineOptions{});
+  /// Destroys the engine: cancels in-flight kernel operations (the ring fd is closed
+  /// first), then frees every pending action and its buffer.
   ~RingEngine();
 
   RingEngine(const RingEngine&) = delete;
@@ -135,6 +140,11 @@ public:
   /// callback(RingEngine& engine, result): a reference to the underlying ring first,
   /// then the operation result (a tl::expected carrying the operation result_value or
   /// an ErrorCode).
+  /// @tparam Op the OperationType being submitted
+  /// @tparam Callback invocable as callback(RingEngine&, Op::result)
+  /// @param op the operation to submit (moved in; its buffer travels with it)
+  /// @param callback completion handler invoked as callback(engine, result)
+  /// @return the OperationId of the submitted operation
   template <OperationType Op, typename Callback> OperationId submit(Op op, Callback callback) {
     static_assert(std::is_invocable_v<Callback&, RingEngine&, typename std::remove_cvref_t<Op>::result>,
                   "callback must be invocable as callback(RingEngine&, Op::result)");
@@ -143,6 +153,10 @@ public:
 
   /// Arms a timer: the action completes successfully once the duration has elapsed.
   /// The callback is invoked as callback(RingEngine&, Result<TimeoutResult>).
+  /// @tparam Callback invocable as callback(RingEngine&, Result<TimeoutResult>)
+  /// @param timer the timer to arm; precondition: a non-negative duration
+  /// @param callback completion handler invoked once the duration elapsed
+  /// @return the OperationId of the armed timer
   template <typename Callback> OperationId submit(Timer timer, Callback callback) {
     static_assert(std::is_invocable_v<Callback&, RingEngine&, TimeoutOp::result>,
                   "callback must be invocable as callback(RingEngine&, Result<TimeoutResult>)");
@@ -162,6 +176,11 @@ public:
   /// not make this header depend on <dojio/mailbox.hpp> (which itself depends on the
   /// RingEngine for its continuations). Registration must be requested from the thread
   /// that owns this engine.
+  /// @tparam MailBoxType a mailbox type exposing register_with_engine(RingEngine&, Callback&&)
+  /// @tparam Callback invocable as callback(RingEngine&, Result<T>) for the mailbox items
+  /// @param mailbox the mailbox to register
+  /// @param callback handler for each dequeued item
+  /// @return whatever mailbox.register_with_engine returns (the sender handle)
   template <typename MailBoxType, typename Callback>
   [[nodiscard]] decltype(auto) register_mailbox(MailBoxType& mailbox, Callback&& callback) {
     return mailbox.register_with_engine(*this, std::forward<Callback>(callback));
@@ -169,10 +188,16 @@ public:
 
   /// Cancels a pending operation. The operation completes with the Cancelled error
   /// code (counted as a failure). Returns false when the id is unknown.
+  /// @param id the OperationId returned by submit()
+  /// @return true when the operation was found and cancelled, false for an unknown/stale id
   bool cancel(OperationId id);
 
   /// Submits an opendir operation (defined in <dojio/dir.hpp>). Completes with a
   /// DirHandle owning the directory descriptor, or an ErrorCode.
+  /// @tparam Callback invocable as callback(RingEngine&, Result<OpenDirResult>)
+  /// @param op the opendir operation to submit
+  /// @param callback completion handler receiving the DirHandle or an ErrorCode
+  /// @return the OperationId of the submitted operation
   template <typename Callback> OperationId submit(OpenDirOp op, Callback callback);
 
   /// Submits a readdir operation (defined in <dojio/dir.hpp>). Multi-produce: the
@@ -181,10 +206,17 @@ public:
   /// the operation, until the directory is exhausted. Interrupting the callback (Stop,
   /// or moving the handle out of the result) pauses the listing on the current entry;
   /// resubmitting readdir with the moved handle re-delivers that entry.
+  /// @tparam Callback invocable as callback(RingEngine&, Result<ReaddirEntry>) and returning OperationAction
+  /// @param op the readdir operation to submit
+  /// @param callback invoked once per directory entry; returns the OperationAction for the next step
+  /// @return the OperationId of the submitted operation
   template <typename Callback> OperationId submit(ReadDirOp op, Callback callback);
 
   /// Processes operations according to mode, dispatching at most max_tasks
   /// completion callbacks, and returns the number of callbacks dispatched.
+  /// @param mode how process() behaves (Batch, Forever, NonBlocking, WaitOnce)
+  /// @param max_tasks maximum number of completion callbacks to dispatch
+  /// @return the number of callbacks actually dispatched
   std::uint64_t process(ProcessMode mode, std::uint64_t max_tasks = std::numeric_limits<std::uint64_t>::max());
 
   /// Non-blocking convenience for fiber / event-loop schedulers: equivalent to
@@ -192,40 +224,61 @@ public:
   /// callbacks (inline + ring).
   ///
   /// A scheduler can yield or park the fiber when the returned count is zero.
+  /// @param max_tasks maximum number of completion callbacks to dispatch
+  /// @return the number of callbacks actually dispatched
   std::uint64_t poll(std::uint64_t max_tasks = std::numeric_limits<std::uint64_t>::max());
 
   /// Interrupts a process(ProcessMode::Forever) loop; checked between batches.
   void request_stop() { stop_requested_ = true; }
 
   /// Number of operations in the given state. Cancellation counts as a failure.
+  /// @param state which operation state to count
+  /// @return the number of operations currently in that state
   [[nodiscard]] std::uint64_t count_operations(OperationState state) const;
 
   /// File descriptor of the underlying io_uring instance.
+  /// @return the io_uring ring fd
   [[nodiscard]] std::int32_t ring_fd() const;
 
   /// True when the underlying ring exposes the given io_uring opcode, as reported
   /// by IORING_REGISTER_PROBE. False when the probe could not be run or the opcode
   /// is unavailable.
+  /// @param op the io_uring opcode to test
+  /// @return true when the kernel supports op
   [[nodiscard]] bool supports_op(IoOp op) const noexcept;
 
   /// The opcodes of the syscall-backed operations (bind/listen, ftruncate, pipe)
   /// the underlying ring exposes; the matching operations stay inline otherwise.
+  /// @return the probed opcode capability set
   [[nodiscard]] OpCapabilities capabilities() const noexcept;
 
   /// True when the underlying ring was created with IORING_SETUP_SQPOLL.
+  /// @return true when SQPOLL is enabled
   [[nodiscard]] bool sqpoll_enabled() const;
 
   /// The SQPOLL kernel thread polling time actually set on the ring
   /// (io_uring_params.sq_thread_idle); zero when SQPOLL is disabled.
+  /// @return the SQPOLL idle poll time
   [[nodiscard]] std::chrono::milliseconds sqpoll_poll_time() const;
 
   /// The underlying io_uring ring (e.g. to create a RegisteredMemoryPool on this
   /// engine).
+  /// @return a reference to the pimpl ring wrapper
   [[nodiscard]] detail::IoUring& ring() { return *ring_; }
 
 private:
   explicit RingEngine(std::unique_ptr<detail::IoUring> ring, std::uint32_t entries);
 
+  /// Shared submit path: reserves the OperationId, allocates the Action in the action
+  /// pool, registers it in pending_ (before touching the ring, so an SQPOLL kernel
+  /// thread always sees a live action) and enqueues it. Releases the slot if the
+  /// allocation / construction throws.
+  /// @tparam Op the OperationType being submitted
+  /// @tparam Callback the completion callback type
+  /// @param op the operation to submit
+  /// @param callback the completion handler
+  /// @param timer true when the action is a timer (its ETIME completion is success)
+  /// @return the OperationId of the submitted operation
   template <OperationType Op, typename Callback> OperationId do_submit(Op op, Callback callback, bool timer) {
     using ActionType = Action<Op, Callback>;
     static_assert(sizeof(ActionType) <= max_size_action,
@@ -264,6 +317,10 @@ private:
   /// enqueues it. Used by the operations whose action is not the generic
   /// Action<Op, Callback> (currently the directory actions). The action is
   /// constructed as ActionType(id, std::forward<Args>(args)...).
+  /// @tparam ActionType the concrete Action type to allocate
+  /// @tparam Args constructor argument types forwarded after the OperationId
+  /// @param args arguments forwarded to the ActionType constructor
+  /// @return the OperationId of the emplaced action
   template <typename ActionType, typename... Args> OperationId emplace_action(Args&&... args) {
     static_assert(sizeof(ActionType) <= max_size_action,
                   "Action exceeds max_size_action: shrink the callback / buffer or raise max_size_action");
@@ -312,7 +369,7 @@ private:
   // allocation size follows the concrete Action type). Declared first so it is
   // destroyed last: the BoxPtrs held by pending_ / waiting_hook_ deallocate into
   // it while the engine is torn down.
-  std::pmr::unsynchronized_pool_resource action_pool_;
+  UnsynchronizedPoolResource action_pool_;
   // opcodes the ring exposes, probed once at construction and passed to every
   // Action so compute_inline() stays a pure function of the operation
   OpCapabilities capabilities_{};
@@ -343,6 +400,16 @@ private:
 
 #if defined(__linux__)
 
+/// Submits the eventfd read that wakes a parked borrow_with_continuation() waiter: on
+/// completion, tries to borrow a chunk (inline, under the waiter bookkeeping), and on
+/// success invokes callback with the buffer; otherwise re-registers and re-parks.
+/// A failed / cancelled read abandons the guard and reports the error to the callback.
+/// @tparam Callback invocable as callback(RingEngine&, Result<RegisteredBuffer>)
+/// @param engine the ring the eventfd read runs on
+/// @param event_fd the eventfd whose read wakes the waiter
+/// @param guard RAII guard owning the waiter registration
+/// @param callback invoked with the borrowed buffer, an error, or after cancellation
+/// @return the OperationId of the submitted eventfd read
 template <typename Callback>
 OperationId RegisteredMemoryPool::submit_borrow_waiter(RingEngine& engine, std::int32_t event_fd, WaiterGuard guard,
                                                        Callback callback) {
@@ -377,6 +444,10 @@ OperationId RegisteredMemoryPool::submit_borrow_waiter(RingEngine& engine, std::
       });
 }
 
+/// @tparam Callback invocable as callback(RingEngine&, Result<RegisteredBuffer>)
+/// @param engine the ring used to park the waiter when the pool is empty
+/// @param callback invoked exactly once with the buffer, an error, or Cancelled
+/// @return k_invalid_operation_id when the callback ran inline, else the OperationId of the parked waiter
 template <typename Callback>
 OperationId RegisteredMemoryPool::borrow_with_continuation(RingEngine& engine, Callback&& callback) {
   using CallbackType = std::remove_cvref_t<Callback>;

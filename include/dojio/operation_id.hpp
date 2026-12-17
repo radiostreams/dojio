@@ -37,8 +37,10 @@ namespace dojio {
 ///
 /// Returned by RingEngine::submit and accepted by RingEngine::cancel.
 struct OperationId {
+  /// Raw packed identifier: 44-bit slot index + 20-bit generation (see detail::SlotTable).
   std::uint64_t value = 0;
 
+  /// Value equality on the packed identifier.
   constexpr bool operator==(const OperationId& other) const = default;
 };
 

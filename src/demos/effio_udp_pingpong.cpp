@@ -1,4 +1,10 @@
-// UDP ping-pong demo, effio edition: two UDP sockets on 127.0.0.1 exchange datagrams
+// demo_effio_udp_pingpong: UDP ping-pong through a single FiberScheduler, effio edition.
+//
+// Demonstrates: datagram ping-pong written as plain while loops inside fibers —
+// window echo fibers running recv -> send while window ping fibers run
+// stamp -> send -> recv — with structured cancellation of the idle fibers at the end.
+//
+// Two UDP sockets on 127.0.0.1 exchange datagrams
 // through a single dojio::effio::FiberScheduler. Each datagram goes client -> server
 // -> client; the demo reports the round-trip latency distribution.
 //
@@ -231,15 +237,14 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const double avg = static_cast<double>(std::accumulate(latencies_ns.begin(), latencies_ns.end(), std::int64_t{0})) /
                      static_cast<double>(lat_count);
 
-  fmt::print("dojio effio UDP ping-pong: {} round trips, payload {} bytes, window {} (sqpoll {})\n", counters.completed,
-             payload_size, window, sqpoll ? "on" : "off");
-  fmt::print("  round-trip latency (us): min {:.3f}  avg {:.3f}  p50 {:.3f}  p99 {:.3f}  max {:.3f}\n",
-             static_cast<double>(min) / 1e3, avg / 1e3, static_cast<double>(p50) / 1e3, static_cast<double>(p99) / 1e3,
-             static_cast<double>(max) / 1e3);
   const double wall_s = static_cast<double>(elapsed) / 1e9;
-  fmt::print("  wall time: {:.3f} s, throughput: {:.0f} round trips/s ({:.2f} MiB/s payload)\n", wall_s,
-             static_cast<double>(counters.completed) / wall_s,
-             static_cast<double>(counters.completed) / wall_s * (2.0 * static_cast<double>(payload_size)) /
-                 (1024.0 * 1024.0));
+  const double round_trips_per_second = static_cast<double>(counters.completed) / wall_s;
+  fmt::print("dojio effio UDP ping-pong: {} round trips, {} B payload, window {}, sqpoll {}\n", counters.completed,
+             payload_size, window, sqpoll ? "on" : "off");
+  fmt::print("  rtt us: min {:.3f} | avg {:.3f} | p50 {:.3f} | p99 {:.3f} | max {:.3f} | {:.0f} round trips/s "
+             "({:.2f} MiB/s) in {:.3f} s\n",
+             static_cast<double>(min) / 1e3, avg / 1e3, static_cast<double>(p50) / 1e3, static_cast<double>(p99) / 1e3,
+             static_cast<double>(max) / 1e3, round_trips_per_second,
+             round_trips_per_second * (2.0 * static_cast<double>(payload_size)) / (1024.0 * 1024.0), wall_s);
   return 0;
 }

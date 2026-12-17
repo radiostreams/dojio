@@ -292,6 +292,12 @@ Result<DirHandle> opendir_internal(FileDescriptor parent, std::pmr::string path)
   return DirHandle{FileDescriptor{fd}};
 }
 
+/// Blocking readdir step: drains the pending bulk of the handle entry by entry
+/// (filtering "." / ".." unless requested), fetching a fresh getdents64(2) bulk only
+/// when the current one is exhausted. Returns the next entry, an entry with a
+/// std::nullopt item at end of directory (and on every later call), or the mapped
+/// I/O code — including -EIO when a malformed record stalls the parse, so a corrupt
+/// bulk cannot loop forever.
 Result<ReaddirEntry> readdir_internal(DirHandle& handle, ReaddirOptions options, std::pmr::memory_resource* resource) {
   enforce_precondition(options.bulk_size > 0);
   for (;;) {

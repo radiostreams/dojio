@@ -713,3 +713,80 @@ TEST_CASE("a burst of pushes wakes several armed ring receivers") {
   REQUIRE(poll_until(*engine, [&delivered] { return delivered.load() == k_waiters; }, std::chrono::seconds{5}));
   ends.sender.close();
 }
+
+TEST_CASE("MultiMailBox dequeue and bounded enqueue suspend effio fibers") {
+  QueueEnds ends = make_queue(1);
+
+  auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&] {
+    std::vector<std::uint64_t> received;
+    bool sender_ran = false;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        for (std::int32_t index = 0; index < 2; ++index) {
+          ItemResult item = ends.receiver.dequeue();
+          if (item.has_value()) {
+            received.push_back(*item);
+          }
+        }
+      });
+      sw.fork([&] {
+        sender_ran = true;
+        CHECK(ends.sender.try_enqueue(std::uint64_t{1}).value());
+        CHECK(ends.sender.enqueue(std::uint64_t{2}).has_value());
+      });
+    });
+    return sender_ran && received.size() == 2 && received[0] == 1 && received[1] == 2;
+  });
+  REQUIRE(result.has_value());
+  CHECK(*result);
+}
+
+TEST_CASE("MultiMailBox close wakes an effio fiber blocked in dequeue") {
+  QueueEnds ends = make_queue(4);
+
+  auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&] {
+    bool closed = false;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        ItemResult item = ends.receiver.dequeue();
+        closed = !item.has_value() && item.error() == dojio::QueueError::Closed;
+      });
+      sw.fork([&] {
+        dojio::effio::yield();
+        ends.sender.close();
+      });
+    });
+    return closed;
+  });
+  REQUIRE(result.has_value());
+  CHECK(*result);
+}
+
+TEST_CASE("effio::register_mailbox splits a MultiMailBox into sender and fiber receiver") {
+  auto [sender, receiver] = dojio::effio::register_mailbox(dojio::make_multi_mailbox<std::uint64_t>());
+
+  auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&] {
+    bool sibling_ran = false;
+    std::uint64_t received = 0;
+    dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+      sw.fork([&] {
+        for (std::int32_t index = 0; index < 2; ++index) {
+          auto item = receiver.dequeue();
+          if (item.has_value()) {
+            received += *item;
+          }
+        }
+      });
+      sw.fork([&] {
+        sibling_ran = true;
+        dojio::effio::yield();
+        static_cast<void>(sender.try_enqueue(std::uint64_t{456}));
+        dojio::effio::yield();
+        static_cast<void>(sender.try_enqueue(std::uint64_t{456}));
+      });
+    });
+    return sibling_ran && received == 912;
+  });
+  REQUIRE(result.has_value());
+  CHECK(*result);
+}

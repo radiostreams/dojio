@@ -89,6 +89,13 @@ void* map_ring(std::int32_t fd, std::uint64_t size, std::uint64_t offset) {
 
 } // namespace
 
+/// Creates an io_uring instance with the given entries / setup flags (e.g.
+/// IORING_SETUP_SQPOLL) / SQPOLL idle time and mmaps its rings. Returns a DojioError
+/// (opcode + message) when io_uring_setup(2) or the ring mmap fails.
+/// @param entries number of SQ/CQ entries (precondition: > 0 and <= k_max_entries)
+/// @param setup_flags io_uring_setup(2) flags
+/// @param sq_thread_idle_ms SQPOLL kernel thread idle time in ms (used with SQPOLL)
+/// @return the ring wrapper, or a DojioError on failure
 tl::expected<std::unique_ptr<IoUring>, DojioError> IoUring::create(std::uint32_t entries, std::uint32_t setup_flags,
                                                                    std::uint32_t sq_thread_idle_ms) {
   enforce_precondition(entries > 0);
@@ -101,6 +108,14 @@ tl::expected<std::unique_ptr<IoUring>, DojioError> IoUring::create(std::uint32_t
   return ring;
 }
 
+/// Runs io_uring_setup(2) and mmaps the SQ ring, CQ ring and SQE array into this
+/// wrapper. On failure every mapping already made is released by ~IoUring() and a
+/// DojioError with the captured errno is returned. The SQ/CQ head/tail are read
+/// through atomic_ref because with SQPOLL the kernel thread mutates them concurrently.
+/// @param entries number of SQ/CQ entries
+/// @param setup_flags io_uring_setup(2) flags
+/// @param sq_thread_idle_ms SQPOLL kernel thread idle time in ms
+/// @return void on success, or a DojioError on failure
 tl::expected<void, DojioError> IoUring::setup(std::uint32_t entries, std::uint32_t setup_flags,
                                               std::uint32_t sq_thread_idle_ms) {
   params_.flags = setup_flags;
@@ -194,6 +209,10 @@ bool IoUring::cq_overflow() const noexcept {
   return (std::atomic_ref<std::uint32_t>(*sq_flags_).load(std::memory_order_acquire) & IORING_SQ_CQ_OVERFLOW) != 0;
 }
 
+/// Destroys the ring: wakes the SQPOLL kernel thread so it observes the shutdown,
+/// munmaps the SQE array and the SQ/CQ rings, and closes the ring fd. Closing the fd
+/// first thing in ~RingEngine (the pimpl is declared last) is what cancels the in-flight
+/// kernel operations before the actions and their buffers are freed.
 IoUring::~IoUring() {
   if (fd_ >= 0 && sqpoll()) {
     // nudge the SQPOLL kernel thread so it observes the ring shutdown promptly
@@ -259,6 +278,13 @@ bool IoUring::sqpoll_needs_wakeup() const {
 
 std::int32_t IoUring::wake_sqpoll() { return enter(0, 0, IORING_ENTER_SQ_WAKEUP); }
 
+/// Copies a dojio Sqe mirror onto a kernel SQE. dst must already be zeroed (as
+/// IoUring::reserve_sqe() returns it).
+///
+/// OPTIMIZATION: the kernel SQE packs several per-opcode fields into unions (off /
+/// addr2, and the *_flags slots). Only the union member the opcode actually uses is
+/// written, so no stale value from a previous SQE use can leak into a field the
+/// kernel reads for this opcode.
 void copy_sqe(io_uring_sqe& dst, const Sqe& src) {
   // dst is already zeroed by IoUring::reserve_sqe()
   dst.opcode = static_cast<std::uint8_t>(src.opcode);

@@ -182,11 +182,15 @@ public:
   /// Single-pass, forward-only iterator. Copying is disabled to reject multi-pass use.
   class iterator {
   public:
+    /// Input iterator: single-pass, forward-only.
     using iterator_concept = std::input_iterator_tag;
     using iterator_category = std::input_iterator_tag;
+    /// The emitted effect type.
     using value_type = E;
     using difference_type = std::ptrdiff_t;
+    /// Const reference to the current emission.
     using reference = const E&;
+    /// Const pointer to the current emission.
     using pointer = const E*;
 
     iterator() noexcept = default;
@@ -201,6 +205,7 @@ public:
     }
 
     /// Returns the current emission. The reference is valid until the next increment.
+    /// @return const reference to the effect the action is currently suspended on
     [[nodiscard]] const E& operator*() const {
       enforce_precondition(state_ != nullptr);
       enforce_precondition(state_->status == State::Status::Active);
@@ -208,9 +213,11 @@ public:
       return *state_->current;
     }
 
+    /// @return const pointer to the current emission
     [[nodiscard]] const E* operator->() const { return &operator*(); }
 
     /// Resumes the action until its next emission. Precondition: iterator is active.
+    /// @return reference to this iterator, now positioned at the next emission or at end()
     iterator& operator++() {
       enforce_precondition(state_ != nullptr);
       state_->advance();
@@ -231,6 +238,9 @@ public:
   };
 
   /// Stores the action without running it; execution starts on begin().
+  /// @tparam Action callable type; must be invocable with no arguments and return void
+  /// @param action the lazy action to run on begin()
+  /// @param stack_options stack options (size, guard pages) of the action's fiber
   template <typename Action>
     requires(std::is_void_v<std::invoke_result_t<std::decay_t<Action>&>>)
   explicit Generator(Action&& action, StackOptions stack_options = StackOptions{}) {
@@ -254,12 +264,14 @@ public:
   /// Starts the action lazily and returns the iterator positioned at the first
   /// emission (or an iterator equal to end() if the action emits nothing).
   /// Precondition: begin() has not been called before (single-pass, no restart).
+  /// @return the input iterator positioned at the first emission (or at end())
   [[nodiscard]] iterator begin() {
     enforce_precondition(static_cast<bool>(state_));
     state_->start();
     return iterator{state_.get()};
   }
 
+  /// @return the sentinel marking the end of the single-pass range
   [[nodiscard]] std::default_sentinel_t end() const noexcept { return std::default_sentinel; }
 
 private:

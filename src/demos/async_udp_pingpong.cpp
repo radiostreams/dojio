@@ -1,4 +1,9 @@
-// UDP ping-pong demo: two UDP sockets on 127.0.0.1 exchange datagrams through a
+// demo_async_udp_pingpong: UDP ping-pong through a single RingEngine, callback edition.
+//
+// Demonstrates: send_to / recv_from datagram operations on one engine, with a window
+// of in-flight datagrams and per-datagram latency measurement.
+//
+// Two UDP sockets on 127.0.0.1 exchange datagrams through a
 // single dojio::RingEngine. Each datagram goes client -> server -> client; the demo
 // reports the round-trip latency distribution.
 //
@@ -11,7 +16,7 @@
 // (roughly window / throughput). A UDP datagram keeps its boundaries, so - unlike a TCP
 // stream - several receives can safely be armed at once.
 //
-// usage: demo_udp_pingpong [options]  (see --help; positional iterations/payload_size are accepted)
+// usage: demo_async_udp_pingpong [options]  (see --help; positional iterations/payload_size are accepted)
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -171,7 +176,7 @@ void ping_a_send(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::uint64_
 } // namespace
 
 int main(int argc, char** argv) { // main() signature is the C runtime ABI
-  cxxopts::Options options("demo_udp_pingpong",
+  cxxopts::Options options("demo_async_udp_pingpong",
                            "Two UDP sockets on the loopback interface exchange datagrams through one RingEngine.");
   // clang-format off
   options.add_options()

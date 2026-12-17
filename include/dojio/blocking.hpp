@@ -48,6 +48,9 @@
 namespace dojio::detail {
 
 /// Number of bytes held by a write-like buffer: what a write / send sends.
+/// @tparam Buffer a BufferLike container
+/// @param buffer the buffer to measure
+/// @return buffer.size() * sizeof(Buffer::value_type), in bytes
 template <typename Buffer> [[nodiscard]] std::uint64_t send_buffer_bytes(const Buffer& buffer) {
   return static_cast<std::uint64_t>(buffer.size()) * static_cast<std::uint64_t>(sizeof(typename Buffer::value_type));
 }
@@ -56,6 +59,9 @@ template <typename Buffer> [[nodiscard]] std::uint64_t send_buffer_bytes(const B
 /// the whole capacity of a registered pool chunk (a RegisteredBuffer ignores its
 /// current length on a receive), the current size of a regular container. Mirrors
 /// Action::buffer_capacity_bytes in <dojio/action.hpp>.
+/// @tparam Buffer a BufferLike container
+/// @param buffer the buffer to measure
+/// @return the capacity in bytes for a RegisteredBuffer, else the current size in bytes
 template <typename Buffer> [[nodiscard]] std::uint64_t receive_buffer_bytes(const Buffer& buffer) {
   if constexpr (std::is_same_v<std::remove_cvref_t<Buffer>, RegisteredBuffer>) {
     return static_cast<std::uint64_t>(buffer.capacity()) *
@@ -66,11 +72,17 @@ template <typename Buffer> [[nodiscard]] std::uint64_t receive_buffer_bytes(cons
 }
 
 /// Type-erases a buffer the kernel writes into (read / recv / recv_from).
+/// @tparam Buffer a BufferLike container
+/// @param buffer the buffer to erase
+/// @return a MutableBufferView over the buffer's writable capacity
 template <BufferLike Buffer> [[nodiscard]] MutableBufferView erase_receive_buffer(Buffer& buffer) noexcept {
   return MutableBufferView{buffer.data(), receive_buffer_bytes(buffer)};
 }
 
 /// Type-erases a buffer the kernel only reads from (write / send / send_to).
+/// @tparam Buffer a BufferLike container
+/// @param buffer the buffer to erase
+/// @return a ConstBufferView over the buffer's contents
 template <BufferLike Buffer> [[nodiscard]] ConstBufferView erase_send_buffer(const Buffer& buffer) noexcept {
   return ConstBufferView{buffer.data(), send_buffer_bytes(buffer)};
 }
@@ -79,6 +91,9 @@ template <BufferLike Buffer> [[nodiscard]] ConstBufferView erase_send_buffer(con
 /// supports resizing (std::vector, RegisteredBuffer); a std::array keeps its size and
 /// only reports the byte count in the result. The std::size_t overload covers
 /// RegisteredBuffer too (its resize(std::uint64_t) accepts a std::size_t argument).
+/// @tparam Buffer a BufferLike container
+/// @param buffer the buffer that received data, resized down to size when supported
+/// @param size the number of bytes the kernel wrote into the buffer
 template <typename Buffer> void resize_received(Buffer& buffer, std::uint64_t size) {
   if constexpr (requires { buffer.resize(std::size_t{}); }) {
     buffer.resize(static_cast<std::size_t>(size));
@@ -118,46 +133,90 @@ namespace dojio::blocking {
 
 /// Opens path with openat(2) semantics; open(2) when dirfd is AT_FDCWD. Returns the
 /// new descriptor, or the mapped I/O code.
+/// @param path path of the file to open
+/// @param flags open(2) flags (O_RDONLY, O_WRONLY, O_CREAT, ...)
+/// @param mode permission bits used when O_CREAT is set
+/// @return OpenAtResult holding the new FileDescriptor, or an ErrorCode (negated errno)
 [[nodiscard]] Result<OpenAtResult> open_at(std::string_view path, std::int32_t flags,
                                            std::uint32_t mode = static_cast<std::uint32_t>(0644));
 /// openat(2) overload relative to dirfd.
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the file to open
+/// @param flags open(2) flags
+/// @param mode permission bits used when O_CREAT is set
+/// @return OpenAtResult holding the new FileDescriptor, or an ErrorCode (negated errno)
 [[nodiscard]] Result<OpenAtResult> open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
                                            std::uint32_t mode = static_cast<std::uint32_t>(0644));
 
 /// Creates a directory with mkdir(2) / mkdirat(2) semantics.
+/// @param path path of the directory to create
+/// @param mode permission bits of the new directory
+/// @return void on success, or an ErrorCode (negated errno, e.g. -EEXIST)
 [[nodiscard]] Result<void> mkdir_at(std::string_view path, std::uint32_t mode = static_cast<std::uint32_t>(0755));
 /// mkdirat(2) overload relative to dirfd.
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the directory to create
+/// @param mode permission bits of the new directory
+/// @return void on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<void> mkdir_at(FileDescriptor dirfd, std::string_view path,
                                     std::uint32_t mode = static_cast<std::uint32_t>(0755));
 
 /// Removes a file (unlink(2) / unlinkat(2) semantics).
+/// @param path path of the entry to remove
+/// @param flags unlinkat(2) flags (0 for a file, AT_REMOVEDIR for a directory)
+/// @return void on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<void> unlink_at(std::string path, std::uint32_t flags = 0);
 /// unlinkat(2) overload relative to dirfd.
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the entry to remove
+/// @param flags unlinkat(2) flags
+/// @return void on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<void> unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0);
 
 /// Removes an empty directory (rmdir(2) / unlinkat(2) with AT_REMOVEDIR semantics).
+/// @param path path of the directory to remove
+/// @return void on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<void> rmdir_at(std::string path);
 /// rmdir relative to dirfd.
+/// @param dirfd directory fd the path is relative to
+/// @param path path of the directory to remove
+/// @return void on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<void> rmdir_at(FileDescriptor dirfd, std::string path);
 
 /// Truncates fd to length bytes (ftruncate(2) semantics).
+/// @param fd file descriptor to truncate
+/// @param length new length of the file in bytes
+/// @return FtruncateResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<FtruncateResult> ftruncate(FileDescriptor fd, std::uint64_t length);
 
 /// Stats fd (fstat(2) semantics). The caller must include <sys/stat.h> to read the
 /// returned struct stat.
+/// @param fd file descriptor to stat
+/// @return FstatResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<FstatResult> fstat(FileDescriptor fd);
 
 /// Flushes fd to stable storage; use_datasync selects fdatasync(2) semantics.
+/// @param fd file descriptor to synchronize
+/// @param use_datasync true to issue fdatasync(2) instead of fsync(2)
+/// @return FsyncResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<FsyncResult> fsync(FileDescriptor fd, bool use_datasync = false);
 
 /// Creates a pipe (pipe2(2) semantics on Linux, pipe(2) elsewhere).
+/// @param flags pipe2(2) flags (e.g. O_CLOEXEC)
+/// @return PipeResult holding the read and write ends, or an ErrorCode (negated errno)
 [[nodiscard]] Result<PipeResult> pipe(std::int32_t flags = 0);
 
 /// Closes fd (close(2) semantics). The descriptor is consumed on success.
+/// @param fd file descriptor to close
+/// @return CloseResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<CloseResult> close(FileDescriptor fd);
 
 /// Reads from fd at the current file position (read(2) semantics). The result returns
 /// the buffer, holding the data read.
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to read from
+/// @param buffer destination buffer, resized down to the bytes read when supported
+/// @return ReadResult<Buffer> holding the buffer and the byte count, or an ErrorCode
 template <BufferLike Buffer> [[nodiscard]] typename ReadOp<Buffer>::result read(FileDescriptor fd, Buffer buffer) {
   const Result<std::uint64_t> result = dojio::detail::read_internal(fd, dojio::detail::erase_receive_buffer(buffer));
   if (!result.has_value()) {
@@ -169,6 +228,11 @@ template <BufferLike Buffer> [[nodiscard]] typename ReadOp<Buffer>::result read(
 }
 
 /// Reads from fd at an explicit offset (pread(2) semantics).
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to read from
+/// @param offset absolute file offset to read from
+/// @param buffer destination buffer, resized down to the bytes read when supported
+/// @return PreadResult<Buffer> holding the buffer, byte count and offset, or an ErrorCode
 template <BufferLike Buffer>
 [[nodiscard]] typename PreadOp<Buffer>::result pread(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
   const Result<std::uint64_t> result =
@@ -182,6 +246,10 @@ template <BufferLike Buffer>
 }
 
 /// Writes the buffer to fd at the current file position (write(2) semantics).
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to write to
+/// @param buffer bytes to write
+/// @return WriteResult<Buffer> holding the buffer and the byte count, or an ErrorCode
 template <BufferLike Buffer> [[nodiscard]] typename WriteOp<Buffer>::result write(FileDescriptor fd, Buffer buffer) {
   const Result<std::uint64_t> result = dojio::detail::write_internal(fd, dojio::detail::erase_send_buffer(buffer));
   if (!result.has_value()) {
@@ -191,6 +259,11 @@ template <BufferLike Buffer> [[nodiscard]] typename WriteOp<Buffer>::result writ
 }
 
 /// Writes the buffer to fd at an explicit offset (pwrite(2) semantics).
+/// @tparam Buffer a BufferLike container
+/// @param fd file descriptor to write to
+/// @param offset absolute file offset to write to
+/// @param buffer bytes to write
+/// @return PwriteResult<Buffer> holding the buffer, byte count and offset, or an ErrorCode
 template <BufferLike Buffer>
 [[nodiscard]] typename PwriteOp<Buffer>::result pwrite(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
   const Result<std::uint64_t> result =
@@ -204,22 +277,45 @@ template <BufferLike Buffer>
 // --- Socket operations -----------------------------------------------------
 
 /// Marks fd as passive (listen(2) semantics).
+/// @param fd listening socket
+/// @param backlog maximum length of the pending connection queue
+/// @return ListenResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<ListenResult> listen(FileDescriptor fd, std::int32_t backlog);
 
 /// Accepts a connection on a listening socket (accept4(2) / accept(2) semantics).
+/// @param fd listening socket
+/// @param flags accept4(2) flags (e.g. SOCK_CLOEXEC)
+/// @return AcceptResult holding the new connection fd, or an ErrorCode (negated errno)
 [[nodiscard]] Result<AcceptResult> accept(FileDescriptor fd, std::int32_t flags = 0);
 
 /// Binds fd to an IPv4 endpoint (bind(2) semantics).
+/// @param fd socket to bind
+/// @param endpoint IPv4 address and port to bind to
+/// @return BindResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<BindResult> bind(FileDescriptor fd, Ipv4Endpoint endpoint);
 /// Binds fd to an IPv6 endpoint (bind(2) semantics).
+/// @param fd socket to bind
+/// @param endpoint IPv6 address and port to bind to
+/// @return BindResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<BindResult> bind(FileDescriptor fd, Ipv6Endpoint endpoint);
 
 /// Connects fd to an IPv4 endpoint (connect(2) semantics).
+/// @param fd socket to connect
+/// @param endpoint IPv4 address and port of the peer
+/// @return ConnectResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<ConnectResult> connect(FileDescriptor fd, Ipv4Endpoint endpoint);
 /// Connects fd to an IPv6 endpoint (connect(2) semantics).
+/// @param fd socket to connect
+/// @param endpoint IPv6 address and port of the peer
+/// @return ConnectResult on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<ConnectResult> connect(FileDescriptor fd, Ipv6Endpoint endpoint);
 
 /// Sends the buffer on a connected socket (send(2) semantics).
+/// @tparam Buffer a BufferLike container
+/// @param fd connected socket
+/// @param buffer bytes to send
+/// @param flags send(2) flags
+/// @return SendResult<Buffer> holding the buffer and the byte count, or an ErrorCode
 template <BufferLike Buffer>
 [[nodiscard]] typename SendOp<Buffer>::result send(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   const Result<std::uint64_t> result =
@@ -231,6 +327,11 @@ template <BufferLike Buffer>
 }
 
 /// Receives into the buffer from a connected socket (recv(2) semantics).
+/// @tparam Buffer a BufferLike container
+/// @param fd connected socket
+/// @param buffer destination buffer, resized down to the bytes received when supported
+/// @param flags recv(2) flags
+/// @return RecvResult<Buffer> holding the buffer and the byte count, or an ErrorCode
 template <BufferLike Buffer>
 [[nodiscard]] typename RecvOp<Buffer>::result recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   const Result<std::uint64_t> result =
@@ -245,6 +346,12 @@ template <BufferLike Buffer>
 
 /// Sends a datagram on an unconnected socket to a peer endpoint (sendmsg(2)
 /// semantics).
+/// @tparam Buffer a BufferLike container
+/// @param fd datagram socket
+/// @param buffer bytes to send
+/// @param peer destination endpoint
+/// @param flags sendto(2) flags
+/// @return SendToResult<Buffer> holding the buffer and the byte count, or an ErrorCode
 template <BufferLike Buffer>
 [[nodiscard]] typename SendToOp<Buffer>::result send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer,
                                                         std::int32_t flags = 0) {
@@ -258,6 +365,11 @@ template <BufferLike Buffer>
 
 /// Receives a datagram on an unconnected socket (recvmsg(2) semantics). The result
 /// carries the peer endpoint alongside the received content.
+/// @tparam Buffer a BufferLike container
+/// @param fd datagram socket
+/// @param buffer destination buffer, resized down to the bytes received when supported
+/// @param flags recvfrom(2) flags
+/// @return RecvFromResult<Buffer> holding the buffer, byte count and peer endpoint, or an ErrorCode
 template <BufferLike Buffer>
 [[nodiscard]] typename RecvFromOp<Buffer>::result recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   const Result<dojio::detail::RecvFromInternalResult> result =
@@ -276,8 +388,13 @@ template <BufferLike Buffer>
 
 /// Opens a directory (openat(2) with O_DIRECTORY). Returns a DirHandle owning the
 /// descriptor, or the mapped I/O code.
+/// @param path path of the directory to open
+/// @return DirHandle on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<DirHandle> opendir(std::pmr::string path);
 /// opendir(2) overload relative to parent (openat(2) semantics).
+/// @param parent directory fd the path is relative to
+/// @param path path of the directory to open
+/// @return DirHandle on success, or an ErrorCode (negated errno)
 [[nodiscard]] Result<DirHandle> opendir(FileDescriptor parent, std::pmr::string path);
 
 /// Blocking counterpart of the multi-shot readdir operation: returns one directory
@@ -290,6 +407,10 @@ template <BufferLike Buffer>
 /// The result's `handle` member aliases the caller-owned `handle` argument, so the
 /// caller keeps ownership of the descriptor (a blocking call cannot pause a listing
 /// by moving the handle out, unlike the asynchronous callback).
+/// @param handle handle returned by opendir()
+/// @param options which entry fields to fill
+/// @param resource memory resource used to allocate the returned entry name
+/// @return the next ReaddirEntry (item == std::nullopt at end of directory), or an ErrorCode
 [[nodiscard]] Result<ReaddirEntry> readdir(DirHandle& handle, ReaddirOptions options = {},
                                            std::pmr::memory_resource* resource = std::pmr::new_delete_resource());
 

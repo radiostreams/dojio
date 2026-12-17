@@ -44,7 +44,7 @@ If Boost.Asio is still a widely used solution today, it comes with its fair shar
 - Asynchronous File I/O (open/read/write/fsync/close, mkdir, recursive mkdir, unlink/rmdir)
 - Asynchronous Socket operations (socket,bind,listen,connect,send,recv)
 - Interprocess (Unix domain socket, pipe)
-- Channels (Inter-queue, Inter-thread communications)
+- Mailboxes (inter-fiber, inter-thread and inter-ring communications)
 - Zero Copy
 - Low latency with Kernel polling
 - Deterministic Latency (P99 < 6us )
@@ -130,9 +130,12 @@ static_cast<void>(dojio::effio::rmdir_at(parent->fd, "scratch"));
 static_cast<void>(dojio::effio::close(parent->fd));
 ```
 
-The demo programs ending in `effio_` (`demo_effio_file_rw`, `demo_effio_find`,
-`demo_effio_tcp_hello`, `demo_effio_udp_pingpong`) show the same API on larger
-workloads, including a custom effect handler composed with fiber I/O.
+The demo programs prefixed with `demo_effio_` (`demo_effio_file_rw`, `demo_effio_find`,
+`demo_effio_tcp_hello`, `demo_effio_udp_pingpong`, `demo_effio_sha256`) show the same API
+on larger workloads, including a custom effect handler composed with fiber I/O. Their
+low-level asynchronous API counterparts are prefixed with `demo_async_`
+(`demo_async_file_rw`, `demo_async_find`, `demo_async_tcp_hello`,
+`demo_async_udp_pingpong`, `demo_async_sha256`).
 
 #### Async API (low level) 
 
@@ -167,7 +170,7 @@ TCP Demo:
 - Scale lineraly with the number of cores
  
 ```bash
-./src/demo_tcp_hello -b 64 -c 4
+./src/demo_async_tcp_hello -b 64 -c 4
   client 0: 200000 round trips in 0.066 s (3040361 rt/s, avg latency 0.33 us)
   client 1: 200000 round trips in 0.067 s (3003929 rt/s, avg latency 0.33 us)
   client 2: 200000 round trips in 0.066 s (3033701 rt/s, avg latency 0.33 us)
@@ -187,7 +190,7 @@ UDP Demo:
 - Stable p99 latency at 6.2 us
 
 ```
-./src/demo_udp_pingpong -w 1 
+./src/demo_async_udp_pingpong -w 1 
 dojio UDP ping-pong: 10000 round trips, payload 64 bytes, window 1 (sqpoll off)
   round-trip latency (us): min 3.056  avg 4.393  p50 3.200  p99 6.224  max 124.033
   wall time: 0.044 s, throughput: 225803 round trips/s (27.56 MiB/s payload)
@@ -198,7 +201,7 @@ File I/Ops
 - Fully Async I/O on disk  
 
 ```
-./src/demo_file_rw 
+./src/demo_async_file_rw 
 dojio file write demo
   base directory: /tmp/test_demo_file_rw
   payload: 40 files x 16 MiB from 40 random buffers
@@ -242,7 +245,7 @@ The default build type is `RelWithDebInfo`. Build artifacts:
 - `libdojio.a` — the static library.
 - `dojio_unit_tests` — the doctest unit-test binary.
 - `nanobench_ring_engine`, `nanobench_memory_pool` — benchmarks.
-- `demo_udp_pingpong`, `demo_tcp_hello`, `demo_file_rw` — demo programs.
+- `demo_async_udp_pingpong`, `demo_async_tcp_hello`, `demo_async_file_rw` — demo programs.
 
 ### CMake options
 
@@ -282,21 +285,21 @@ ctest -V
 cd <build_dir>
 
 # UDP ping-pong: reports latency. Run with --help for the options.
-# usage: demo_udp_pingpong [--iterations N] [--payload N] [--ipv6] [--sqpoll]
-./demo_udp_pingpong
+# usage: demo_async_udp_pingpong [--iterations N] [--payload N] [--ipv6] [--sqpoll]
+./demo_async_udp_pingpong
 
 # TCP hello world: reports throughput. Run with --help for the options.
-# usage: demo_tcp_hello [--clients N] [--messages N] [--port N] [--ipv6] [--sqpoll]
-./demo_tcp_hello
+# usage: demo_async_tcp_hello [--clients N] [--messages N] [--port N] [--ipv6] [--sqpoll]
+./demo_async_tcp_hello
 
 # File write: blocking POSIX vs concurrent RingEngine, reports wall-clock time.
-# usage: demo_file_rw [--base DIR]
-./demo_file_rw
+# usage: demo_async_file_rw [--base DIR]
+./demo_async_file_rw
 ```
 
 The demos accept the positional forms shown in their historical usage
-(`demo_udp_pingpong 200 64`, `demo_tcp_hello 2 500 42123`,
-`demo_file_rw /tmp`) as well as the named options above.
+(`demo_async_udp_pingpong 200 64`, `demo_async_tcp_hello 2 500 42123`,
+`demo_async_file_rw /tmp`) as well as the named options above.
 
 ### Install
 

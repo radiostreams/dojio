@@ -48,10 +48,10 @@ inline constexpr std::uint64_t k_cancel_user_data = ~static_cast<std::uint64_t>(
 
 /// Pool options of the action pool: sized for max_size_action, with a chunk of at
 /// most one action per ring entry (RingEngineOptions::entries).
-std::pmr::pool_options action_pool_options(std::uint32_t entries) {
-  std::pmr::pool_options options{};
+PoolOptions action_pool_options(std::uint32_t entries) {
+  PoolOptions options{};
   options.largest_required_pool_block = max_size_action;
-  options.max_blocks_per_chunk = static_cast<std::size_t>(entries);
+  options.max_blocks_per_chunk = entries;
   return options;
 }
 } // namespace
@@ -125,6 +125,13 @@ bool RingEngine::try_enqueue_sqe(ActionBase& action) {
   return true;
 }
 
+/// Cancels a pending operation. Inline operations and ring operations still sitting in
+/// unsubmitted_ are cancelled directly in userspace (dispatched with -ECANCELED,
+/// counted as a failure); operations already written to the kernel SQ are cancelled
+/// with IORING_OP_ASYNC_CANCEL (after flushing the SQ so the target SQE is in the
+/// kernel first). Returns false for an unknown or invalid id.
+/// @param id the OperationId returned by submit()
+/// @return true when the operation was found and a cancellation was issued
 bool RingEngine::cancel(OperationId id) {
   if (id.value == 0) {
     return false;
@@ -191,6 +198,10 @@ void RingEngine::wake_sqpoll_if_needed() {
   enforce_precondition(ret >= 0);
 }
 
+/// Frees at least one slot in a full kernel submission queue without blocking on
+/// completions: on SQPOLL rings publishes the SQEs and wakes the kernel thread
+/// (IORING_ENTER_SQ_WAIT when available, sched_yield() otherwise); on non-SQPOLL rings
+/// publishes and submits the pending SQEs with io_uring_enter(2).
 void RingEngine::wait_sq_space() {
   if (ring_->sqpoll()) {
     ring_->publish_sqes();
@@ -223,6 +234,12 @@ void RingEngine::wait_sq_space() {
   }
 }
 
+/// Publishes pending SQEs to the kernel (updates the SQ tail) and calls
+/// io_uring_enter(2) when needed: to submit on non-SQPOLL rings, to wait for
+/// min_complete > 0 completions, or to flush an overflowed CQ. On SQPOLL rings only
+/// wakes the kernel thread (IORING_SQ_NEED_WAKEUP) when it sleeps.
+/// @param min_complete minimum number of completions to wait for (0 = submit only)
+/// @return true when non-SQPOLL SQEs were submitted
 bool RingEngine::submit_ring_sqes(std::uint32_t min_complete) {
   // publish any reserved SQEs to the kernel (SQ tail); with SQPOLL the kernel
   // thread may start consuming them from this point on
@@ -249,6 +266,10 @@ bool RingEngine::submit_ring_sqes(std::uint32_t min_complete) {
   return false;
 }
 
+/// Reaps available CQ completions into waiting_hook_ until it reaches max_hook_size or
+/// the CQ ring is empty. Cancel-request CQEs (k_cancel_user_data) and completions whose
+/// OperationId is no longer pending (already cancelled/taken) are skipped.
+/// @param max_hook_size maximum number of completions to collect in this pass
 void RingEngine::reap_completions(std::uint64_t max_hook_size) {
   const std::uint64_t current = static_cast<std::uint64_t>(waiting_hook_.size());
   if (current >= max_hook_size) {
@@ -272,6 +293,13 @@ void RingEngine::reap_completions(std::uint64_t max_hook_size) {
       }));
 }
 
+/// Drains the unsubmitted_ FIFO: enqueues deferred ring operations into free SQ
+/// slots (try_enqueue_sqe) and executes inline operations into waiting_hook_ (while it
+/// stays under max_hook_size). Stops at the first entry that cannot progress (full SQ
+/// ring). Compacts the vector once the head grows past the ring size. On SQPOLL rings,
+/// publishes and wakes the kernel thread when at least one ring SQE was enqueued.
+/// @param max_hook_size cap on the number of inline completions collected this pass
+/// @return true when at least one deferred ring SQE was enqueued
 bool RingEngine::drain_unsubmitted(std::uint64_t max_hook_size) {
   bool submitted_to_ring = false;
   while (unsubmitted_head_ < static_cast<std::uint64_t>(unsubmitted_.size())) {
@@ -346,6 +374,10 @@ void RingEngine::dispatch(OperationId id, std::int32_t res) {
   finish(**action, res);
 }
 
+/// Completes one action: updates the completed/failed counters (a fired timer's
+/// -ETIME counts as success) and invokes the action's completion callback.
+/// @param action the completed action
+/// @param res the raw CQE result
 void RingEngine::finish(ActionBase& action, std::int32_t res) {
   // a fired timer (-ETIME) counts as a successful completion
   const bool ok = res >= 0 || (action.is_timer() && res == -ETIME);
@@ -359,6 +391,14 @@ void RingEngine::finish(ActionBase& action, std::int32_t res) {
 
 std::uint64_t RingEngine::poll(std::uint64_t max_tasks) { return process(ProcessMode::NonBlocking, max_tasks); }
 
+/// The process loop: repeatedly reaps CQ completions, drains deferred/inline operations,
+/// and dispatches the collected callbacks, until the mode's exit condition is met
+/// (pending empty, max_tasks reached, stop requested, WaitOnce dispatched once, or
+/// NonBlocking after one submit+reap pass). Blocking modes wait for at least one
+/// completion per iteration via submit_ring_sqes(1).
+/// @param mode how the loop behaves (Batch / Forever / NonBlocking / WaitOnce)
+/// @param max_tasks maximum number of completion callbacks to dispatch
+/// @return the number of callbacks dispatched
 std::uint64_t RingEngine::process(ProcessMode mode, std::uint64_t max_tasks) {
   stop_requested_ = false;
   if (max_tasks == 0) {

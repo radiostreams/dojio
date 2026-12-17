@@ -35,6 +35,7 @@
 #include <memory>
 #include <memory_resource>
 #include <optional>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -45,6 +46,7 @@
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
+#include <dojio/memory_pool.hpp>
 #include <dojio/multi_mailbox.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
@@ -57,7 +59,7 @@
 // The mailbox is an intrusive MPSC linked queue: every producer publishes its node with
 // one tail exchange and one release store, the single consumer removes the head node
 // and recycles it. Publication and removal are therefore lock-free; only the node
-// allocator (a std::pmr::synchronized_pool_resource) may synchronize internally. Nodes
+// allocator (a dojio::SynchronizedPoolResource) may synchronize internally. Nodes
 // are allocated one by one from the pool so the mailbox grows dynamically from one item
 // and returns popped nodes for reuse, which keeps the steady state allocation free.
 //
@@ -69,6 +71,8 @@
 // Notification: one EFD_SEMAPHORE eventfd wakes the consumer. A producer that observes
 // the consumer asleep writes exactly one token. Close() claims the same flag, so the
 // protocol is lost-wakeup free; a stale token only causes one extra empty iteration.
+// Inside an effio fiber, dequeue() suspends the fiber on that eventfd through the
+// current scheduler's RingEngine instead of blocking the OS thread.
 //
 // Close versus in-flight producers: producers track themselves in active_producers.
 // An empty consumer reports Closed only when the mailbox is closed, no producer is in
@@ -77,7 +81,9 @@
 //
 // Threading: senders may be copied and used from any number of threads. The consumer
 // (the MailBox handle, its MailBoxReceiver, or the registered ring continuation) must be
-// used from one thread only. The continuation variants call RingEngine::submit and must
+// used from one thread only. The node pool keeps no thread-specific state, so dropping the
+// last handle does not depend on the lifetime of the threads that produced into or
+// consumed from the mailbox. The continuation variants call RingEngine::submit and must
 // run on the RingEngine thread (see misc/DOJIO_USAGE_GUIDELINE.md, rule #3).
 
 namespace dojio {
@@ -131,7 +137,7 @@ public:
   }
 
   /// Node allocator: synchronized because every producer allocates concurrently.
-  std::pmr::synchronized_pool_resource pool;
+  SynchronizedPoolResource pool;
   /// Consumer notification eventfd (EFD_SEMAPHORE).
   std::int32_t item_event = -1;
   /// Oldest node: the consumer-only dummy head.
@@ -182,6 +188,10 @@ private:
 
 /// Publishes value at the tail of the MPSC queue. Lock-free. Returns QueueError::Closed
 /// when the mailbox is closed (the value is then not published).
+/// @tparam T the item type
+/// @param state the shared mailbox state
+/// @param value the item to publish (moved in)
+/// @return true when published, or QueueError::Closed when the mailbox is closed
 template <typename T> [[nodiscard]] tl::expected<bool, QueueError> mpsc_try_push(MailBoxState<T>& state, T value) {
   ActiveProducerGuard<T> producer{state};
   // seq_cst on the closed flag, the producer count and the waiting flag: the publish /
@@ -207,6 +217,9 @@ template <typename T> [[nodiscard]] tl::expected<bool, QueueError> mpsc_try_push
 /// Removes the oldest item. Single consumer only. Returns an empty optional when the
 /// mailbox is empty and still open, or QueueError::Closed when it is closed, no producer
 /// is in flight and the final link recheck is still empty.
+/// @tparam T the item type
+/// @param state the shared mailbox state
+/// @return the oldest item, an empty optional when empty and open, or QueueError::Closed
 template <typename T> [[nodiscard]] tl::expected<std::optional<T>, QueueError> mpsc_try_pop(MailBoxState<T>& state) {
   MailBoxNode<T>* node = state.head.load(std::memory_order_acquire);
   MailBoxNode<T>* next = node->next.load(std::memory_order_seq_cst);
@@ -232,13 +245,102 @@ template <typename T> [[nodiscard]] tl::expected<std::optional<T>, QueueError> m
 }
 
 /// Clears the waiting flag of the single consumer.
+/// @tparam T the item type
+/// @param state the shared mailbox state
 template <typename T> void clear_waiting(MailBoxState<T>& state) noexcept {
   state.waiting.store(false, std::memory_order_seq_cst);
 }
 
+/// Fiber-aware pop for the single consumer: suspends the current fiber on item_event
+/// through the scheduler's RingEngine instead of blocking the OS thread. Returns
+/// QueueError::Closed once the mailbox is closed and drained.
+/// @tparam T the item type
+/// @param state the shared mailbox state
+/// @return the next item, or QueueError::Closed once closed and drained
+template <typename T> [[nodiscard]] tl::expected<T, QueueError> mpsc_fiber_wait_pop(MailBoxState<T>& state) {
+  for (;;) {
+    tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(state);
+    if (!popped.has_value()) {
+      return tl::unexpected(popped.error());
+    }
+    if (popped->has_value()) {
+      return std::move(**popped);
+    }
+    state.waiting.store(true, std::memory_order_seq_cst);
+    // recheck after announcing the wait, so a producer that published in between
+    // either notified us or is observed here
+    tl::expected<std::optional<T>, QueueError> recheck = mpsc_try_pop(state);
+    if (!recheck.has_value()) {
+      clear_waiting(state);
+      return tl::unexpected(recheck.error());
+    }
+    if (recheck->has_value()) {
+      clear_waiting(state);
+      return std::move(**recheck);
+    }
+    if (!wait_eventfd_in_fiber(state.item_event)) {
+      clear_waiting(state);
+      return tl::unexpected(QueueError::Closed);
+    }
+  }
+}
+
+/// Fiber-aware timed pop for the single consumer. An empty optional means the timeout
+/// expired.
+/// @tparam T the item type
+/// @param state the shared mailbox state
+/// @param timeout the maximum time to wait
+/// @return the next item, an empty optional on timeout, or QueueError::Closed
+template <typename T>
+[[nodiscard]] tl::expected<std::optional<T>, QueueError> mpsc_fiber_wait_pop_for(MailBoxState<T>& state,
+                                                                                 std::chrono::milliseconds timeout) {
+  // one absolute deadline: a stale or spurious token must not extend the wait
+  const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(state);
+    if (!popped.has_value()) {
+      return tl::unexpected(popped.error());
+    }
+    if (popped->has_value()) {
+      return std::move(popped);
+    }
+    state.waiting.store(true, std::memory_order_seq_cst);
+    tl::expected<std::optional<T>, QueueError> recheck = mpsc_try_pop(state);
+    if (!recheck.has_value()) {
+      clear_waiting(state);
+      return tl::unexpected(recheck.error());
+    }
+    if (recheck->has_value()) {
+      clear_waiting(state);
+      return std::move(recheck);
+    }
+    const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      clear_waiting(state);
+      return std::optional<T>{};
+    }
+    const std::chrono::milliseconds remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    const FiberEventfdWait wait_status = wait_eventfd_in_fiber_for(state.item_event, remaining);
+    if (wait_status == FiberEventfdWait::TimedOut) {
+      clear_waiting(state);
+      return std::optional<T>{};
+    }
+    if (wait_status == FiberEventfdWait::Failed) {
+      clear_waiting(state);
+      return tl::unexpected(QueueError::Closed);
+    }
+  }
+}
+
 /// Blocking pop for the single consumer: sleeps on item_event while the mailbox is
 /// empty. Returns QueueError::Closed once the mailbox is closed and drained.
+/// @tparam T the item type
+/// @param state the shared mailbox state
+/// @return the next item, or QueueError::Closed once closed and drained
 template <typename T> [[nodiscard]] tl::expected<T, QueueError> mpsc_wait_pop(MailBoxState<T>& state) {
+  if (running_in_fiber()) {
+    return mpsc_fiber_wait_pop(state);
+  }
   for (;;) {
     tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(state);
     if (!popped.has_value()) {
@@ -267,9 +369,16 @@ template <typename T> [[nodiscard]] tl::expected<T, QueueError> mpsc_wait_pop(Ma
 }
 
 /// Timed pop for the single consumer. An empty optional means the timeout expired.
+/// @tparam T the item type
+/// @param state the shared mailbox state
+/// @param timeout the maximum time to wait
+/// @return the next item, an empty optional on timeout, or QueueError::Closed
 template <typename T>
 [[nodiscard]] tl::expected<std::optional<T>, QueueError> mpsc_wait_pop_for(MailBoxState<T>& state,
                                                                            std::chrono::milliseconds timeout) {
+  if (running_in_fiber()) {
+    return mpsc_fiber_wait_pop_for(state, timeout);
+  }
   // one absolute deadline: a stale or spurious token must not extend the wait
   const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + timeout;
   for (;;) {
@@ -304,6 +413,8 @@ template <typename T>
 }
 
 /// Closes the mailbox: refuses new submissions and wakes the consumer. Idempotent.
+/// @tparam T the item type
+/// @param mailbox the shared mailbox state to close
 template <typename T> void mpsc_close(AtomicSharedValue<MailBoxState<T>>& mailbox) {
   MailBoxState<T>& state = *mailbox;
   state.closed.store(true, std::memory_order_seq_cst);
@@ -324,12 +435,22 @@ template <typename T, typename Continuation> struct MailBoxReceiverContinuation 
   bool auto_rearm_ = false;
 };
 
+/// @tparam T the item type
+/// @tparam Continuation the drain continuation type
+/// @param engine the ring to drive the drain on
+/// @param context the shared continuation state
+/// @return the OperationId of the armed trigger, or k_invalid_operation_id
 template <typename T, typename Continuation>
 [[nodiscard]] OperationId pump_mailbox_receiver(RingEngine& engine,
                                                 SharedValue<MailBoxReceiverContinuation<T, Continuation>> context);
 
 /// Registers the item-eventfd trigger of a receiver continuation. Clears the waiting
 /// flag and completes the continuation when the RingEngine refuses the submission.
+/// @tparam T the item type
+/// @tparam Continuation the drain continuation type
+/// @param engine the ring the eventfd read is submitted to
+/// @param context the shared continuation state
+/// @return the OperationId of the submitted eventfd read, or k_invalid_operation_id on submit failure
 template <typename T, typename Continuation>
 [[nodiscard]] OperationId submit_mailbox_trigger(RingEngine& engine,
                                                  SharedValue<MailBoxReceiverContinuation<T, Continuation>> context) {
@@ -353,6 +474,11 @@ template <typename T, typename Continuation>
 
 /// Drives the drain continuation: delivers every available item, reports Closed once the
 /// mailbox is closed and drained, and otherwise arms the eventfd trigger.
+/// @tparam T the item type
+/// @tparam Continuation the drain continuation type
+/// @param engine the ring to drive the drain on
+/// @param context the shared continuation state
+/// @return the OperationId of the armed trigger, or k_invalid_operation_id when drained
 template <typename T, typename Continuation>
 [[nodiscard]] OperationId pump_mailbox_receiver(RingEngine& engine,
                                                 SharedValue<MailBoxReceiverContinuation<T, Continuation>> context) {
@@ -391,6 +517,11 @@ template <typename T, typename Continuation>
 
 /// Arms the drain continuation, delivering the items already queued inline (no
 /// allocation) and allocating its shared state only when it has to wait.
+/// @tparam T the item type
+/// @tparam Continuation the drain continuation type
+/// @param engine the ring to drive the drain on
+/// @param context the continuation context to arm
+/// @return the OperationId of the armed trigger, or k_invalid_operation_id when done
 template <typename T, typename Continuation>
 [[nodiscard]] OperationId arm_mailbox_receiver(RingEngine& engine,
                                                MailBoxReceiverContinuation<T, Continuation> context) {
@@ -428,6 +559,9 @@ template <typename T> class MailBoxReceiver;
 ///
 /// resource is the std::pmr memory resource backing the shared mailbox state; the node
 /// pool is upstreamed to it.
+/// @tparam T the item type
+/// @param resource pmr memory resource backing the shared state (must not be null)
+/// @return the new MailBox handle
 template <typename T>
 [[nodiscard]] MailBox<T> make_mailbox(std::pmr::memory_resource* resource = std::pmr::new_delete_resource());
 
@@ -446,6 +580,8 @@ public:
 
   /// Non-blocking enqueue. Returns true on success (the mailbox grows, it never
   /// reports full) or QueueError::Closed when the mailbox is closed.
+  /// @param value the item to enqueue (moved in)
+  /// @return true when enqueued, or QueueError::Closed when the mailbox is closed
   [[nodiscard]] tl::expected<bool, QueueError> try_enqueue(T value) {
     if (mailbox_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -455,6 +591,8 @@ public:
 
   /// Non-blocking enqueue, the same operation as try_enqueue() (the mailbox grows, so
   /// it cannot be full).
+  /// @param value the item to enqueue (moved in)
+  /// @return void on success, or QueueError::Closed when the mailbox is closed
   [[nodiscard]] tl::expected<void, QueueError> enqueue(T value) {
     tl::expected<bool, QueueError> result = try_enqueue(std::move(value));
     if (!result.has_value()) {
@@ -471,6 +609,7 @@ public:
   }
 
   /// True once the mailbox was closed. A moved-from handle reports true.
+  /// @return true when the mailbox is closed or the handle is empty
   [[nodiscard]] bool closed() const {
     if (mailbox_.empty()) {
       return true;
@@ -479,6 +618,7 @@ public:
   }
 
   /// Number of items currently queued.
+  /// @return the queued item count
   [[nodiscard]] std::uint64_t pending_items() const {
     if (mailbox_.empty()) {
       return 0;
@@ -488,6 +628,7 @@ public:
 
   /// File descriptor signalled when an item is enqueued (the mailbox notification
   /// eventfd).
+  /// @return the notification eventfd, or an invalid handle when the sender is empty
   [[nodiscard]] FileDescriptor notification_fd() const {
     if (mailbox_.empty()) {
       return FileDescriptor{};
@@ -500,6 +641,7 @@ private:
   template <typename U> friend class MailBox;
   template <typename U> friend class MailBoxReceiver;
 
+  /// @param mailbox the shared mailbox state to send into
   explicit MailBoxSender(AtomicSharedValue<detail::MailBoxState<T>> mailbox) noexcept : mailbox_(std::move(mailbox)) {}
 
   AtomicSharedValue<detail::MailBoxState<T>> mailbox_;
@@ -518,6 +660,7 @@ public:
 
   /// Non-blocking dequeue: an item, an empty optional when the mailbox is empty and
   /// still open, or QueueError::Closed when it is closed and drained.
+  /// @return the oldest item, an empty optional when empty and open, or QueueError::Closed
   [[nodiscard]] tl::expected<std::optional<T>, QueueError> try_dequeue() {
     if (mailbox_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -526,6 +669,9 @@ public:
   }
 
   /// Blocking dequeue: waits on the notification eventfd while the mailbox is empty.
+  /// When called from an effio fiber, suspends the fiber on the RingEngine instead of
+  /// blocking the OS thread.
+  /// @return the next item, or QueueError::Closed once closed and drained
   [[nodiscard]] tl::expected<T, QueueError> dequeue() {
     if (mailbox_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -533,7 +679,10 @@ public:
     return detail::mpsc_wait_pop(*mailbox_);
   }
 
-  /// Dequeue with a timeout: an empty optional means the timeout expired.
+  /// Dequeue with a timeout: an empty optional means the timeout expired. Fiber-aware
+  /// like dequeue().
+  /// @param timeout the maximum time to wait
+  /// @return the next item, an empty optional on timeout, or QueueError::Closed
   [[nodiscard]] tl::expected<std::optional<T>, QueueError> dequeue_for(std::chrono::milliseconds timeout) {
     if (mailbox_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -545,6 +694,11 @@ public:
   /// continuation(RingEngine&, tl::expected<T, QueueError>), then one Closed result is
   /// delivered when the mailbox is closed and drained. With auto_rearm = false only one
   /// item (or the Closed result) is delivered.
+  /// @tparam Continuation invocable as continuation(RingEngine&, tl::expected<T, QueueError>)
+  /// @param engine the ring the continuation runs on
+  /// @param continuation the per-item handler
+  /// @param auto_rearm true to keep draining until Closed, false for a single delivery
+  /// @return the OperationId of the armed trigger, or k_invalid_operation_id when done inline
   template <typename Continuation>
   [[nodiscard]] OperationId dequeue_with_continuation(RingEngine& engine, Continuation&& continuation,
                                                       bool auto_rearm = false) {
@@ -561,6 +715,10 @@ public:
   /// for every item as callback(RingEngine&, Result<T>), a closed-and-drained mailbox
   /// reporting one terminal Cancelled result. Returns a sender for the mailbox; a second
   /// registration of the same mailbox reports QueueError::ReceiverAlreadyRegistered.
+  /// @tparam Callback invocable as callback(RingEngine&, Result<T>)
+  /// @param engine the ring draining the mailbox
+  /// @param callback invoked once per item on the engine thread
+  /// @return the mailbox sender, or a QueueError on failure
   template <typename Callback>
   [[nodiscard]] tl::expected<MailBoxSender<T>, QueueError> register_with_engine(RingEngine& engine,
                                                                                 Callback&& callback);
@@ -573,6 +731,7 @@ public:
   }
 
   /// True once the mailbox was closed. A moved-from handle reports true.
+  /// @return true when the mailbox is closed or the handle is empty
   [[nodiscard]] bool closed() const {
     if (mailbox_.empty()) {
       return true;
@@ -581,6 +740,7 @@ public:
   }
 
   /// Number of items currently queued.
+  /// @return the queued item count
   [[nodiscard]] std::uint64_t pending_items() const {
     if (mailbox_.empty()) {
       return 0;
@@ -590,6 +750,7 @@ public:
 
   /// File descriptor signalled when an item is enqueued (the mailbox notification
   /// eventfd).
+  /// @return the notification eventfd, or an invalid handle when the receiver is empty
   [[nodiscard]] FileDescriptor notification_fd() const {
     if (mailbox_.empty()) {
       return FileDescriptor{};
@@ -600,6 +761,7 @@ public:
 private:
   template <typename U> friend class MailBox;
 
+  /// @param mailbox the shared mailbox state to receive from
   explicit MailBoxReceiver(AtomicSharedValue<detail::MailBoxState<T>> mailbox) noexcept
       : mailbox_(std::move(mailbox)) {}
 
@@ -621,10 +783,12 @@ public:
   ~MailBox() = default;
 
   /// A copyable view over the producing side of this mailbox.
+  /// @return a sender handle over this mailbox
   [[nodiscard]] MailBoxSender<T> sender_mailbox() const { return MailBoxSender<T>{state_}; }
 
   /// Transfers the consumer side out of the handle. The handle can no longer consume
   /// afterwards; a second claim reports QueueError::ReceiverAlreadyRegistered.
+  /// @return the receiver handle, or a QueueError when already claimed
   [[nodiscard]] tl::expected<MailBoxReceiver<T>, QueueError> receiver_mailbox() {
     if (state_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -637,6 +801,7 @@ public:
   }
 
   /// Non-blocking dequeue (see MailBoxReceiver::try_dequeue).
+  /// @return the oldest item, an empty optional when empty and open, or a QueueError
   [[nodiscard]] tl::expected<std::optional<T>, QueueError> try_dequeue() {
     if (state_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -647,7 +812,9 @@ public:
     return detail::mpsc_try_pop(*state_);
   }
 
-  /// Blocking dequeue (see MailBoxReceiver::dequeue).
+  /// Blocking dequeue (see MailBoxReceiver::dequeue). Fiber-aware when called inside
+  /// an effio fiber.
+  /// @return the next item, or QueueError::Closed / ReceiverAlreadyRegistered
   [[nodiscard]] tl::expected<T, QueueError> dequeue() {
     if (state_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -659,6 +826,8 @@ public:
   }
 
   /// Dequeue with a timeout (see MailBoxReceiver::dequeue_for).
+  /// @param timeout the maximum time to wait
+  /// @return the next item, an empty optional on timeout, or a QueueError
   [[nodiscard]] tl::expected<std::optional<T>, QueueError> dequeue_for(std::chrono::milliseconds timeout) {
     if (state_.empty()) {
       return tl::unexpected(QueueError::Closed);
@@ -670,6 +839,11 @@ public:
   }
 
   /// Arms a drain continuation (see MailBoxReceiver::dequeue_with_continuation).
+  /// @tparam Continuation invocable as continuation(RingEngine&, tl::expected<T, QueueError>)
+  /// @param engine the ring the continuation runs on
+  /// @param continuation the per-item handler
+  /// @param auto_rearm true to keep draining until Closed, false for a single delivery
+  /// @return the OperationId of the armed trigger, or k_invalid_operation_id when done inline
   template <typename Continuation>
   [[nodiscard]] OperationId dequeue_with_continuation(RingEngine& engine, Continuation&& continuation,
                                                       bool auto_rearm = false) {
@@ -688,6 +862,10 @@ public:
 
   /// Registers this mailbox on the engine (see MailBoxReceiver::register_with_engine).
   /// Returns the mailbox sender so producers can publish results.
+  /// @tparam Callback invocable as callback(RingEngine&, Result<T>)
+  /// @param engine the ring draining the mailbox
+  /// @param callback invoked once per item on the engine thread
+  /// @return the mailbox sender, or a QueueError on failure
   template <typename Callback>
   [[nodiscard]] tl::expected<MailBoxSender<T>, QueueError> register_with_engine(RingEngine& engine,
                                                                                 Callback&& callback) {
@@ -702,20 +880,27 @@ public:
   }
 
   /// Non-blocking enqueue (see MailBoxSender::try_enqueue).
+  /// @param value the item to enqueue
+  /// @return true when enqueued, or QueueError::Closed
   [[nodiscard]] tl::expected<bool, QueueError> try_enqueue(T value) {
     return sender_mailbox().try_enqueue(std::move(value));
   }
 
   /// Non-blocking enqueue (the mailbox grows, it cannot be full).
+  /// @param value the item to enqueue
+  /// @return void on success, or QueueError::Closed
   [[nodiscard]] tl::expected<void, QueueError> enqueue(T value) { return sender_mailbox().enqueue(std::move(value)); }
 
   /// Number of items currently queued.
+  /// @return the queued item count
   [[nodiscard]] std::uint64_t pending_items() const { return sender_mailbox().pending_items(); }
 
   /// True once the mailbox was closed. A moved-from handle reports true.
+  /// @return true when the mailbox is closed or the handle is moved-from
   [[nodiscard]] bool closed() const { return sender_mailbox().closed(); }
 
   /// File descriptor signalled when an item is enqueued.
+  /// @return the notification eventfd
   [[nodiscard]] FileDescriptor notification_fd() const { return sender_mailbox().notification_fd(); }
 
   /// Closes the mailbox (both ends) and wakes the consumer. Idempotent.
@@ -753,12 +938,20 @@ private:
   bool owns_consumer_ = false;
 };
 
+/// @tparam T the item type
+/// @param resource pmr memory resource backing the shared state (must not be null)
+/// @return the new MailBox handle
 template <typename T> [[nodiscard]] MailBox<T> make_mailbox(std::pmr::memory_resource* resource) {
   enforce_precondition(resource != nullptr);
   auto state = AtomicSharedValue<detail::MailBoxState<T>>::make_with_allocator(resource, resource);
   return MailBox<T>{state};
 }
 
+/// @tparam T the item type
+/// @tparam Callback invocable as callback(RingEngine&, Result<T>)
+/// @param engine the ring draining the mailbox
+/// @param callback invoked once per item on the engine thread
+/// @return the mailbox sender, or a QueueError on failure
 template <typename T>
 template <typename Callback>
 [[nodiscard]] tl::expected<MailBoxSender<T>, QueueError> MailBoxReceiver<T>::register_with_engine(RingEngine& engine,
@@ -785,5 +978,40 @@ template <typename Callback>
   static_cast<void>(detail::arm_mailbox_receiver(engine, std::move(context)));
   return MailBoxSender<T>{mailbox_};
 }
+
+namespace effio {
+
+/// Splits a MailBox into its producing and consuming halves for direct-style fiber
+/// code. The returned receiver dequeue() is fiber-aware: inside an effio fiber it
+/// suspends the fiber on the mailbox notification eventfd until an item arrives; on a
+/// plain OS thread it blocks that thread instead. Unlike RingEngine::register_mailbox(),
+/// which drains the mailbox through a callback continuation, this returns the
+/// direct-style sender/receiver pair. Precondition: the mailbox's single-consumer side
+/// has not been claimed yet; the claim is taken by this call.
+/// @tparam T the item type
+/// @param mailbox the mailbox to split; the caller keeps ownership of the state through
+/// the returned handles for an lvalue argument
+/// @return a tuple holding the sender and the receiver
+/// @throws std::logic_error when the single-consumer side was already claimed (including
+/// by a previous register_mailbox() call)
+template <typename T>
+[[nodiscard]] std::tuple<MailBoxSender<T>, MailBoxReceiver<T>> register_mailbox(MailBox<T>& mailbox) {
+  tl::expected<MailBoxReceiver<T>, QueueError> receiver = mailbox.receiver_mailbox();
+  enforce_precondition(receiver.has_value());
+  return {mailbox.sender_mailbox(), std::move(*receiver)};
+}
+
+/// Rvalue overload: splits a temporary MailBox. The returned sender and receiver keep
+/// the shared mailbox state alive after the temporary handle is destroyed.
+/// @tparam T the item type
+/// @param mailbox the mailbox to split
+/// @return a tuple holding the sender and the receiver
+/// @throws std::logic_error when the single-consumer side was already claimed
+template <typename T>
+[[nodiscard]] std::tuple<MailBoxSender<T>, MailBoxReceiver<T>> register_mailbox(MailBox<T>&& mailbox) {
+  return register_mailbox(mailbox);
+}
+
+} // namespace effio
 
 } // namespace dojio

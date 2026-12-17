@@ -56,6 +56,7 @@
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/effect_context.hpp>
+#include <dojio/memory_pool.hpp>
 #include <dojio/slot_table.hpp>
 
 namespace dojio::effio {
@@ -70,6 +71,8 @@ using EffectTypeId = const void*;
 
 /// Unique identity of the concrete effect type E (no RTTI, no central enum): the
 /// address of a function-local static is unique per effect type.
+/// @tparam E the effect type
+/// @return a process-unique, RTTI-free identity token for E
 template <EffectType E> [[nodiscard]] inline EffectTypeId effect_type_id() noexcept {
   static const std::uint8_t k_tag = 0;
   return &k_tag;
@@ -79,6 +82,7 @@ template <EffectType E> [[nodiscard]] inline EffectTypeId effect_type_id() noexc
 /// to delegate the effect to the nearest enclosing handler, like returning None
 /// from an OCaml effc clause.
 struct UnhandledTag {};
+/// Constant instance of UnhandledTag, returned by a clause to delegate the effect.
 inline constexpr UnhandledTag unhandled{};
 
 template <typename ResumeT, typename ReturnT> class Continuation;
@@ -200,7 +204,7 @@ template <typename T> [[nodiscard]] void* slot_ptr(BodyResultSlot<T>& slot) noex
 /// Thread-local runtime anchor of the current OS thread.
 struct ThreadEffectRuntime {
   // Declared first so it is destroyed LAST (after `segments` returns all BoxPtrs).
-  std::pmr::unsynchronized_pool_resource segment_pool{};
+  UnsynchronizedPoolResource segment_pool{};
   context::SwitchState main_switch_state{}; ///< SwitchState of the OS thread's native stack
   FiberSegment* current_segment = nullptr;  ///< nullptr on the native stack
   HandlerFrame* current_handler = nullptr;  ///< innermost active HandlerFrame
@@ -283,8 +287,10 @@ struct StackOptions {
 };
 
 /// Sets the thread-local default stack size used when StackOptions::stack_size == 0.
+/// @param bytes the new default usable stack size in bytes
 void set_default_stack_size(std::uint64_t bytes) noexcept;
 /// The thread-local default stack size.
+/// @return the current default usable stack size in bytes
 [[nodiscard]] std::uint64_t default_stack_size() noexcept;
 
 /// Must be called inside any user `catch (...)` block inside a fiber/effect
@@ -312,6 +318,11 @@ inline void check_pending_unwind() { detail::check_pending_unwind(); }
 /// unwind on the active segment and returns `on_unwind_return`, so the C library
 /// cleans up and returns cleanly to C++; the next perform() (or an explicit
 /// check_pending_unwind()) completes the C++ RAII unwinding.
+/// @tparam Fn the C callback callable type
+/// @tparam Ret the callback return type
+/// @param fn the callback to run inside the boundary
+/// @param on_unwind_return the value returned to the C library when an unwind was deferred
+/// @return fn()'s result, or on_unwind_return when a discontinue/exception was deferred
 template <typename Fn, typename Ret> Ret c_callback_boundary(Fn&& fn, Ret on_unwind_return) noexcept {
   try {
     return fn();
@@ -325,6 +336,8 @@ template <typename Fn, typename Ret> Ret c_callback_boundary(Fn&& fn, Ret on_unw
 }
 
 /// Void-returning overload of c_callback_boundary for `extern "C" void cb(...)`.
+/// @tparam Fn the C callback callable type (must return void)
+/// @param fn the callback to run inside the boundary
 template <typename Fn>
   requires(std::is_void_v<std::invoke_result_t<Fn&>>)
 void c_callback_boundary(Fn&& fn) noexcept {
@@ -340,6 +353,10 @@ void c_callback_boundary(Fn&& fn) noexcept {
 /// Suspends the current computation up to the nearest enclosing handler matching
 /// E, returning the value supplied to Continuation::resume(). Zero heap allocation:
 /// the EffectFrame lives on the performing segment's own stack.
+/// @tparam E the effect type (must declare result_type)
+/// @param effect the effect to perform (moved onto the suspended stack frame)
+/// @return the value supplied to Continuation::resume()
+/// Precondition: called inside a fiber/effect computation (a segment with a handler installed).
 template <EffectType E> auto perform(E effect) -> typename std::remove_cvref_t<E>::result_type {
   using CleanE = std::remove_cvref_t<E>;
   using ResultT = typename CleanE::result_type;
@@ -394,15 +411,20 @@ public:
   }
 
   /// O(1) check: true while the runtime still owns the suspended segment.
+  /// @return true when the continuation still owns a live segment
   [[nodiscard]] bool valid() const noexcept {
     return id_ != detail::k_invalid_segment_id && detail::thread_runtime().owns_segment(id_);
   }
+  /// @return true when valid()
   [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
 
   /// Resumes the continuation with `value`. Consumes *this (one-shot).
   /// Note: calling resume() synchronously inside a deep handler clause recurses
   /// one C++ stack frame per resume; prefer a 1-arg value clause or resume_tail()
   /// for loops of many effects in constant O(1) stack space.
+  /// @tparam T the resume value type (defaults to ResumeT)
+  /// @param value the value delivered to the perform() site
+  /// @return the final result of the handled computation
   template <typename T = ResumeT>
     requires(!std::is_void_v<T>)
   ReturnT resume(T value) && {
@@ -416,6 +438,8 @@ public:
   }
 
   /// Resumes a void-resume continuation. Consumes *this (one-shot).
+  /// @tparam T the resume value type (void)
+  /// @return the final result of the handled computation
   template <typename T = ResumeT>
     requires(std::is_void_v<T>)
   ReturnT resume() && {
@@ -428,6 +452,9 @@ public:
 
   /// Tail-resumes the continuation with `value` in constant O(1) stack space.
   /// Must be returned directly from an enclosing deep handler clause. Consumes *this.
+  /// @tparam T the resume value type (defaults to ResumeT)
+  /// @param value the value delivered to the perform() site
+  /// @return a TailResumeTag to return from the enclosing deep handler clause
   template <typename T = ResumeT>
     requires(!std::is_void_v<T>)
   [[nodiscard]] TailResumeTag resume_tail(T value) && {
@@ -442,6 +469,8 @@ public:
 
   /// Tail-resumes a void-resume continuation in constant O(1) stack space.
   /// Must be returned directly from an enclosing deep handler clause. Consumes *this.
+  /// @tparam T the resume value type (void)
+  /// @return a TailResumeTag to return from the enclosing deep handler clause
   template <typename T = ResumeT>
     requires(std::is_void_v<T>)
   [[nodiscard]] TailResumeTag resume_tail() && {
@@ -465,6 +494,8 @@ public:
 
   /// Unwinds the suspended stack by rethrowing `err` at the perform() site.
   /// Consumes *this (one-shot).
+  /// @param err the exception to rethrow at the perform() site
+  /// @return the final result of the handled computation
   ReturnT discontinue_with_exception(std::exception_ptr err) && {
     enforce_precondition(valid());
     const detail::SegmentId id = std::exchange(id_, detail::k_invalid_segment_id);
@@ -510,6 +541,12 @@ template <EffectType E, typename Fn> struct EffectClause {
   Fn fn;
 };
 
+/// Builds an EffectClause binding effect type E to the handler callable fn.
+/// Used inside handlers(...): handlers(on<MyEffect>([](MyEffect& e, auto& k) { ... })).
+/// @tparam E the effect type this clause handles
+/// @tparam Fn the handler callable type
+/// @param fn the handler callable
+/// @return an EffectClause binding E to fn
 template <EffectType E, typename Fn> [[nodiscard]] auto on(Fn&& fn) {
   return EffectClause<E, std::decay_t<Fn>>{std::forward<Fn>(fn)};
 }
@@ -520,6 +557,11 @@ template <typename... Clauses> struct HandlerSet {
   std::tuple<Clauses...> clauses;
 };
 
+/// Bundles the given clauses (from on<E>(...)) into a HandlerSet accepted by
+/// deep::match_with / deep::try_with / shallow::continue_with.
+/// @tparam Clauses the EffectClause types
+/// @param clauses the clauses to bundle
+/// @return a HandlerSet holding the clauses
 template <typename... Clauses> [[nodiscard]] auto handlers(Clauses&&... clauses) {
   return HandlerSet<std::decay_t<Clauses>...>{std::make_tuple(std::forward<Clauses>(clauses)...)};
 }
@@ -535,6 +577,9 @@ enum class DispatchOutcome : std::uint8_t {
 };
 
 /// Safely classifies a consumed continuation without dereferencing a freed segment.
+/// @param seg_id the segment id of the continuation
+/// @param seg the segment pointer observed before the clause ran (may be stale)
+/// @return the DispatchOutcome derived from the segment's current yield status
 [[nodiscard]] inline DispatchOutcome classify_consumed(SegmentId seg_id, const FiberSegment* seg) noexcept {
   if (!thread_runtime().owns_segment(seg_id)) {
     return DispatchOutcome::Final;
@@ -545,6 +590,15 @@ enum class DispatchOutcome : std::uint8_t {
 /// Tries every clause of the handler set against the performed effect. The
 /// factory builds the per-clause continuation handle (deep Continuation or
 /// shallow ShallowContinuation).
+/// @tparam FinalRet the final result type of the handled computation
+/// @tparam HS the HandlerSet type
+/// @tparam Factory the continuation factory type (deep or shallow)
+/// @param eff the active effect frame on the suspended stack
+/// @param seg the suspended segment
+/// @param handler_set the handler clauses to try
+/// @param out receives the final result when the outcome is Final
+/// @param factory builds the per-clause continuation
+/// @return the DispatchOutcome of the dispatch
 template <typename FinalRet, typename HS, typename Factory>
 auto dispatch_effect(EffectFrame* eff, FiberSegment* seg, HS& handler_set, OptionalSlot<FinalRet>& out,
                      Factory&& factory) -> DispatchOutcome {
@@ -906,6 +960,11 @@ template <typename BodyFn> struct ShallowState : SegmentStateBase {
 
 /// Allocates a segment with its stack and state from the thread-local pmr pool,
 /// registers it in the O(1) SlotTable, and returns the raw pointer (owned by the runtime).
+/// @tparam StateT the segment state type
+/// @tparam Args constructor argument types of StateT
+/// @param stack_options stack configuration of the segment
+/// @param args arguments forwarded to the StateT constructor
+/// @return the new segment (owned by the runtime's slot table)
 template <typename StateT, typename... Args> FiberSegment* make_segment(StackOptions stack_options, Args&&... args) {
   ThreadEffectRuntime& rt = thread_runtime();
   const SegmentId id = rt.segments.reserve_id();
@@ -936,6 +995,14 @@ namespace deep {
 /// - body: () -> BodyRet
 /// - retc: (BodyRet) -> FinalRet (for BodyRet == void: () -> FinalRet)
 /// - handler_set: HandlerSet<EffectClause<...>...>
+/// @tparam BodyFn the body callable type, invoked as body() -> BodyRet
+/// @tparam RetFn the return-continuation type, invoked as retc(BodyRet) -> FinalRet
+/// @tparam Clauses the effect clause types
+/// @param body the computation to run on a fresh segment
+/// @param retc the return continuation applied to the body result
+/// @param handler_set the deep handler clauses
+/// @param stack_options stack configuration of the segment
+/// @return the final result of the handled computation
 template <typename BodyFn, typename RetFn, typename... Clauses>
 auto match_with(BodyFn&& body, RetFn&& retc, HandlerSet<Clauses...> handler_set,
                 StackOptions stack_options = StackOptions{}) {
@@ -957,6 +1024,12 @@ auto match_with(BodyFn&& body, RetFn&& retc, HandlerSet<Clauses...> handler_set,
 }
 
 /// Shorthand OCaml Effect.Deep.try_with equivalent (retc is the identity).
+/// @tparam BodyFn the body callable type
+/// @tparam Clauses the effect clause types
+/// @param body the computation to run on a fresh segment
+/// @param handler_set the deep handler clauses
+/// @param stack_options stack configuration of the segment
+/// @return the body result, with effects handled by handler_set
 template <typename BodyFn, typename... Clauses>
 auto try_with(BodyFn&& body, HandlerSet<Clauses...> handler_set, StackOptions stack_options = StackOptions{}) {
   using CleanBody = std::decay_t<BodyFn>;
@@ -970,6 +1043,13 @@ auto try_with(BodyFn&& body, HandlerSet<Clauses...> handler_set, StackOptions st
 }
 
 /// Convenience overload accepting a single EffectClause directly.
+/// @tparam BodyFn the body callable type
+/// @tparam E the effect type of the clause
+/// @tparam Fn the clause callable type
+/// @param body the computation to run on a fresh segment
+/// @param clause the single effect clause
+/// @param stack_options stack configuration of the segment
+/// @return the body result, with the effect handled by clause
 template <typename BodyFn, EffectType E, typename Fn>
 auto try_with(BodyFn&& body, EffectClause<E, Fn> clause, StackOptions stack_options = StackOptions{}) {
   return try_with(std::forward<BodyFn>(body), handlers(std::move(clause)), stack_options);
@@ -1007,9 +1087,11 @@ public:
   }
 
   /// O(1) check: true while the runtime still owns the suspended segment.
+  /// @return true when the continuation still owns a live segment
   [[nodiscard]] bool valid() const noexcept {
     return id_ != effdetail::k_invalid_segment_id && effdetail::thread_runtime().owns_segment(id_);
   }
+  /// @return true when valid()
   [[nodiscard]] explicit operator bool() const noexcept { return valid(); }
 
   /// Unwinds the suspended stack cleanly (running all destructors). Consumes *this.
@@ -1139,6 +1221,10 @@ auto drive_shallow(effdetail::FiberSegment* seg, RetFn& retc, HS& handler_set) -
 } // namespace detail
 
 /// Creates an unstarted shallow fiber for `body` (like OCaml Effect.Shallow.fiber).
+/// @tparam BodyFn the body callable type
+/// @param body the computation to run when the fiber is resumed
+/// @param stack_options stack configuration of the segment
+/// @return a ShallowContinuation to drive the fiber step by step with continue_with()
 template <typename BodyFn>
 auto fiber(BodyFn&& body, StackOptions stack_options = StackOptions{})
     -> ShallowContinuation<void, std::invoke_result_t<std::decay_t<BodyFn>&>> {
@@ -1151,6 +1237,15 @@ auto fiber(BodyFn&& body, StackOptions stack_options = StackOptions{})
 
 /// Resumes `k` for at most ONE effect step under `(retc, handler_set)`.
 /// The handler clauses receive `(E, ShallowContinuation<E::result_type, BodyRet>&)`.
+/// @tparam ResumeT the resume value type of k
+/// @tparam BodyRet the body return type of the fiber
+/// @tparam RetFn the return-continuation type
+/// @tparam Clauses the effect clause types
+/// @param k the shallow continuation to resume (consumed)
+/// @param value the value delivered to the perform() site
+/// @param retc the return continuation applied to the body result
+/// @param handler_set the handler clauses for the next single effect step
+/// @return the final result of the fiber when it completes
 template <typename ResumeT, typename BodyRet, typename RetFn, typename... Clauses>
 auto continue_with(ShallowContinuation<ResumeT, BodyRet> k, ResumeT value, RetFn&& retc,
                    HandlerSet<Clauses...> handler_set) {
@@ -1171,6 +1266,13 @@ auto continue_with(ShallowContinuation<ResumeT, BodyRet> k, ResumeT value, RetFn
 }
 
 /// Void-resume overload of continue_with.
+/// @tparam BodyRet the body return type of the fiber
+/// @tparam RetFn the return-continuation type
+/// @tparam Clauses the effect clause types
+/// @param k the shallow continuation to resume (consumed)
+/// @param retc the return continuation applied to the body result
+/// @param handler_set the handler clauses for the next single effect step
+/// @return the final result of the fiber when it completes
 template <typename BodyRet, typename RetFn, typename... Clauses>
 auto continue_with(ShallowContinuation<void, BodyRet> k, RetFn&& retc, HandlerSet<Clauses...> handler_set) {
   using CleanRet = std::decay_t<RetFn>;

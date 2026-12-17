@@ -5,7 +5,7 @@
  *
  * Permission is hereby granted, free of charge, to any person or organization
  * obtaining a copy of the software and accompanying documentation covered by
- * this license (the "Software") to use, reproduce, display, distribute,
+ * this license (the "Software"), to use, reproduce, display, distribute,
  * execute, and transmit the Software, and to prepare derivative works of the
  * Software, and to permit third-parties to whom the Software is furnished to
  * do so, all subject to the following:
@@ -72,12 +72,35 @@ std::unique_ptr<dojio::RingEngine> make_engine() {
 }
 
 ValueActor make_value_actor(dojio::MultiActorOptions options = dojio::MultiActorOptions{}) {
-  auto input = dojio::make_multi_mailbox<std::uint64_t>();
   return dojio::make_multi_actor<std::uint64_t, std::uint64_t>(
-      std::move(input), [](std::uint64_t value) -> std::uint64_t { return value * 2; }, options);
+      [](std::uint64_t value) -> std::uint64_t { return value * 2; }, options);
 }
 
-/// Accumulates the results delivered by a registered output mailbox.
+/// One reply mailbox registered on the engine, exposing the sender that tasks must carry.
+struct ActorReply {
+  dojio::MailBoxSender<ActorResult> sender;
+};
+
+/// Creates a reply mailbox, registers its receiver on the engine, and unwraps the actor
+/// result envelopes before invoking callback.
+template <typename Callback> ActorReply make_reply(dojio::RingEngine& engine, Callback&& callback) {
+  auto mailbox = dojio::make_mailbox<ActorResult>();
+  auto receiver = mailbox.receiver_mailbox();
+  REQUIRE(receiver.has_value());
+  auto adapter = [cb = std::forward<Callback>(callback)](dojio::RingEngine& ring,
+                                                         dojio::Result<ActorResult> envelope) mutable {
+    if (envelope.has_value()) {
+      cb(ring, std::move(*envelope));
+      return;
+    }
+    cb(ring, tl::unexpected(dojio::ErrorCode{dojio::Cancelled{}}));
+  };
+  auto registered = receiver->register_with_engine(engine, std::move(adapter));
+  REQUIRE(registered.has_value());
+  return ActorReply{*registered};
+}
+
+/// Accumulates the results delivered by a registered reply mailbox.
 struct ResultSink {
   void operator()(dojio::RingEngine&, ActorResult result) {
     if (result.has_value()) {
@@ -103,62 +126,52 @@ TEST_CASE("make_multi_actor builds a default one worker team") {
 
   CHECK(actor.thread_count() == 1);
   CHECK_FALSE(actor.closed());
-  CHECK(actor.pending_items() == 0);
 
   ResultSink sink;
-  auto registration = actor.register_results(*engine, std::ref(sink));
-  REQUIRE(registration.has_value());
-  auto sender = *registration;
+  ActorReply reply = make_reply(*engine, std::ref(sink));
 
-  const dojio::OperationId id = dojio::offload_on(*engine, actor, std::uint64_t{21});
+  const dojio::OperationId id = dojio::offload_on(*engine, actor, std::uint64_t{21}, reply.sender);
   CHECK(id == dojio::k_invalid_operation_id);
   REQUIRE(poll_until(*engine, [&sink] { return sink.successes.load() == 1; }, std::chrono::seconds{5}));
   REQUIRE(sink.values.size() == 1);
   CHECK(sink.values[0] == 42);
 
-  sender.close();
+  reply.sender.close();
   REQUIRE(poll_until(*engine, [&sink] { return sink.closed; }, std::chrono::seconds{5}));
 }
 
 TEST_CASE("make_multi_actor validates its options") {
-  auto input = dojio::make_multi_mailbox<std::uint64_t>();
   auto processor = [](std::uint64_t value) { return value; };
 
   CHECK_THROWS_AS((dojio::make_multi_actor<std::uint64_t, std::uint64_t>(
-                      std::move(input), processor,
-                      dojio::MultiActorOptions{.min_threads = 0, .max_threads = 1, .nominal_threads = 1})),
+                      processor, dojio::MultiActorOptions{.min_threads = 0, .max_threads = 1, .nominal_threads = 1})),
                   std::logic_error);
-  auto other_input = dojio::make_multi_mailbox<std::uint64_t>();
   CHECK_THROWS_AS((dojio::make_multi_actor<std::uint64_t, std::uint64_t>(
-                      std::move(other_input), processor,
-                      dojio::MultiActorOptions{.min_threads = 2, .max_threads = 1, .nominal_threads = 1})),
+                      processor, dojio::MultiActorOptions{.min_threads = 2, .max_threads = 1, .nominal_threads = 1})),
                   std::logic_error);
 }
 
 TEST_CASE("a processor returning Result<Out> forwards its error") {
   std::unique_ptr<dojio::RingEngine> engine = make_engine();
-  auto input = dojio::make_multi_mailbox<std::uint64_t>();
-  auto actor =
-      dojio::make_multi_actor<std::uint64_t, std::uint64_t>(std::move(input), [](std::uint64_t value) -> ActorResult {
-        if (value == 0) {
-          return tl::unexpected(dojio::ErrorCode{dojio::IoError{-22}});
-        }
-        return value;
-      });
+  auto actor = dojio::make_multi_actor<std::uint64_t, std::uint64_t>([](std::uint64_t value) -> ActorResult {
+    if (value == 0) {
+      return tl::unexpected(dojio::ErrorCode{dojio::IoError{-22}});
+    }
+    return value;
+  });
 
   std::uint64_t successes = 0;
   std::uint64_t failures = 0;
-  auto registration = actor.register_results(*engine, [&successes, &failures](dojio::RingEngine&, ActorResult result) {
+  ActorReply reply = make_reply(*engine, [&successes, &failures](dojio::RingEngine&, ActorResult result) {
     if (result.has_value()) {
       successes += 1;
       return;
     }
     failures += 1;
   });
-  REQUIRE(registration.has_value());
 
-  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{0}));
-  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{5}));
+  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{0}, reply.sender));
+  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{5}, reply.sender));
   REQUIRE(poll_until(*engine, [&successes, &failures] { return successes + failures >= 2; }, std::chrono::seconds{5}));
   CHECK(successes == 1);
   CHECK(failures == 1);
@@ -166,9 +179,7 @@ TEST_CASE("a processor returning Result<Out> forwards its error") {
 
 TEST_CASE("out-of-order completions keep their request identity") {
   std::unique_ptr<dojio::RingEngine> engine = make_engine();
-  auto input = dojio::make_multi_mailbox<std::uint64_t>();
   auto actor = dojio::make_multi_actor<std::uint64_t, std::uint64_t>(
-      std::move(input),
       [](std::uint64_t value) -> std::uint64_t {
         std::this_thread::sleep_for(std::chrono::milliseconds{static_cast<std::int64_t>(value % 3U) * 2});
         return value;
@@ -176,16 +187,15 @@ TEST_CASE("out-of-order completions keep their request identity") {
       dojio::MultiActorOptions{.min_threads = 2, .max_threads = 2, .nominal_threads = 2});
 
   std::vector<std::uint64_t> received;
-  auto registration = actor.register_results(*engine, [&received](dojio::RingEngine&, ActorResult result) {
+  ActorReply reply = make_reply(*engine, [&received](dojio::RingEngine&, ActorResult result) {
     if (result.has_value()) {
       received.push_back(*result);
     }
   });
-  REQUIRE(registration.has_value());
 
   constexpr std::uint64_t k_total = 12;
   for (std::uint64_t value = 0; value < k_total; ++value) {
-    static_cast<void>(dojio::offload_on(*engine, actor, value));
+    static_cast<void>(dojio::offload_on(*engine, actor, value, reply.sender));
   }
   REQUIRE(poll_until(*engine, [&received] { return received.size() == k_total; }, std::chrono::seconds{10}));
   std::vector<std::uint64_t> sorted = received;
@@ -195,33 +205,31 @@ TEST_CASE("out-of-order completions keep their request identity") {
   }
 }
 
-TEST_CASE("register_results accepts a move-only callback") {
+TEST_CASE("a reply mailbox registration accepts a move-only callback") {
   std::unique_ptr<dojio::RingEngine> engine = make_engine();
   ValueActor actor = make_value_actor();
 
   std::atomic<std::uint64_t> successes{0};
   auto token = std::make_unique<std::uint64_t>(7);
-  auto registration =
-      actor.register_results(*engine, [state = std::move(token), &successes](dojio::RingEngine&, ActorResult result) {
+  ActorReply reply =
+      make_reply(*engine, [state = std::move(token), &successes](dojio::RingEngine&, ActorResult result) {
         if (result.has_value() && *state == 7) {
           successes.fetch_add(1);
         }
       });
-  REQUIRE(registration.has_value());
 
-  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{3}));
+  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{3}, reply.sender));
   REQUIRE(poll_until(*engine, [&successes] { return successes.load() == 1; }, std::chrono::seconds{5}));
+  static_cast<void>(reply);
 }
 
 TEST_CASE("offload_on waits for capacity on a bounded input without blocking the engine") {
   std::unique_ptr<dojio::RingEngine> engine = make_engine();
-  auto input = dojio::make_multi_mailbox<std::uint64_t>(dojio::MultiMailBoxOptions{.max_items = 1});
 
   std::atomic<bool> started{false};
   std::atomic<bool> gate{false};
   std::atomic<std::uint64_t> invocations{0};
   auto actor = dojio::make_multi_actor<std::uint64_t, std::uint64_t>(
-      std::move(input),
       [&started, &gate, &invocations](std::uint64_t value) -> std::uint64_t {
         invocations.fetch_add(1);
         started.store(true);
@@ -230,23 +238,25 @@ TEST_CASE("offload_on waits for capacity on a bounded input without blocking the
         }
         return value;
       },
-      dojio::MultiActorOptions{.min_threads = 1, .max_threads = 1, .nominal_threads = 1});
+      dojio::MultiActorOptions{.min_threads = 1,
+                               .max_threads = 1,
+                               .nominal_threads = 1,
+                               .input_mailbox = dojio::MultiMailBoxOptions{.max_items = 1}});
 
   std::uint64_t successes = 0;
-  auto registration = actor.register_results(*engine, [&successes](dojio::RingEngine&, ActorResult result) {
+  ActorReply reply = make_reply(*engine, [&successes](dojio::RingEngine&, ActorResult result) {
     if (result.has_value()) {
       successes += 1;
     }
   });
-  REQUIRE(registration.has_value());
 
   // first item is taken by the blocked worker, second fills the one slot input queue
-  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{1}));
+  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{1}, reply.sender));
   REQUIRE(poll_until(*engine, [&started] { return started.load(); }, std::chrono::seconds{5}));
-  CHECK(dojio::offload_on(*engine, actor, std::uint64_t{2}) == dojio::k_invalid_operation_id);
+  CHECK(dojio::offload_on(*engine, actor, std::uint64_t{2}, reply.sender) == dojio::k_invalid_operation_id);
 
   // third item cannot be enqueued: the offload arms an enqueue continuation
-  const dojio::OperationId waiting = dojio::offload_on(*engine, actor, std::uint64_t{3});
+  const dojio::OperationId waiting = dojio::offload_on(*engine, actor, std::uint64_t{3}, reply.sender);
   REQUIRE(waiting != dojio::k_invalid_operation_id);
   CHECK(engine->cancel(waiting));
 
@@ -260,9 +270,7 @@ TEST_CASE("close drains the accepted work but cancels queued work on destruction
 
   std::atomic<bool> started{false};
   std::atomic<std::uint64_t> invocations{0};
-  auto input = dojio::make_multi_mailbox<std::uint64_t>();
   auto actor = dojio::make_multi_actor<std::uint64_t, std::uint64_t>(
-      std::move(input),
       [&started, &invocations](std::uint64_t value) -> std::uint64_t {
         invocations.fetch_add(1);
         started.store(true);
@@ -273,36 +281,29 @@ TEST_CASE("close drains the accepted work but cancels queued work on destruction
 
   std::uint64_t successes = 0;
   std::uint64_t cancelled = 0;
-  bool finished = false;
-  auto registration =
-      actor.register_results(*engine, [&successes, &cancelled, &finished](dojio::RingEngine&, ActorResult result) {
-        if (result.has_value()) {
-          successes += 1;
-          return;
-        }
-        if (result.error() == dojio::ErrorCode{dojio::Cancelled{}}) {
-          cancelled += 1;
-          return;
-        }
-        finished = true;
-      });
-  REQUIRE(registration.has_value());
+  ActorReply reply = make_reply(*engine, [&successes, &cancelled](dojio::RingEngine&, ActorResult result) {
+    if (result.has_value()) {
+      successes += 1;
+      return;
+    }
+    if (result.error() == dojio::ErrorCode{dojio::Cancelled{}}) {
+      cancelled += 1;
+    }
+  });
 
   constexpr std::uint64_t k_total = 40;
   for (std::uint64_t value = 0; value < k_total; ++value) {
-    static_cast<void>(dojio::offload_on(*engine, actor, value));
+    static_cast<void>(dojio::offload_on(*engine, actor, value, reply.sender));
   }
   REQUIRE(poll_until(*engine, [&started] { return started.load(); }, std::chrono::seconds{5}));
 
   { ValueActor owned = std::move(actor); } // destructor: stops the worker, cancels everything still queued
 
-  // k_total per-item results plus the terminal Cancelled produced by the mailbox close
   REQUIRE(poll_until(
-      *engine, [&successes, &cancelled] { return successes + cancelled == k_total + 1; }, std::chrono::seconds{10}));
+      *engine, [&successes, &cancelled] { return successes + cancelled == k_total; }, std::chrono::seconds{10}));
   CHECK(successes == 0);
-  CHECK(cancelled == k_total + 1);
+  CHECK(cancelled == k_total);
   CHECK(invocations.load() == 1);
-  CHECK_FALSE(finished);
 }
 
 TEST_CASE("destruction replaces the result of a running processor with Cancelled") {
@@ -310,9 +311,8 @@ TEST_CASE("destruction replaces the result of a running processor with Cancelled
 
   std::atomic<bool> started{false};
   std::atomic<bool> gate{false};
-  auto input = dojio::make_multi_mailbox<std::uint64_t>();
-  ValueActor actor = dojio::make_multi_actor<std::uint64_t, std::uint64_t>(
-      std::move(input), [&started, &gate](std::uint64_t value) -> std::uint64_t {
+  ValueActor actor =
+      dojio::make_multi_actor<std::uint64_t, std::uint64_t>([&started, &gate](std::uint64_t value) -> std::uint64_t {
         started.store(true);
         while (!gate.load()) {
           std::this_thread::sleep_for(std::chrono::milliseconds{1});
@@ -321,11 +321,10 @@ TEST_CASE("destruction replaces the result of a running processor with Cancelled
       });
 
   std::optional<ActorResult> received;
-  auto registration = actor.register_results(
-      *engine, [&received](dojio::RingEngine&, ActorResult result) { received = std::move(result); });
-  REQUIRE(registration.has_value());
+  ActorReply reply =
+      make_reply(*engine, [&received](dojio::RingEngine&, ActorResult result) { received = std::move(result); });
 
-  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{9}));
+  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{9}, reply.sender));
   REQUIRE(poll_until(*engine, [&started] { return started.load(); }, std::chrono::seconds{5}));
 
   std::optional<ValueActor> holder{std::move(actor)};
@@ -343,9 +342,7 @@ TEST_CASE("destruction replaces the result of a running processor with Cancelled
 
 TEST_CASE("MultiActor scales above nominal and retires the extra workers") {
   std::unique_ptr<dojio::RingEngine> engine = make_engine();
-  auto input = dojio::make_multi_mailbox<std::uint64_t>();
   ValueActor actor = dojio::make_multi_actor<std::uint64_t, std::uint64_t>(
-      std::move(input),
       [](std::uint64_t value) -> std::uint64_t {
         std::this_thread::sleep_for(std::chrono::milliseconds{10});
         return value;
@@ -354,19 +351,15 @@ TEST_CASE("MultiActor scales above nominal and retires the extra workers") {
           .min_threads = 1, .max_threads = 4, .nominal_threads = 1, .teardown_time = std::chrono::milliseconds{50}});
 
   std::uint64_t successes = 0;
-  bool closed = false;
-  auto registration = actor.register_results(*engine, [&successes, &closed](dojio::RingEngine&, ActorResult result) {
+  ActorReply reply = make_reply(*engine, [&successes](dojio::RingEngine&, ActorResult result) {
     if (result.has_value()) {
       successes += 1;
-      return;
     }
-    closed = true;
   });
-  REQUIRE(registration.has_value());
 
   constexpr std::uint64_t k_total = 64;
   for (std::uint64_t value = 0; value < k_total; ++value) {
-    static_cast<void>(dojio::offload_on(*engine, actor, value));
+    static_cast<void>(dojio::offload_on(*engine, actor, value, reply.sender));
   }
   REQUIRE(poll_until(*engine, [&actor] { return actor.thread_count() > 1; }, std::chrono::seconds{5}));
   CHECK(actor.thread_count() <= 4);
@@ -376,26 +369,25 @@ TEST_CASE("MultiActor scales above nominal and retires the extra workers") {
   CHECK(actor.thread_count() == 1);
 }
 
-TEST_CASE("a copied sender submits work and wakes the worker team") {
+TEST_CASE("copied senders submit work from concurrent producers") {
   std::unique_ptr<dojio::RingEngine> engine = make_engine();
   ValueActor actor = make_value_actor();
 
   std::uint64_t successes = 0;
-  auto registration = actor.register_results(*engine, [&successes](dojio::RingEngine&, ActorResult result) {
+  ActorReply reply = make_reply(*engine, [&successes](dojio::RingEngine&, ActorResult result) {
     if (result.has_value()) {
       successes += 1;
     }
   });
-  REQUIRE(registration.has_value());
 
   constexpr std::uint64_t k_producers = 4;
   constexpr std::uint64_t k_per_producer = 16;
   constexpr std::uint64_t k_total = k_producers * k_per_producer;
   std::vector<std::thread> producers;
   for (std::uint64_t index = 0; index < k_producers; ++index) {
-    producers.emplace_back([sender = actor.sender_mailbox(), index]() mutable {
+    producers.emplace_back([&actor, sender = reply.sender, index]() mutable {
       for (std::uint64_t value = 0; value < k_per_producer; ++value) {
-        auto pushed = sender.try_enqueue(index * k_per_producer + value);
+        auto pushed = actor.try_enqueue(index * k_per_producer + value, sender);
         REQUIRE(pushed.has_value());
       }
     });
@@ -407,29 +399,24 @@ TEST_CASE("a copied sender submits work and wakes the worker team") {
   REQUIRE(poll_until(*engine, [&successes] { return successes == k_total; }, std::chrono::seconds{10}));
 }
 
-TEST_CASE("close lets the accepted work finish and then closes the output mailbox") {
+TEST_CASE("close lets the accepted work finish and delivers every reply") {
   std::unique_ptr<dojio::RingEngine> engine = make_engine();
   ValueActor actor = make_value_actor();
 
   std::uint64_t successes = 0;
-  bool closed = false;
-  auto registration = actor.register_results(*engine, [&successes, &closed](dojio::RingEngine&, ActorResult result) {
+  ActorReply reply = make_reply(*engine, [&successes](dojio::RingEngine&, ActorResult result) {
     if (result.has_value()) {
       successes += 1;
-      return;
     }
-    closed = true;
   });
-  REQUIRE(registration.has_value());
 
   constexpr std::uint64_t k_total = 16;
   for (std::uint64_t value = 0; value < k_total; ++value) {
-    static_cast<void>(dojio::offload_on(*engine, actor, value));
+    static_cast<void>(dojio::offload_on(*engine, actor, value, reply.sender));
   }
   actor.close();
   CHECK(actor.closed());
-  REQUIRE(poll_until(*engine, [&successes, &closed] { return closed; }, std::chrono::seconds{10}));
-  CHECK(successes == k_total);
+  REQUIRE(poll_until(*engine, [&successes] { return successes == k_total; }, std::chrono::seconds{10}));
 }
 
 TEST_CASE("the callback always runs on the RingEngine thread") {
@@ -438,18 +425,111 @@ TEST_CASE("the callback always runs on the RingEngine thread") {
 
   std::thread::id callback_thread{};
   std::uint64_t successes = 0;
-  auto registration =
-      actor.register_results(*engine, [&callback_thread, &successes](dojio::RingEngine&, ActorResult result) {
-        callback_thread = std::this_thread::get_id();
-        if (result.has_value()) {
-          successes += 1;
-        }
-      });
-  REQUIRE(registration.has_value());
+  ActorReply reply = make_reply(*engine, [&callback_thread, &successes](dojio::RingEngine&, ActorResult result) {
+    callback_thread = std::this_thread::get_id();
+    if (result.has_value()) {
+      successes += 1;
+    }
+  });
 
-  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{1}));
+  static_cast<void>(dojio::offload_on(*engine, actor, std::uint64_t{1}, reply.sender));
   REQUIRE(poll_until(*engine, [&successes] { return successes == 1; }, std::chrono::seconds{5}));
   CHECK(callback_thread == std::this_thread::get_id());
+}
+
+TEST_CASE("tasks can reply to distinct MailBox and MultiMailBox senders") {
+  std::unique_ptr<dojio::RingEngine> engine = make_engine();
+  ValueActor actor = make_value_actor();
+  auto mailbox = dojio::make_mailbox<ActorResult>();
+  auto multi_mailbox = dojio::make_multi_mailbox<ActorResult>();
+  auto [mail_sender, mail_receiver] = dojio::effio::register_mailbox(mailbox);
+  auto multi_sender = multi_mailbox.sender_mailbox();
+  auto multi_receiver = multi_mailbox.receiver_mailbox();
+
+  REQUIRE(actor.enqueue(std::uint64_t{2}, mail_sender).has_value());
+  CHECK(dojio::offload_on(*engine, actor, std::uint64_t{3}, multi_sender) == dojio::k_invalid_operation_id);
+
+  auto result = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 64}}, [&] {
+    auto first = mail_receiver.dequeue();
+    auto second = multi_receiver.dequeue();
+    if (!first.has_value() || !second.has_value() || !first->has_value() || !second->has_value()) {
+      return false;
+    }
+    return **first == 4 && **second == 6;
+  });
+  REQUIRE(result.has_value());
+  CHECK(*result);
+}
+
+TEST_CASE("a bounded reply mailbox back-pressures the workers instead of losing results") {
+  // One slot for two replies: the second worker must wait for the consumer, never drop
+  // its Result<Out> (every accepted input produces exactly one reply).
+  auto mailbox = dojio::make_multi_mailbox<ActorResult>(dojio::MultiMailBoxOptions{.max_items = 1});
+  dojio::MultiMailBoxSender<ActorResult> sender = mailbox.sender_mailbox();
+  dojio::MultiMailBoxReceiver<ActorResult> receiver = mailbox.receiver_mailbox();
+  ValueActor actor =
+      make_value_actor(dojio::MultiActorOptions{.min_threads = 2, .max_threads = 2, .nominal_threads = 2});
+
+  REQUIRE(actor.enqueue(std::uint64_t{1}, sender).has_value());
+  REQUIRE(actor.enqueue(std::uint64_t{2}, sender).has_value());
+
+  std::vector<std::uint64_t> values;
+  for (std::uint64_t remaining = 2; remaining > 0; --remaining) {
+    auto delivered = receiver.dequeue_for(std::chrono::seconds{10});
+    REQUIRE(delivered.has_value());
+    REQUIRE(delivered->has_value());
+    const std::optional<ActorResult>& result = *delivered;
+    REQUIRE(result->has_value());
+    values.push_back(**result);
+  }
+  std::sort(values.begin(), values.end());
+  CHECK(values == std::vector<std::uint64_t>{2, 4});
+  actor.close();
+}
+
+TEST_CASE("closing a full bounded reply mailbox releases a worker parked on it") {
+  // The single worker blocks publishing a reply into a full bounded mailbox: closing
+  // that mailbox must release it (dropping the reply) instead of freezing the team.
+  std::unique_ptr<dojio::RingEngine> engine = make_engine();
+  auto mailbox = dojio::make_multi_mailbox<ActorResult>(dojio::MultiMailBoxOptions{.max_items = 1});
+  dojio::MultiMailBoxSender<ActorResult> sender = mailbox.sender_mailbox();
+  dojio::MultiMailBoxReceiver<ActorResult> receiver = mailbox.receiver_mailbox();
+  ValueActor actor =
+      make_value_actor(dojio::MultiActorOptions{.min_threads = 1, .max_threads = 1, .nominal_threads = 1});
+
+  REQUIRE(actor.enqueue(std::uint64_t{1}, sender).has_value()); // fills the single slot
+  REQUIRE(actor.enqueue(std::uint64_t{2}, sender).has_value()); // parks the only worker
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (receiver.pending_items() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  REQUIRE(receiver.pending_items() == 1);
+  // give the worker the time to park on the now full mailbox
+  std::this_thread::sleep_for(std::chrono::milliseconds{50});
+
+  mailbox.close();
+  // the parked worker resumes, drops its closed-mailbox reply (dropping every accepted
+  // item would leave exactly one) and picks up the next task instead of staying stuck
+  std::uint64_t successes = 0;
+  ActorReply fresh = make_reply(*engine, [&successes](dojio::RingEngine&, ActorResult result) {
+    if (result.has_value()) {
+      successes += 1;
+    }
+  });
+  REQUIRE(actor.enqueue(std::uint64_t{3}, fresh.sender).has_value());
+  REQUIRE(poll_until(*engine, [&successes] { return successes == 1; }, std::chrono::seconds{5}));
+
+  // the reply accepted before the close stays consumable, then the mailbox reports Closed
+  std::uint64_t delivered = 0;
+  for (;;) {
+    auto item = receiver.try_dequeue();
+    if (!item.has_value() || !item->has_value()) {
+      break;
+    }
+    REQUIRE((**item).has_value());
+    delivered += 1;
+  }
+  CHECK(delivered == 1);
 }
 
 TEST_CASE("moving a MultiActor into another tears the replaced team down") {
@@ -462,10 +542,9 @@ TEST_CASE("moving a MultiActor into another tears the replaced team down") {
   first = std::move(second);
 
   ResultSink sink;
-  auto registration = first.register_results(*engine, std::ref(sink));
-  REQUIRE(registration.has_value());
+  ActorReply reply = make_reply(*engine, std::ref(sink));
 
-  static_cast<void>(dojio::offload_on(*engine, first, std::uint64_t{4}));
+  static_cast<void>(dojio::offload_on(*engine, first, std::uint64_t{4}, reply.sender));
   REQUIRE(poll_until(*engine, [&sink] { return sink.successes.load() == 1; }, std::chrono::seconds{5}));
   REQUIRE(sink.values.size() == 1);
   CHECK(sink.values[0] == 8);
@@ -476,18 +555,15 @@ TEST_CASE("an enqueue after close is refused and produces no worker result") {
   ValueActor actor = make_value_actor();
 
   std::uint64_t callbacks = 0;
-  auto registration =
-      actor.register_results(*engine, [&callbacks](dojio::RingEngine&, ActorResult) { callbacks += 1; });
-  REQUIRE(registration.has_value());
+  ActorReply reply = make_reply(*engine, [&callbacks](dojio::RingEngine&, ActorResult) { callbacks += 1; });
 
   actor.close();
   CHECK(actor.closed());
-  auto refused = actor.try_enqueue(std::uint64_t{1});
+  auto refused = actor.try_enqueue(std::uint64_t{1}, reply.sender);
   REQUIRE_FALSE(refused.has_value());
   CHECK(refused.error() == dojio::QueueError::Closed);
-  CHECK(dojio::offload_on(*engine, actor, std::uint64_t{2}) == dojio::k_invalid_operation_id);
+  CHECK(dojio::offload_on(*engine, actor, std::uint64_t{2}, reply.sender) == dojio::k_invalid_operation_id);
 
-  // only the terminal Cancelled of the closed output mailbox is delivered
-  REQUIRE(poll_until(*engine, [&callbacks] { return callbacks >= 1; }, std::chrono::seconds{5}));
-  CHECK(callbacks == 1);
+  static_cast<void>(engine->poll(std::uint64_t{16}));
+  CHECK(callbacks == 0);
 }

@@ -139,6 +139,12 @@ std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] std::int32_t flags) {
   return 0;
 }
 
+/// Converts a kernel-filled struct statx buffer (from IORING_OP_STATX with
+/// AT_EMPTY_PATH) into the equivalent struct stat.
+///
+/// SECURITY: `data` is kernel-written and only `size` bytes of it are trusted: the
+/// copy is skipped entirely when the buffer is smaller than struct statx (a zeroed
+/// stat is returned), and the memcpy is bounded by sizeof(struct statx).
 struct stat statx_to_stat([[maybe_unused]] const void* data, [[maybe_unused]] std::uint64_t size) {
   struct stat tmp {};
 #if defined(__linux__)

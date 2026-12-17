@@ -195,8 +195,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         LIBS dojio fmt::fmt Threads::Threads
     )
 
-    # MailBox (MPSC) and MultiActor exercise the mailbox drain through register_mailbox
-    # and the worker team, so they need a working eventfd and ring engine too
+    # MailBox (MPSC) exercises the mailbox drain through register_mailbox, and the
+    # MultiActor tests exercise the worker team and reply mailboxes; both need a working
+    # eventfd and ring engine
     dojio_add_test(dojio_mailbox_tests
         SOURCES "tests/entry_point_unit_test.cpp" "tests/test_mailbox.cpp"
         LIBS dojio fmt::fmt Threads::Threads
@@ -204,6 +205,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     dojio_add_test(dojio_multi_actor_tests
         SOURCES "tests/entry_point_unit_test.cpp" "tests/test_multi_actor.cpp"
+        LIBS dojio fmt::fmt Threads::Threads
+    )
+
+    # the pool resources are shared between threads by design, so their target needs the
+    # thread library
+    dojio_add_test(dojio_pool_resource_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_pool_resource.cpp"
         LIBS dojio fmt::fmt Threads::Threads
     )
 
@@ -229,27 +237,27 @@ dojio_add_bench(nanobench_effect
 )
 
 # demos
-dojio_add_demo(demo_udp_pingpong
-    SOURCES "demos/udp_pingpong.cpp"
+dojio_add_demo(demo_async_udp_pingpong
+    SOURCES "demos/async_udp_pingpong.cpp"
     LIBS dojio fmt::fmt
 )
-dojio_add_demo(demo_tcp_hello
-    SOURCES "demos/tcp_hello.cpp"
+dojio_add_demo(demo_async_tcp_hello
+    SOURCES "demos/async_tcp_hello.cpp"
     LIBS dojio fmt::fmt
 )
-dojio_add_demo(demo_file_rw
-    SOURCES "demos/demo_file_rw.cpp"
+dojio_add_demo(demo_async_file_rw
+    SOURCES "demos/async_file_rw.cpp"
     LIBS dojio fmt::fmt
 )
 # the directory operations are Linux-only (getdents64), so is their demo
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    dojio_add_demo(demo_find
-        SOURCES "demos/demo_find.cpp"
+    dojio_add_demo(demo_async_find
+        SOURCES "demos/async_find.cpp"
         LIBS dojio fmt::fmt
     )
     # asynchronous recursive SHA-256: RingEngine streaming + MultiActor checksum pool
-    dojio_add_demo(demo_sha256
-        SOURCES "demos/demo_sha256.cpp"
+    dojio_add_demo(demo_async_sha256
+        SOURCES "demos/async_sha256.cpp"
         LIBS dojio fmt::fmt
     )
 endif()
@@ -273,31 +281,44 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         SOURCES "demos/effio_find.cpp"
         LIBS dojio fmt::fmt
     )
+    # two effio::run schedulers on two threads ping-pong through mailboxes
+    dojio_add_demo(effio_demo_interthread
+        SOURCES "demos/effio_demo_interthread.cpp"
+        LIBS dojio fmt::fmt
+    )
+    dojio_add_demo(demo_effio_sha256
+        SOURCES "demos/effio_sha256.cpp"
+        LIBS dojio fmt::fmt
+    )
 endif()
 
 # the demos are end-to-end programs: running them through CTest exercises the whole
 # io_uring path. They require io_uring, so the tests are limited to Linux; a test
 # passes when the demo exits with status 0.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_test(NAME demo_udp_pingpong_test COMMAND demo_udp_pingpong 200 64)
-    add_test(NAME demo_tcp_hello_test COMMAND demo_tcp_hello 2 500 42123)
-    add_test(NAME demo_file_rw_test COMMAND demo_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
-    add_test(NAME demo_find_test COMMAND demo_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
-    # Cap the worker count and the registered chunk pool explicitly: the demo otherwise
-    # sizes both from the detected core count, which asks for hundreds of MiB of pinned
-    # fixed buffers on a many-core CI runner and can fail the pool allocation.
-    add_test(NAME demo_sha256_test COMMAND demo_sha256 --jobs 2 --pool-size 4 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
+    add_test(NAME demo_async_udp_pingpong_test COMMAND demo_async_udp_pingpong 200 64)
+    add_test(NAME demo_async_tcp_hello_test COMMAND demo_async_tcp_hello 2 500 42123)
+    add_test(NAME demo_async_file_rw_test COMMAND demo_async_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
+    add_test(NAME demo_async_find_test COMMAND demo_async_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
+    # Cap the worker count and the registered chunk pool explicitly: the demos otherwise
+    # size both from the detected core count, which asks for hundreds of MiB of pinned
+    # fixed buffers on a many-core CI runner and can fail the pool allocation (io_uring
+    # charges registered buffers against RLIMIT_MEMLOCK and returns ENOMEM past it).
+    add_test(NAME demo_async_sha256_test COMMAND demo_async_sha256 --jobs 2 --pool-size 4 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     # effio copies (distinct port for the effio TCP demo)
     add_test(NAME demo_effio_udp_pingpong_test COMMAND demo_effio_udp_pingpong 200 64)
     add_test(NAME demo_effio_tcp_hello_test COMMAND demo_effio_tcp_hello 2 500 42124)
     add_test(NAME demo_effio_file_rw_test COMMAND demo_effio_file_rw "${CMAKE_CURRENT_BINARY_DIR}")
     add_test(NAME demo_effio_find_test COMMAND demo_effio_find "${CMAKE_CURRENT_BINARY_DIR}" --maxdepth 2)
+    add_test(NAME effio_demo_interthread_test COMMAND effio_demo_interthread 2000 100)
+    add_test(NAME demo_effio_sha256_test COMMAND demo_effio_sha256 --jobs 2 --pool-size 4 "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 
     # the demos use fixed ports and write large files: keep them from running
     # concurrently with each other or with a parallel `ctest -j`
     set_tests_properties(
-        demo_udp_pingpong_test demo_tcp_hello_test demo_file_rw_test demo_find_test demo_sha256_test
+        demo_async_udp_pingpong_test demo_async_tcp_hello_test demo_async_file_rw_test demo_async_find_test demo_async_sha256_test
         demo_effio_udp_pingpong_test demo_effio_tcp_hello_test demo_effio_file_rw_test demo_effio_find_test
+        demo_effio_sha256_test effio_demo_interthread_test
         PROPERTIES
             LABELS "demo"
             RUN_SERIAL TRUE
