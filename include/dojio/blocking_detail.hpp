@@ -34,8 +34,6 @@
 #include <string>
 #include <string_view>
 
-#include <tl/expected.hpp>
-
 #include <dojio/dir.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/operations.hpp>
@@ -54,21 +52,19 @@
 // the peer is a dojio::IpEndpoint, and the buffers are plain data/size views. The
 // real system calls live in src/dojio/blocking.cpp.
 
-struct stat;
-
 namespace dojio::detail {
 
 /// Type-erased view over a buffer the kernel is allowed to write into (read, recv,
 /// recv_from). `size` is the number of writable bytes (the capacity of a registered
 /// pool chunk, the size of a regular container).
 struct MutableBufferView {
-  std::byte* data = nullptr;
+  void* data = nullptr;
   std::uint64_t size = 0;
 };
 
 /// Type-erased view over a buffer the kernel only reads from (write, send, send_to).
 struct ConstBufferView {
-  const std::byte* data = nullptr;
+  const void* data = nullptr;
   std::uint64_t size = 0;
 };
 
@@ -222,9 +218,9 @@ struct RecvFromInternalResult {
 /// Blocking getdents64-based readdir step.
 /// @param handle handle returned by opendir_internal
 /// @param options which entry fields to fill
-/// @param resource memory resource used to allocate the returned entry name
+/// @param resource memory resource used to allocate the internal getdents64 scratch buffer
 /// @return the next ReaddirEntry, or an ErrorCode (negated errno); end of directory
-/// is reported as a ReaddirEntry with an empty name
+/// is reported as a ReaddirEntry with item == std::nullopt
 [[nodiscard]] Result<ReaddirEntry> readdir_internal(DirHandle& handle, ReaddirOptions options,
                                                     std::pmr::memory_resource* resource);
 #endif

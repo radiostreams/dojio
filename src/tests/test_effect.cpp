@@ -581,3 +581,72 @@ TEST_CASE("check_pending_unwind clears pending_c_exception after rethrow and sup
   CHECK(rethrown_once);
   CHECK_FALSE(rethrown_twice);
 }
+
+TEST_CASE("Continuation::resume converts argument to effect's result_type without type confusion") {
+  struct GetU64 {
+    using result_type = std::uint64_t;
+  };
+  struct GetStr {
+    using result_type = std::string;
+  };
+
+  const std::string out = dojio::effio::deep::try_with(
+      []() -> std::string {
+        const std::uint64_t n = dojio::effio::perform(GetU64{});
+        const std::string s = dojio::effio::perform(GetStr{});
+        return s + ":" + std::to_string(n);
+      },
+      dojio::effio::handlers(dojio::effio::on<GetU64>([](GetU64, auto& k) { return std::move(k).resume(42); }),
+                             dojio::effio::on<GetStr>([](GetStr, auto& k) { return std::move(k).resume("hello"); })));
+  CHECK(out == "hello:42");
+}
+
+TEST_CASE("Unstarted shallow::fiber can be destroyed or discontinued safely") {
+  bool body_ran = false;
+  {
+    auto k = dojio::effio::shallow::fiber([&] { body_ran = true; });
+    CHECK(k.valid());
+  }
+  CHECK_FALSE(body_ran);
+
+  auto k2 = dojio::effio::shallow::fiber([&] { body_ran = true; });
+  CHECK(k2.valid());
+  std::move(k2).discontinue();
+  CHECK_FALSE(body_ran);
+}
+
+TEST_CASE("deep::match_with pops current handler before invoking retc") {
+  struct Ping {
+    using result_type = std::int32_t;
+  };
+  const std::int32_t outer = dojio::effio::deep::try_with(
+      [] {
+        return dojio::effio::deep::match_with(
+            [] { return 10; }, [](std::int32_t v) { return v + dojio::effio::perform(Ping{}); },
+            dojio::effio::handlers(dojio::effio::on<Ping>([](Ping, auto& k) { return std::move(k).resume(1); })));
+      },
+      dojio::effio::handlers(dojio::effio::on<Ping>([](Ping, auto& k) { return std::move(k).resume(100); })));
+  // retc must reach the outer handler (100), not recurse into the inner handler (1)
+  CHECK(outer == 110);
+}
+
+TEST_CASE("Non-void deep::try_with keeps parked continuation alive across handler return") {
+  struct Park {
+    using result_type = std::int32_t;
+  };
+  std::optional<dojio::effio::Continuation<std::int32_t, std::int32_t>> parked;
+  const std::int32_t first = dojio::effio::deep::try_with(
+      []() -> std::int32_t {
+        const std::int32_t x = dojio::effio::perform(Park{});
+        return x * 2;
+      },
+      dojio::effio::handlers(dojio::effio::on<Park>([&](Park, auto& k) -> std::int32_t {
+        parked.emplace(std::move(k));
+        return -1;
+      })));
+  CHECK(first == -1);
+  REQUIRE(parked.has_value());
+  CHECK(parked->valid());
+  const std::int32_t resumed = std::move(*parked).resume(21);
+  CHECK(resumed == 42);
+}

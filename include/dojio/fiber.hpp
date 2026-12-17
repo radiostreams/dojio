@@ -34,7 +34,7 @@
 // effio::pread / effio::recv / effio::sleep ... suspend the fiber transparently
 // onto the RingEngine and resume it when the CQE arrives — no callback nesting.
 
-#include <sys/stat.h> // struct stat, used by fstat/ReadDirOp results below
+#include <sys/stat.h> // struct stat, used by effio::fstat() below
 
 #include <cerrno> // ECANCELED: a cancelled op reports Cancelled, not IoError
 
@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory_resource>
 #include <optional>
 #include <string>
@@ -62,8 +63,8 @@
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/generator.hpp>
-#include <dojio/memory_pool.hpp>
 #include <dojio/operations.hpp>
+#include <dojio/pool_resource.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/slot_table.hpp>
@@ -183,8 +184,7 @@ enum class FiberState : std::uint8_t {
 inline constexpr std::size_t k_fiber_flag_started = 0;
 inline constexpr std::size_t k_fiber_flag_cancel_requested = 1;
 inline constexpr std::size_t k_fiber_flag_woken_cancelled = 2;
-inline constexpr std::size_t k_fiber_flag_is_root = 3;
-inline constexpr std::size_t k_fiber_flag_suspend_cancellable = 4;
+inline constexpr std::size_t k_fiber_flag_suspend_cancellable = 3;
 
 /// Type-erased fiber body.
 struct FiberBodyBase {
@@ -211,7 +211,7 @@ struct FiberNode {
   FiberNode* switch_next = nullptr;
   BoxPtr<FiberBodyBase> body{};
   std::uint64_t stack_size = 0; ///< 0 = scheduler default
-  std::bitset<5> flags{};
+  std::bitset<4> flags{};
 };
 
 } // namespace detail
@@ -252,6 +252,7 @@ public:
     effio::detail::OptionalSlot<R> result;
     auto wrapped = [&result, fn = std::forward<Fn>(fn)]() mutable {
       if constexpr (std::is_void_v<R>) {
+        static_cast<void>(result);
         std::invoke(fn);
       } else {
         result.value.emplace(std::invoke(fn));
@@ -262,7 +263,6 @@ public:
       std::pmr::polymorphic_allocator<detail::FiberNode> node_alloc{&node_pool_};
       auto node = BoxPtr<detail::FiberNode>::make_with_allocator(node_alloc);
       node->id = root_id;
-      node->flags.set(detail::k_fiber_flag_is_root);
       using BodyT = detail::FiberBody<decltype(wrapped)>;
       std::pmr::polymorphic_allocator<BodyT> body_alloc{&node_pool_};
       node->body = BoxPtr<BodyT>::make_with_allocator(body_alloc, std::move(wrapped));
@@ -322,13 +322,12 @@ public:
   /// @param id the fiber to cancel
   void cancel_fiber(FiberId id);
 
+  /// @return the underlying RingEngine driving this scheduler
+  [[nodiscard]] RingEngine& engine() noexcept { return engine_; }
+
   /// True when the currently running fiber or its Switch chain has been cancelled.
   /// @return true when a cancellation is pending on the running fiber or its Switch chain
   [[nodiscard]] bool current_fiber_cancelled() const noexcept;
-
-  /// The fiber currently running on this thread (nullptr outside a fiber).
-  /// @return the running FiberNode, or nullptr on the native stack
-  [[nodiscard]] detail::FiberNode* running_node() const noexcept { return running_node_; }
 
 private:
   friend class Switch;
@@ -458,38 +457,10 @@ template <OperationType Op> [[nodiscard]] typename std::remove_cvref_t<Op>::resu
 /// Timer overload: suspends the fiber until the duration has elapsed.
 /// @param duration the time to sleep
 /// @return TimeoutResult on success, or Cancelled when the fiber was cancelled
-[[nodiscard]] inline Result<TimeoutResult> sleep(Timer::Duration duration) {
-  if (check_cancelled()) {
-    return tl::unexpected(Cancelled{});
-  }
-
-  std::optional<Result<TimeoutResult>> result_slot;
-  Timer timer{duration};
-  const SubmitIoEffect::SubmitFn submit_fn =
-      +[](RingEngine& engine, void* raw_op, void* raw_res, SubmitIoEffect::WakeFn wake_fn, void* sched,
-          FiberId fid) -> OperationId {
-    auto* typed_timer = static_cast<Timer*>(raw_op);
-    auto* typed_res = static_cast<std::optional<Result<TimeoutResult>>*>(raw_res);
-    return engine.submit(*typed_timer, [typed_res, wake_fn, sched, fid](RingEngine&, Result<TimeoutResult> res) {
-      if (!res.has_value() && std::holds_alternative<IoError>(res.error()) &&
-          std::get<IoError>(res.error()).value == -ECANCELED) {
-        typed_res->emplace(tl::unexpected(Cancelled{}));
-      } else {
-        typed_res->emplace(std::move(res));
-      }
-      wake_fn(sched, fid);
-    });
-  };
-  const bool cancelled_before_submit = effio::perform(SubmitIoEffect{submit_fn, &timer, &result_slot});
-  if (cancelled_before_submit) {
-    return tl::unexpected(Cancelled{});
-  }
-  enforce_invariant(result_slot.has_value());
-  return std::move(*result_slot);
-}
+[[nodiscard]] Result<TimeoutResult> sleep(Timer::Duration duration);
 
 /// Cooperatively yields execution to the back of the ready queue.
-inline void yield() { effio::perform(YieldEffect{}); }
+void yield();
 
 // --- Direct-style wrappers for all Dojio operations ---
 
@@ -511,20 +482,20 @@ inline auto open(std::string_view path, std::int32_t flags, std::uint32_t mode =
   return dojio::effio::open_at(FileDescriptor{k_at_fdcwd}, path, flags, mode);
 }
 /// read(2) at the current file position; suspends the fiber until the read completes.
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd file descriptor to read from
 /// @param buffer destination buffer
 /// @return ReadOp<Buffer>::result
-template <BufferLike Buffer> auto read(FileDescriptor fd, Buffer buffer) {
+template <MutableBufferLike Buffer> auto read(FileDescriptor fd, Buffer buffer) {
   return submit(dojio::read(fd, std::move(buffer)));
 }
 /// pread(2) at an explicit offset; suspends the fiber until the read completes.
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd file descriptor to read from
 /// @param offset absolute file offset
 /// @param buffer destination buffer
 /// @return PreadOp<Buffer>::result
-template <BufferLike Buffer> auto pread(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
+template <MutableBufferLike Buffer> auto pread(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
   return submit(dojio::pread(fd, offset, std::move(buffer)));
 }
 /// write(2) at the current file position; suspends the fiber until the write completes.
@@ -645,12 +616,12 @@ template <BufferLike Buffer> auto send(FileDescriptor fd, Buffer buffer, std::in
   return submit(dojio::send(fd, std::move(buffer), flags));
 }
 /// recv(2) on a connected socket; suspends the fiber until the receive completes.
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd connected socket
 /// @param buffer destination buffer
 /// @param flags recv(2) flags
 /// @return RecvOp<Buffer>::result
-template <BufferLike Buffer> auto recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <MutableBufferLike Buffer> auto recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return submit(dojio::recv(fd, std::move(buffer), flags));
 }
 /// sendmsg(2) to a peer endpoint on an unconnected socket; suspends the fiber until done.
@@ -664,14 +635,24 @@ template <BufferLike Buffer> auto send_to(FileDescriptor fd, Buffer buffer, IpEn
   return submit(dojio::send_to(fd, std::move(buffer), peer, flags));
 }
 /// recvmsg(2) on an unconnected socket; suspends the fiber until a datagram arrives.
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd datagram socket
 /// @param buffer destination buffer
 /// @param flags recvmsg(2) flags
 /// @return RecvFromOp<Buffer>::result
-template <BufferLike Buffer> auto recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <MutableBufferLike Buffer> auto recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return submit(dojio::recv_from(fd, std::move(buffer), flags));
 }
+
+/// Creates a RegisteredMemoryPool attached to the current fiber scheduler's RingEngine.
+/// Precondition: called inside a fiber (effio::run). The returned pool must be destroyed
+/// after all buffers borrowed from it are returned and before the scheduler's RingEngine
+/// is destroyed (which is guaranteed when created inside the effio::run body).
+/// @param buffer_size size in bytes of each fixed-buffer chunk
+/// @param count number of chunks in the pool
+/// @return the registered pool on success, or a DojioError on failure
+[[nodiscard]] tl::expected<RegisteredMemoryPool, DojioError> create_registered_memory_pool(std::uint64_t buffer_size,
+                                                                                           std::uint64_t count);
 
 #if defined(__linux__)
 /// Opens a directory for streaming with DirStream (openat(2) with O_DIRECTORY).
@@ -695,60 +676,14 @@ public:
   /// @param options listing options (bulk size, dot entries)
   /// @param resource memory resource for the getdents64 buffer
   DirStream(DirHandle handle, ReaddirOptions options = {},
-            std::pmr::memory_resource* resource = std::pmr::new_delete_resource())
-      : handle_(std::move(handle)), options_(options), resource_(resource) {}
+            std::pmr::memory_resource* resource = std::pmr::new_delete_resource());
 
   DirStream(const DirStream&) = delete;
   DirStream& operator=(const DirStream&) = delete;
 
   /// Returns the next entry, or std::nullopt at end-of-directory, or an ErrorCode.
   /// @return the next entry, std::nullopt at end-of-directory, or an ErrorCode
-  Result<DirEntryOpt> next() {
-    for (;;) {
-      // drain the buffered bulk without suspending
-      while (handle_.valid() && handle_.has_pending_entries()) {
-        DirEntryOpt entry = handle_.parse_next_pending();
-        if (entry.has_value() && !filtered(*entry)) {
-          return Result<DirEntryOpt>(std::move(entry));
-        }
-        if (!entry.has_value()) {
-          break;
-        }
-      }
-      if (end_of_dir_) {
-        return Result<DirEntryOpt>(DirEntryOpt{std::nullopt});
-      }
-      if (!handle_.valid()) {
-        return Result<DirEntryOpt>(tl::unexpected(IoError{-EBADF}));
-      }
-      if (check_cancelled()) {
-        return Result<DirEntryOpt>(tl::unexpected(Cancelled{}));
-      }
-      // fetch the next bulk: the callback moves the handle back into the stream,
-      // saves the first entry (or end / error), wakes the fiber and stops
-      DirStreamFetch fetch{this, std::nullopt};
-      ReadDirOp op = dojio::readdir(std::move(handle_), options_, resource_);
-      handle_ = DirHandle{};
-      const bool cancelled_before_submit = effio::perform(SubmitIoEffect{k_dir_submit_fn, &op, &fetch});
-      if (cancelled_before_submit) {
-        return Result<DirEntryOpt>(tl::unexpected(Cancelled{}));
-      }
-      enforce_invariant(fetch.out.has_value());
-      Result<DirEntryOpt>& out = *fetch.out;
-      if (!out.has_value()) {
-        return std::move(out);
-      }
-      if (!out->has_value()) {
-        end_of_dir_ = true;
-        return Result<DirEntryOpt>(DirEntryOpt{std::nullopt});
-      }
-      DirEntryOpt entry = std::move(*out);
-      if (!filtered(*entry)) {
-        return Result<DirEntryOpt>(std::move(entry));
-      }
-      // filtered out: loop to drain the pending bulk
-    }
-  }
+  Result<DirEntryOpt> next();
 
 private:
   /// State shared between the fiber stack and the ReadDirOp completion callback.
@@ -757,41 +692,10 @@ private:
     std::optional<Result<DirEntryOpt>> out;
   };
 
-  /// SubmitIoEffect submit function for one readdir bulk inside DirStream::next(): submits
-  /// the ReadDirOp, moves the handle back into the stream on completion, stores the
-  /// delivered entry (or end / error) in the fetch slot, consumes the delivered entry from
-  /// the handle's cursor (so the next drain resumes on the following one) and wakes the
-  /// fiber.
   static OperationId k_dir_submit_fn_impl(RingEngine& engine, void* raw_op, void* raw_fetch,
-                                          SubmitIoEffect::WakeFn wake_fn, void* sched, FiberId fid) {
-    auto* op = static_cast<ReadDirOp*>(raw_op);
-    auto* fetch = static_cast<DirStreamFetch*>(raw_fetch);
-    return engine.submit(std::move(*op),
-                         [fetch, wake_fn, sched, fid](RingEngine&, ReadDirOp::result r) -> OperationAction {
-                           if (r.has_value()) {
-                             const bool delivered_entry = r->item.has_value();
-                             fetch->stream->handle_ = std::move(r->handle);
-                             fetch->out.emplace(Result<DirEntryOpt>(std::move(r->item)));
-                             if (delivered_entry) {
-                               // The async readdir action stops on the entry it just delivered
-                               // and leaves the handle's cursor on it (the paused/resumed
-                               // re-delivery semantics). Consume that entry here so the next
-                               // drain resumes on the following one instead of yielding it
-                               // a second time.
-                               static_cast<void>(fetch->stream->handle_.parse_next_pending());
-                             }
-                           } else {
-                             fetch->out.emplace(Result<DirEntryOpt>(tl::unexpected(r.error())));
-                           }
-                           wake_fn(sched, fid);
-                           return OperationAction::Stop;
-                         });
-  }
-  static constexpr SubmitIoEffect::SubmitFn k_dir_submit_fn = &k_dir_submit_fn_impl;
+                                          SubmitIoEffect::WakeFn wake_fn, void* sched, FiberId fid);
 
-  [[nodiscard]] bool filtered(const DirEntry& entry) const noexcept {
-    return !options_.include_dot_entries && (entry.name == "." || entry.name == "..");
-  }
+  [[nodiscard]] bool filtered(const DirEntry& entry) const noexcept;
 
   DirHandle handle_{};
   ReaddirOptions options_{};
@@ -812,23 +716,7 @@ using DirEntryGenerator = Generator<DirEntryItem>;
 
 namespace detail {
 
-inline DirEntryGenerator make_opendir_generator(DirHandle handle, ReaddirOptions options,
-                                                std::pmr::memory_resource* resource) {
-  return DirEntryGenerator([handle = std::move(handle), options, resource]() mutable {
-    DirStream stream{std::move(handle), options, resource};
-    for (;;) {
-      Result<DirEntryOpt> next = stream.next();
-      if (!next.has_value()) {
-        effio::perform(DirEntryItem{Result<DirEntry>(tl::unexpected(next.error()))});
-        return;
-      }
-      if (!next->has_value()) {
-        return;
-      }
-      effio::perform(DirEntryItem{Result<DirEntry>(next->value())});
-    }
-  });
-}
+DirEntryGenerator make_opendir_generator(DirHandle handle, ReaddirOptions options, std::pmr::memory_resource* resource);
 
 } // namespace detail
 
@@ -839,15 +727,8 @@ inline DirEntryGenerator make_opendir_generator(DirHandle handle, ReaddirOptions
 /// @param options listing options
 /// @param resource memory resource for the getdents64 buffer
 /// @return the lazy DirEntryGenerator, or an ErrorCode when the open failed
-inline Result<DirEntryGenerator>
-opendir_generator(std::string_view path, ReaddirOptions options = {},
-                  std::pmr::memory_resource* resource = std::pmr::new_delete_resource()) {
-  Result<DirHandle> opened = open_dir(path);
-  if (!opened.has_value()) {
-    return tl::unexpected(opened.error());
-  }
-  return detail::make_opendir_generator(std::move(*opened), options, resource);
-}
+Result<DirEntryGenerator> opendir_generator(std::string_view path, ReaddirOptions options = {},
+                                            std::pmr::memory_resource* resource = std::pmr::new_delete_resource());
 
 /// Descriptor-relative overload of opendir_generator (openat(2) semantics).
 /// @param parent directory fd the path is relative to
@@ -855,15 +736,8 @@ opendir_generator(std::string_view path, ReaddirOptions options = {},
 /// @param options listing options
 /// @param resource memory resource for the getdents64 buffer
 /// @return the lazy DirEntryGenerator, or an ErrorCode when the open failed
-inline Result<DirEntryGenerator>
-opendir_generator(FileDescriptor parent, std::string_view path, ReaddirOptions options = {},
-                  std::pmr::memory_resource* resource = std::pmr::new_delete_resource()) {
-  Result<DirHandle> opened = open_dir(parent, path);
-  if (!opened.has_value()) {
-    return tl::unexpected(opened.error());
-  }
-  return detail::make_opendir_generator(std::move(*opened), options, resource);
-}
+Result<DirEntryGenerator> opendir_generator(FileDescriptor parent, std::string_view path, ReaddirOptions options = {},
+                                            std::pmr::memory_resource* resource = std::pmr::new_delete_resource());
 #endif // defined(__linux__)
 
 // --- Structured concurrency (Phase 4) ---
@@ -898,10 +772,10 @@ public:
     FiberScheduler& sched = *detail::current_scheduler();
     Switch sw{sched, sched.current_switch_};
     Switch* prev = sched.current_switch_;
-    sched.current_switch_ = &sw;
     if (prev != nullptr) {
       prev->child_switches_.push_back(&sw);
     }
+    sched.current_switch_ = &sw;
     struct RestoreSwitch {
       FiberScheduler& sched;
       Switch* prev;
@@ -948,31 +822,11 @@ public:
   template <typename Fn> void fork(FiberOptions opts, Fn&& fn) { sched_.fork_fiber(opts, std::forward<Fn>(fn), this); }
 
   /// Requests cancellation of this Switch and all child fibers / child switches (idempotent).
-  void cancel() noexcept {
-    if (cancelled_) {
-      return;
-    }
-    cancelled_ = true;
-    for (Switch* child : child_switches_) {
-      child->cancel();
-    }
-    for (detail::FiberNode* cur = children_head_; cur != nullptr;) {
-      detail::FiberNode* next = cur->switch_next;
-      sched_.cancel_fiber(cur->id);
-      cur = next;
-    }
-  }
+  void cancel() noexcept;
 
   /// True once cancellation has been requested on this Switch or any ancestor.
   /// @return true when cancel() was called on this Switch or an ancestor
-  [[nodiscard]] bool is_cancelled() const noexcept {
-    for (const Switch* s = this; s != nullptr; s = s->parent_) {
-      if (s->cancelled_) {
-        return true;
-      }
-    }
-    return false;
-  }
+  [[nodiscard]] bool is_cancelled() const noexcept;
 
 private:
   friend class FiberScheduler;
@@ -980,73 +834,21 @@ private:
   Switch(FiberScheduler& sched, Switch* parent) : sched_(sched), parent_(parent) {}
 
   /// Records the first uncaught exception thrown by a child fiber of this Switch.
-  void record_exception(std::exception_ptr err) noexcept {
-    if (!first_child_exception_) {
-      first_child_exception_ = std::move(err);
-    }
-  }
+  void record_exception(std::exception_ptr err) noexcept;
 
   /// O(1) intrusive doubly-linked prepend.
-  void add_child(detail::FiberNode* node) noexcept {
-    node->switch_prev = nullptr;
-    node->switch_next = children_head_;
-    if (children_head_ != nullptr) {
-      children_head_->switch_prev = node;
-    }
-    children_head_ = node;
-    active_children_ += 1;
-  }
+  void add_child(detail::FiberNode* node) noexcept;
 
   /// O(1) intrusive doubly-linked unlink; wakes done_waiters_ when active_children_ reaches 0.
-  void child_finished(detail::FiberNode* node) noexcept {
-    if (node->switch_prev != nullptr) {
-      node->switch_prev->switch_next = node->switch_next;
-    } else if (children_head_ == node) {
-      children_head_ = node->switch_next;
-    }
-    if (node->switch_next != nullptr) {
-      node->switch_next->switch_prev = node->switch_prev;
-    }
-    node->switch_prev = nullptr;
-    node->switch_next = nullptr;
-    active_children_ -= 1;
-    if (active_children_ == 0) {
-      for (const SuspendEffect::WaiterHandle& w : done_waiters_) {
-        static_cast<void>(w.wake(false));
-      }
-      done_waiters_.clear();
-    }
-  }
+  void child_finished(detail::FiberNode* node) noexcept;
 
   /// Parks the current fiber uninterruptibly until every child finished.
-  void wait_children() {
-    while (active_children_ > 0) {
-      static_cast<void>(effio::perform(SuspendEffect{&register_done_waiter, this, /*cancellable=*/false}));
-    }
-  }
+  void wait_children();
 
-  static void register_done_waiter(void* self, SuspendEffect::WaiterHandle waiter) {
-    auto* sw = static_cast<Switch*>(self);
-    if (sw->active_children_ == 0) {
-      static_cast<void>(waiter.wake(false));
-      return;
-    }
-    sw->done_waiters_.push_back(waiter);
-  }
+  static void register_done_waiter(void* self, SuspendEffect::WaiterHandle waiter);
 
   /// Removes this scope from parent_->child_switches_ (called once, from ~Switch).
-  void unlink_from_parent() noexcept {
-    if (parent_ == nullptr) {
-      return;
-    }
-    std::vector<Switch*>& siblings = parent_->child_switches_;
-    for (auto it = siblings.begin(); it != siblings.end(); ++it) {
-      if (*it == this) {
-        siblings.erase(it);
-        break;
-      }
-    }
-  }
+  void unlink_from_parent() noexcept;
 
   FiberScheduler& sched_;
   Switch* parent_ = nullptr;
@@ -1075,11 +877,10 @@ public:
 
   /// @param value the value to deliver to every awaiting fiber
   void resolve(T value) {
-    if (resolved_) {
+    if (value_.has_value()) {
       return;
     }
-    resolved_ = true;
-    value_ = std::move(value);
+    value_.emplace(std::move(value));
     for (const SuspendEffect::WaiterHandle& w : waiters_) {
       static_cast<void>(w.wake(false));
     }
@@ -1090,29 +891,28 @@ public:
   /// Returns tl::unexpected(Cancelled{}) when woken by cancellation.
   /// @return the resolved value, or Cancelled when the wait was cancelled
   Result<T> await() {
-    if (resolved_) {
-      return value_;
+    if (value_.has_value()) {
+      return *value_;
     }
     const bool cancelled = effio::perform(SuspendEffect{&register_waiter, this});
     if (cancelled) {
       return tl::unexpected(Cancelled{});
     }
-    enforce_invariant(resolved_);
-    return value_;
+    enforce_invariant(value_.has_value());
+    return *value_;
   }
 
 private:
   static void register_waiter(void* self, SuspendEffect::WaiterHandle waiter) {
     auto* p = static_cast<Promise*>(self);
-    if (p->resolved_) {
+    if (p->value_.has_value()) {
       static_cast<void>(waiter.wake(false));
       return;
     }
     p->waiters_.push_back(waiter);
   }
 
-  bool resolved_ = false;
-  T value_{};
+  std::optional<T> value_{};
   std::vector<SuspendEffect::WaiterHandle> waiters_{};
 };
 
@@ -1122,38 +922,13 @@ public:
   Promise(const Promise&) = delete;
   Promise& operator=(const Promise&) = delete;
 
-  void resolve() {
-    if (resolved_) {
-      return;
-    }
-    resolved_ = true;
-    for (const SuspendEffect::WaiterHandle& w : waiters_) {
-      static_cast<void>(w.wake(false));
-    }
-    waiters_.clear();
-  }
+  void resolve();
 
   /// @return void once resolved, or Cancelled when the wait was cancelled
-  Result<void> await() {
-    if (resolved_) {
-      return {};
-    }
-    const bool cancelled = effio::perform(SuspendEffect{&register_waiter, this});
-    if (cancelled) {
-      return tl::unexpected(Cancelled{});
-    }
-    return {};
-  }
+  Result<void> await();
 
 private:
-  static void register_waiter(void* self, SuspendEffect::WaiterHandle waiter) {
-    auto* p = static_cast<Promise*>(self);
-    if (p->resolved_) {
-      static_cast<void>(waiter.wake(false));
-      return;
-    }
-    p->waiters_.push_back(waiter);
-  }
+  static void register_waiter(void* self, SuspendEffect::WaiterHandle waiter);
 
   bool resolved_ = false;
   std::vector<SuspendEffect::WaiterHandle> waiters_{};
@@ -1167,41 +942,18 @@ public:
   Semaphore& operator=(const Semaphore&) = delete;
 
   /// Non-blocking acquire: returns true if a permit was taken immediately.
-  [[nodiscard]] bool try_acquire() noexcept {
-    if (count_ == 0) {
-      return false;
-    }
-    count_ -= 1;
-    return true;
-  }
+  [[nodiscard]] bool try_acquire() noexcept;
 
   /// @return void once a permit was acquired, or Cancelled when the wait was cancelled
-  Result<void> acquire() {
-    while (count_ == 0) {
-      const bool cancelled = effio::perform(SuspendEffect{&register_waiter, this});
-      if (cancelled) {
-        return tl::unexpected(Cancelled{});
-      }
-    }
-    count_ -= 1;
-    return {};
-  }
+  Result<void> acquire();
 
-  void release() noexcept {
-    count_ += 1;
-    while (!waiters_.empty()) {
-      const SuspendEffect::WaiterHandle w = waiters_.front();
-      waiters_.pop_front();
-      if (w.wake(false)) {
-        break; // woke a live waiter; stale cancelled entries are skipped
-      }
-    }
-  }
+  /// Current available permit count.
+  [[nodiscard]] std::uint64_t count() const noexcept { return count_; }
+
+  void release() noexcept;
 
 private:
-  static void register_waiter(void* self, SuspendEffect::WaiterHandle w) {
-    static_cast<Semaphore*>(self)->waiters_.push_back(w);
-  }
+  static void register_waiter(void* self, SuspendEffect::WaiterHandle w);
 
   std::uint64_t count_ = 0;
   std::deque<SuspendEffect::WaiterHandle> waiters_{};
@@ -1240,38 +992,21 @@ public:
 
   /// Acquires the mutex, parking the fiber while held. Use lock() for RAII.
   /// @return void once acquired, or Cancelled when the wait was cancelled
-  Result<void> acquire() { return sem_.acquire(); }
-  void release() noexcept { sem_.release(); }
+  Result<void> acquire();
+  /// Releases the mutex. Precondition: the mutex is currently held.
+  void release();
 
   /// Non-blocking RAII acquisition: returns a LockGuard if unlocked, nullopt otherwise.
-  [[nodiscard]] std::optional<LockGuard> try_lock() noexcept {
-    if (!sem_.try_acquire()) {
-      return std::nullopt;
-    }
-    return LockGuard{*this};
-  }
+  [[nodiscard]] std::optional<LockGuard> try_lock() noexcept;
 
   /// RAII acquisition: parks until the mutex is free, returns Result<LockGuard>
   /// (or tl::unexpected(Cancelled{}) if cancelled while waiting).
   /// @return a LockGuard holding the mutex, or Cancelled when the wait was cancelled
-  [[nodiscard]] Result<LockGuard> lock() {
-    Result<void> r = acquire();
-    if (!r.has_value()) {
-      return tl::unexpected(r.error());
-    }
-    return LockGuard{*this};
-  }
+  [[nodiscard]] Result<LockGuard> lock();
 
 private:
   Semaphore sem_{1};
 };
-
-inline void LockGuard::release() noexcept {
-  if (mutex_ != nullptr) {
-    mutex_->release();
-    mutex_ = nullptr;
-  }
-}
 
 // --- High-level concurrency combinators ---
 
@@ -1332,16 +1067,31 @@ auto first(FnA&& fn_a, FnB&& fn_b)
     -> std::common_type_t<std::invoke_result_t<std::decay_t<FnA>&>, std::invoke_result_t<std::decay_t<FnB>&>> {
   using T = std::common_type_t<std::invoke_result_t<std::decay_t<FnA>&>, std::invoke_result_t<std::decay_t<FnB>&>>;
   // hoisted out of the Switch::run callback so the forked children's captures stay valid
-  Promise<T> p;
-  Result<T> r{tl::unexpected(Cancelled{})};
+  Promise<std::optional<T>> p;
+  Result<std::optional<T>> r{tl::unexpected(Cancelled{})};
   Switch::run([&](Switch& sw) {
-    sw.fork([&] { p.resolve(std::invoke(fn_a)); });
-    sw.fork([&] { p.resolve(std::invoke(fn_b)); });
+    sw.fork([&] {
+      try {
+        p.resolve(std::optional<T>{std::invoke(fn_a)});
+      } catch (...) {
+        // Wake the awaiting parent so Switch::run cancels the sibling and rethrows.
+        p.resolve(std::nullopt);
+        throw;
+      }
+    });
+    sw.fork([&] {
+      try {
+        p.resolve(std::optional<T>{std::invoke(fn_b)});
+      } catch (...) {
+        p.resolve(std::nullopt);
+        throw;
+      }
+    });
     r = p.await();
     sw.cancel();
   });
-  enforce_invariant(r.has_value());
-  return std::move(*r);
+  enforce_invariant(r.has_value() && r->has_value());
+  return std::move(**r);
 }
 
 /// Races fn against a timer: returns fn's result, or tl::unexpected(Cancelled{})
@@ -1357,7 +1107,20 @@ auto with_timeout(Timer::Duration duration, Fn&& fn) -> Result<std::invoke_resul
   Promise<Result<T>> p;
   Result<Result<T>> r{tl::unexpected(Cancelled{})};
   Switch::run([&](Switch& sw) {
-    sw.fork([&] { p.resolve(std::invoke(fn)); });
+    sw.fork([&] {
+      try {
+        if constexpr (std::is_void_v<T>) {
+          std::invoke(fn);
+          p.resolve(Result<void>{});
+        } else {
+          p.resolve(Result<T>{std::invoke(fn)});
+        }
+      } catch (...) {
+        // Wake the awaiting parent so Switch::run cancels the timer and rethrows.
+        p.resolve(tl::unexpected(Cancelled{}));
+        throw;
+      }
+    });
     sw.fork([&] {
       static_cast<void>(sleep(duration));
       p.resolve(tl::unexpected(Cancelled{}));

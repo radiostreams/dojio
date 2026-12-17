@@ -52,6 +52,7 @@
 #include <dojio/multi_mailbox.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
+#include <dojio/pool_resource.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/socket.hpp>

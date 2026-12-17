@@ -38,13 +38,29 @@
 
 #include <ucontext.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define DOJIO_UCONTEXT_NO_ASAN [[gnu::no_sanitize_address]]
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define DOJIO_UCONTEXT_NO_ASAN [[gnu::no_sanitize_address]]
+#else
+#define DOJIO_UCONTEXT_NO_ASAN
+#endif
+#else
+#define DOJIO_UCONTEXT_NO_ASAN
+#endif
 
 namespace dojio::detail::context {
 
 /// Control record stored at the top of every ucontext-backed stack: the saved
-/// ucontext plus the entry function. `Context::sp` points at this record.
+/// ucontext plus the entry function. `Context::sp` always points directly to a
+/// `ucontext_t` (either `&rec->uc` for a fresh context or `&caller_uc` on a suspended stack).
 struct UContextRecord {
   ucontext_t uc{};
   EntryFn entry = nullptr;
@@ -57,36 +73,38 @@ namespace {
 /// per RingEngine, so a thread_local is exact).
 thread_local Transfer g_pending_transfer{};
 
-/// makecontext passes int-sized arguments: the record address is split in two halves.
-void ucontext_trampoline(std::uint32_t hi, std::uint32_t lo) {
-  const auto address = (static_cast<std::uint64_t>(hi) << 32U) | static_cast<std::uint64_t>(lo);
-  auto* rec = reinterpret_cast<UContextRecord*>(static_cast<std::uintptr_t>(address));
-  const Transfer incoming = g_pending_transfer;
-  rec->entry(incoming);
-  // an EntryFn must never return
-  std::abort();
-}
-
 } // namespace
 
 } // namespace dojio::detail::context
 
 extern "C" {
 
+/// makecontext passes int-sized arguments: the record address is split in two 32-bit halves.
+static void dojio_ucontext_trampoline(int hi, int lo) {
+  const std::uint64_t address = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(hi)) << 32U) |
+                                static_cast<std::uint64_t>(static_cast<std::uint32_t>(lo));
+  auto* rec = reinterpret_cast<dojio::detail::context::UContextRecord*>(static_cast<std::uintptr_t>(address));
+  const dojio::detail::context::Transfer incoming = dojio::detail::context::g_pending_transfer;
+  rec->entry(incoming);
+  // an EntryFn must never return
+  std::abort();
+}
+
 /// ucontext(3) implementation of the context switch ABI: suspends the caller
 /// (saved into a ucontext on its own stack) and resumes `target`, delivering `data`.
 /// Returns the Transfer of the context that later jumps back.
-dojio::detail::context::Transfer dojio_jump_context(dojio::detail::context::Context target, void* data) noexcept {
-  using namespace dojio::detail::context;
+DOJIO_UCONTEXT_NO_ASAN dojio::detail::context::Transfer dojio_jump_context(dojio::detail::context::Context target,
+                                                                           void* data) noexcept {
   // the caller's ucontext lives on the caller's own stack: swapcontext returns into
   // this frame when somebody jumps back
   ucontext_t caller_uc{};
-  g_pending_transfer = Transfer{Context{&caller_uc}, data};
-  auto* target_rec = static_cast<UContextRecord*>(target.sp);
-  swapcontext(&caller_uc, &target_rec->uc);
+  dojio::detail::context::g_pending_transfer =
+      dojio::detail::context::Transfer{dojio::detail::context::Context{&caller_uc}, data};
+  auto* target_uc = static_cast<ucontext_t*>(target.sp);
+  static_cast<void>(::swapcontext(&caller_uc, target_uc));
   // when the context that jumps back to us returns from its swapcontext, it has
   // stored its own Transfer{from, data} in g_pending_transfer
-  return g_pending_transfer;
+  return dojio::detail::context::g_pending_transfer;
 }
 
 /// Builds a fresh ucontext-backed context at the top of [stack_top - stack_size,
@@ -94,25 +112,44 @@ dojio::detail::context::Transfer dojio_jump_context(dojio::detail::context::Cont
 /// given to the ucontext as its stack. When first resumed, `entry(Transfer)` runs.
 dojio::detail::context::Context dojio_make_context(void* stack_top, std::uint64_t stack_size,
                                                    dojio::detail::context::EntryFn entry) noexcept {
-  using namespace dojio::detail::context;
-  // store the record at the top of the provided region, 16-byte aligned, and give
-  // the ucontext the rest of the region as its stack
-  auto top = reinterpret_cast<std::uintptr_t>(stack_top);
-  top &= ~static_cast<std::uintptr_t>(0xF);
-  auto* rec = reinterpret_cast<UContextRecord*>(top - sizeof(UContextRecord));
-  auto* rec_end = reinterpret_cast<std::byte*>(rec);
-  auto* bottom = reinterpret_cast<std::byte*>(stack_top) - static_cast<std::ptrdiff_t>(stack_size);
+  using dojio::detail::context::Context;
+  using dojio::detail::context::UContextRecord;
+  if (stack_top == nullptr || entry == nullptr) {
+    return Context{nullptr};
+  }
+  constexpr std::size_t k_align = std::max<std::size_t>(16U, alignof(UContextRecord));
+  constexpr std::uint64_t k_min_required = sizeof(UContextRecord) + k_align + 64U;
+  if (stack_size < k_min_required) {
+    return Context{nullptr};
+  }
+  const auto top_addr = reinterpret_cast<std::uintptr_t>(stack_top);
+  const auto aligned_top = top_addr & ~static_cast<std::uintptr_t>(k_align - 1U);
+  if (aligned_top < sizeof(UContextRecord)) {
+    return Context{nullptr};
+  }
+  auto* rec_storage = reinterpret_cast<UContextRecord*>(aligned_top - sizeof(UContextRecord));
+  auto* rec_bytes = reinterpret_cast<std::byte*>(rec_storage);
+  auto* bottom = static_cast<std::byte*>(stack_top) - static_cast<std::ptrdiff_t>(stack_size);
+  if (rec_bytes <= bottom) {
+    return Context{nullptr};
+  }
+  UContextRecord* rec = std::construct_at(rec_storage);
   rec->entry = entry;
-  getcontext(&rec->uc);
+  if (::getcontext(&rec->uc) != 0) {
+    return Context{nullptr};
+  }
   rec->uc.uc_stack.ss_sp = bottom;
-  rec->uc.uc_stack.ss_size = static_cast<std::size_t>(rec_end - bottom);
+  rec->uc.uc_stack.ss_size = static_cast<std::size_t>(rec_bytes - bottom);
   rec->uc.uc_link = nullptr;
-  const auto address = reinterpret_cast<std::uintptr_t>(rec);
-  makecontext(&rec->uc, reinterpret_cast<void (*)()>(&ucontext_trampoline), 2,
-              static_cast<std::uint32_t>(address >> 32U), static_cast<std::uint32_t>(address & 0xFFFFFFFFU));
-  return Context{rec};
+  const std::uint64_t address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(rec));
+  const int hi = static_cast<int>(static_cast<std::uint32_t>(address >> 32U));
+  const int lo = static_cast<int>(static_cast<std::uint32_t>(address & 0xFFFFFFFFULL));
+  ::makecontext(&rec->uc, reinterpret_cast<void (*)()>(&dojio_ucontext_trampoline), 2, hi, lo);
+  return Context{&rec->uc};
 }
 
 } // extern "C"
+
+#undef DOJIO_UCONTEXT_NO_ASAN
 
 #endif // DOJIO_CONTEXT_USE_UCONTEXT

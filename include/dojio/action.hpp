@@ -32,6 +32,8 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -121,8 +123,15 @@ std::int32_t sendmsg_fd(FileDescriptor fd, MsgScratch& scratch, const void* buf,
 /// @param flags recvmsg(2) flags
 /// @return the number of bytes received, or negated errno on failure
 std::int32_t recvmsg_fd(FileDescriptor fd, MsgScratch& scratch, void* buf, std::uint64_t capacity, std::uint32_t flags);
-/// Converts a sockaddr_in / sockaddr_in6 into an IpEndpoint. Implemented in the
+/// Converts a sockaddr_in / sockaddr_in6 into an IpEndpoint when the family is IPv4 or
+/// IPv6, or std::nullopt otherwise (e.g. AF_UNIX or empty sockaddr). Implemented in the
 /// library, where the C socket types are available.
+/// @param addr pointer to the sockaddr to convert
+/// @param addr_len size of the sockaddr in bytes
+/// @return the equivalent IpEndpoint, or std::nullopt for non-IP address families
+[[nodiscard]] std::optional<IpEndpoint> try_sockaddr_to_ip_endpoint(const void* addr, std::uint32_t addr_len);
+/// Converts a sockaddr_in / sockaddr_in6 into an IpEndpoint. Enforces that the family is
+/// AF_INET or AF_INET6. Implemented in the library.
 /// @param addr pointer to the sockaddr to convert
 /// @param addr_len size of the sockaddr in bytes
 /// @return the equivalent IpEndpoint
@@ -142,6 +151,11 @@ public:
   /// @param timer true when the action is a timer
   explicit ActionBase(OperationId id, bool timer) : id_(id), timer_(timer) {}
   virtual ~ActionBase() = default;
+
+  ActionBase(const ActionBase&) = delete;
+  ActionBase& operator=(const ActionBase&) = delete;
+  ActionBase(ActionBase&&) = delete;
+  ActionBase& operator=(ActionBase&&) = delete;
 
   /// @return the OperationId of this action
   [[nodiscard]] OperationId id() const { return id_; }
@@ -209,10 +223,9 @@ public:
   /// @param id the OperationId of the submitted operation
   /// @param op the operation to own (its buffer travels with it)
   /// @param callback the completion handler
-  /// @param timer true when the action is a timer
   /// @param capabilities the probed ring opcode capabilities
-  Action(OperationId id, Operation op, Callback callback, bool timer, OpCapabilities capabilities)
-      : ActionBase(id, timer), op_(std::move(op)), callback_(std::move(callback)),
+  Action(OperationId id, Operation op, Callback callback, OpCapabilities capabilities)
+      : ActionBase(id, std::is_same_v<Operation, TimeoutOp>), op_(std::move(op)), callback_(std::move(callback)),
         inline_(compute_inline(capabilities)) {}
 
   /// @return true when this action runs inline
@@ -277,7 +290,10 @@ private:
   /// @return buffer.size() * sizeof(Buffer::value_type), in bytes
   std::uint64_t buffer_bytes() const {
     static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
-    return static_cast<std::uint64_t>(op_.buffer.size()) * sizeof(typename Buffer::value_type);
+    constexpr std::uint64_t elem_size = sizeof(typename Buffer::value_type);
+    const std::uint64_t count = static_cast<std::uint64_t>(op_.buffer.size());
+    enforce_precondition(count <= std::numeric_limits<std::uint64_t>::max() / elem_size);
+    return count * elem_size;
   }
 
   /// Number of bytes an operation may have the kernel write into the buffer: the whole
@@ -298,7 +314,13 @@ private:
   /// @param size the transferred byte count
   void resize_received(std::uint64_t size) {
     if constexpr (requires { op_.buffer.resize(std::size_t{}); }) {
-      op_.buffer.resize(static_cast<std::size_t>(size));
+      constexpr std::uint64_t elem_size = sizeof(typename Buffer::value_type);
+      if constexpr (elem_size == 1) {
+        op_.buffer.resize(static_cast<std::size_t>(size));
+      } else {
+        // round up so a partial trailing element is preserved without exceeding the buffer
+        op_.buffer.resize(static_cast<std::size_t>((size + elem_size - 1U) / elem_size));
+      }
     }
   }
 
@@ -307,8 +329,10 @@ private:
   /// @param kernel_writes true when the kernel writes into the buffer (len = capacity)
   void set_buffer(Sqe& sqe, bool fixed, bool kernel_writes) {
     static_assert(BufferedOperation<Operation>, "operation carries no caller buffer");
+    const std::uint64_t bytes = kernel_writes ? buffer_capacity_bytes() : buffer_bytes();
+    enforce_precondition(bytes <= static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max()));
     sqe.addr = detail::uring_cast<std::uintptr_t>(op_.buffer.data());
-    sqe.len = static_cast<std::uint32_t>(kernel_writes ? buffer_capacity_bytes() : buffer_bytes());
+    sqe.len = static_cast<std::uint32_t>(bytes);
     if constexpr (std::is_same_v<Buffer, RegisteredBuffer>) {
       if (fixed) {
         sqe.buf_index = op_.buffer.index();
@@ -323,7 +347,7 @@ private:
   /// @param data pointer to the caller buffer
   /// @param bytes buffer length in bytes
   /// @param recv true for a receive (msg_namelen set to the address capacity)
-  void fill_msg_scratch(MsgScratch& msg, void* data, std::uint64_t bytes, bool recv) {
+  void fill_msg_scratch(MsgScratch& msg, const void* data, std::uint64_t bytes, bool recv) {
     msg.msg.msg_name = detail::uring_cast<std::uintptr_t>(msg.addr.data());
     if (recv) {
       // for a receive, namelen is the capacity of the sockaddr_storage; the send_to
@@ -430,6 +454,7 @@ private:
       sqe.addr = detail::uring_cast<std::uintptr_t>(&op_.msg.msg);
       sqe.len = 1;
     } else if constexpr (std::is_same_v<Operation, TimeoutOp>) {
+      enforce_precondition(op_.ts.sec >= 0 && op_.ts.nsec >= 0);
       sqe.opcode = static_cast<std::uint8_t>(IoOp::Timeout);
       sqe.addr = detail::uring_cast<std::uintptr_t>(&op_.ts);
       sqe.len = 1;
@@ -467,6 +492,8 @@ private:
       sqe.fd = op_.dirfd.value();
       sqe.addr = detail::uring_cast<std::uintptr_t>(op_.path.c_str());
       sqe.op_flags = op_.flags;
+    } else {
+      static_assert(!std::is_same_v<Operation, Operation>, "unhandled OperationType in Action::fill_sqe");
     }
     // listen, bind, ftruncate, pipe, mkdirat and unlinkat have no io_uring opcode
     // on older kernels: is_inline() decides per operation whether they run
@@ -488,9 +515,7 @@ private:
       return false;
 #endif
     };
-    if constexpr (InlineOperation<Operation>) {
-      return true;
-    } else if constexpr (std::is_same_v<Operation, ListenOp> || std::is_same_v<Operation, BindOp>) {
+    if constexpr (std::is_same_v<Operation, ListenOp> || std::is_same_v<Operation, BindOp>) {
       return simulated_old_kernel() || !capabilities.has(OpCapabilities::bind_listen);
     } else if constexpr (std::is_same_v<Operation, FtruncateOp>) {
       return simulated_old_kernel() || !capabilities.has(OpCapabilities::ftruncate);
@@ -540,7 +565,7 @@ private:
     } else if constexpr (std::is_same_v<Operation, OpenAtOp>) {
       return OpenAtResult{FileDescriptor{res}};
     } else if constexpr (std::is_same_v<Operation, AcceptOp>) {
-      return AcceptResult{FileDescriptor{res}};
+      return AcceptResult{FileDescriptor{res}, detail::try_sockaddr_to_ip_endpoint(op_.peer.data(), op_.addr_len)};
     } else if constexpr (std::is_same_v<Operation, CloseOp>) {
       return CloseResult{op_.fd};
     } else if constexpr (std::is_same_v<Operation, FsyncOp>) {

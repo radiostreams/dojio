@@ -41,6 +41,7 @@
 //   -p, --pool-size N  registered chunk pool capacity in MiB (default: scaled to jobs)
 //   -h, --help         print this help and exit
 
+#include "demo_common.hpp"
 #include "sha256.hpp"
 
 #include <fcntl.h>
@@ -153,18 +154,6 @@ struct Shared {
   bool failed = false;                            ///< true once any error was reported
 };
 
-/// Joins a directory path and a relative entry name with one '/'.
-[[nodiscard]] std::string join_path(std::string_view directory, std::string_view name) {
-  std::string path;
-  path.reserve(directory.size() + name.size() + 1U);
-  path.append(directory);
-  if (!path.empty() && path.back() != '/') {
-    path.push_back('/');
-  }
-  path.append(name);
-  return path;
-}
-
 /// Reports one path-scoped error on stderr and latches the process failure flag.
 /// @param state shared demo state whose failure flag is set
 /// @param path path being processed when the error occurred
@@ -224,7 +213,7 @@ void release_chunk(Shared& state, ChunkRead& chunk) {
 void hash_file(Shared& state, const std::string& path) {
   auto opened = dojio::effio::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (!opened.has_value()) {
-    report_error(state, path, dojio::detail::describe(opened.error()));
+    report_error(state, path, dojio::describe(opened.error()));
     return;
   }
   const dojio::FileDescriptor fd = opened->fd;
@@ -238,7 +227,7 @@ void hash_file(Shared& state, const std::string& path) {
 
   auto current = read_chunk(state, fd, offset);
   if (!current.has_value()) {
-    report_error(state, path, dojio::detail::describe(current.error()));
+    report_error(state, path, dojio::describe(current.error()));
     ok = false;
   }
 
@@ -251,7 +240,7 @@ void hash_file(Shared& state, const std::string& path) {
       release_chunk(state, *current);
       auto next = read_chunk(state, fd, offset);
       if (!next.has_value()) {
-        report_error(state, path, dojio::detail::describe(next.error()));
+        report_error(state, path, dojio::describe(next.error()));
         ok = false;
         break;
       }
@@ -292,7 +281,7 @@ void hash_file(Shared& state, const std::string& path) {
     reply_pending = false;
     sha = (*hashed)->sha;
     if (!next.has_value()) {
-      report_error(state, path, dojio::detail::describe(next.error()));
+      report_error(state, path, dojio::describe(next.error()));
       ok = false;
       break;
     }
@@ -321,7 +310,7 @@ void hash_file(Shared& state, const std::string& path) {
 
   auto closed = dojio::effio::close(fd);
   if (!closed.has_value() && ok) {
-    report_error(state, path, dojio::detail::describe(closed.error()));
+    report_error(state, path, dojio::describe(closed.error()));
   }
 }
 
@@ -336,16 +325,16 @@ void hash_file(Shared& state, const std::string& path) {
 void traverse_dir(Shared& state, const std::string& directory, dojio::effio::Switch& scope) {
   auto entries = dojio::effio::opendir_generator(directory);
   if (!entries.has_value()) {
-    report_error(state, directory, dojio::detail::describe(entries.error()));
+    report_error(state, directory, dojio::describe(entries.error()));
     return;
   }
   for (const dojio::effio::DirEntryItem& item : *entries) {
     if (!item.entry.has_value()) {
-      report_error(state, directory, dojio::detail::describe(item.entry.error()));
+      report_error(state, directory, dojio::describe(item.entry.error()));
       return;
     }
     const dojio::DirEntry& entry = item.entry.value();
-    std::string full = join_path(directory, std::string_view{entry.name.data(), entry.name.size()});
+    std::string full = dojio::demo::join_path(directory, std::string_view{entry.name.data(), entry.name.size()});
     if (entry.type == dojio::DirEntryType::Directory) {
       traverse_dir(state, full, scope);
     } else if (entry.type == dojio::DirEntryType::Regular) {
@@ -360,17 +349,6 @@ void traverse_dir(Shared& state, const std::string& directory, dojio::effio::Swi
       });
     }
   }
-}
-
-/// Parses the --jobs value, mapping 0 to 1 and clamping to max_jobs.
-/// @param value requested worker count
-/// @param max_jobs detected hardware concurrency cap
-/// @return worker count in [1, max_jobs]
-[[nodiscard]] std::uint32_t parse_jobs(std::uint64_t value, std::uint32_t max_jobs) {
-  if (value == 0) {
-    return 1;
-  }
-  return static_cast<std::uint32_t>(value > max_jobs ? max_jobs : value);
 }
 
 /// Clamps the registered pool capacity to the io_uring fixed-buffer index range and to
@@ -413,22 +391,13 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   options.show_positional_help();
 
   cxxopts::ParseResult args;
-  try {
-    args = options.parse(argc, argv);
-  } catch (const cxxopts::exceptions::exception& error) {
-    fmt::print(stderr, "{}: {}\n\n{}", options.program(), error.what(), options.help());
-    return 1;
-  }
-  if (args.count("help") != 0) {
-    fmt::print("{}", options.help());
-    return 0;
+  if (const auto exit_code = dojio::demo::parse_cli_options(options, argc, argv, args); exit_code.has_value()) {
+    return *exit_code;
   }
 
-  const std::uint32_t cores = [] {
-    const std::uint32_t detected = static_cast<std::uint32_t>(std::thread::hardware_concurrency());
-    return detected == 0U ? std::uint32_t{1} : detected;
-  }();
-  const std::uint32_t jobs = args.count("jobs") != 0 ? parse_jobs(args["jobs"].as<std::uint64_t>(), cores) : cores;
+  const std::uint32_t cores = dojio::demo::detect_hardware_cores();
+  const std::uint32_t jobs =
+      args.count("jobs") != 0 ? dojio::demo::parse_jobs(args["jobs"].as<std::uint64_t>(), cores) : cores;
   const std::uint64_t pool_capacity = args.count("pool-size") != 0
                                           ? parse_pool_size(args["pool-size"].as<std::uint64_t>())
                                           : std::max<std::uint64_t>(static_cast<std::uint64_t>(jobs) * 4ULL, 16ULL);

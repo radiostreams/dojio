@@ -46,10 +46,10 @@
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
-#include <dojio/memory_pool.hpp>
 #include <dojio/multi_mailbox.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
+#include <dojio/pool_resource.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
 
@@ -112,11 +112,22 @@ public:
   explicit MailBoxState(std::pmr::memory_resource* resource) : pool(resource) {
     item_event = create_eventfd();
     enforce_invariant(item_event >= 0);
-    std::pmr::polymorphic_allocator<MailBoxNode<T>> allocator{&pool};
-    MailBoxNode<T>* dummy = allocator.allocate(1);
-    std::construct_at(dummy);
-    head.store(dummy, std::memory_order_relaxed);
-    tail.store(dummy, std::memory_order_relaxed);
+    try {
+      std::pmr::polymorphic_allocator<MailBoxNode<T>> allocator{&pool};
+      MailBoxNode<T>* dummy = allocator.allocate(1);
+      try {
+        std::construct_at(dummy);
+      } catch (...) {
+        allocator.deallocate(dummy, 1);
+        throw;
+      }
+      head.store(dummy, std::memory_order_relaxed);
+      tail.store(dummy, std::memory_order_relaxed);
+    } catch (...) {
+      close_eventfd(item_event);
+      item_event = -1;
+      throw;
+    }
   }
 
   MailBoxState(const MailBoxState&) = delete;
@@ -202,12 +213,19 @@ template <typename T> [[nodiscard]] tl::expected<bool, QueueError> mpsc_try_push
   }
   std::pmr::polymorphic_allocator<MailBoxNode<T>> allocator{&state.pool};
   MailBoxNode<T>* node = allocator.allocate(1);
-  std::construct_at(node, std::move(value));
+  try {
+    std::construct_at(node, std::move(value));
+  } catch (...) {
+    allocator.deallocate(node, 1);
+    throw;
+  }
   MailBoxNode<T>* previous = state.tail.exchange(node, std::memory_order_acq_rel);
+  // Increment pending before publishing node so the consumer (which can only pop after
+  // observing node through the seq_cst link) never underflows pending below 0.
+  state.pending.fetch_add(1, std::memory_order_relaxed);
   // seq_cst so publication participates in the Dekker total order with state.waiting on
   // weakly-ordered architectures (e.g. AArch64)
   previous->next.store(node, std::memory_order_seq_cst);
-  state.pending.fetch_add(1, std::memory_order_relaxed);
   if (state.waiting.exchange(false, std::memory_order_seq_cst)) {
     notify_eventfd(state.item_event, 1);
   }
@@ -231,8 +249,9 @@ template <typename T> [[nodiscard]] tl::expected<std::optional<T>, QueueError> m
       if (next == nullptr) {
         return tl::unexpected(QueueError::Closed);
       }
+    } else {
+      return std::optional<T>{};
     }
-    return std::optional<T>{};
   }
   std::optional<T> value = std::move(next->value);
   next->value.reset();
@@ -295,14 +314,14 @@ template <typename T>
 [[nodiscard]] tl::expected<std::optional<T>, QueueError> mpsc_fiber_wait_pop_for(MailBoxState<T>& state,
                                                                                  std::chrono::milliseconds timeout) {
   // one absolute deadline: a stale or spurious token must not extend the wait
-  const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + timeout;
+  const std::chrono::steady_clock::time_point deadline = saturating_deadline(timeout);
   for (;;) {
     tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(state);
     if (!popped.has_value()) {
       return tl::unexpected(popped.error());
     }
     if (popped->has_value()) {
-      return std::move(popped);
+      return popped;
     }
     state.waiting.store(true, std::memory_order_seq_cst);
     tl::expected<std::optional<T>, QueueError> recheck = mpsc_try_pop(state);
@@ -312,14 +331,14 @@ template <typename T>
     }
     if (recheck->has_value()) {
       clear_waiting(state);
-      return std::move(recheck);
+      return recheck;
     }
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
     if (now >= deadline) {
       clear_waiting(state);
       return std::optional<T>{};
     }
-    const std::chrono::milliseconds remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    const std::chrono::milliseconds remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
     const FiberEventfdWait wait_status = wait_eventfd_in_fiber_for(state.item_event, remaining);
     if (wait_status == FiberEventfdWait::TimedOut) {
       clear_waiting(state);
@@ -380,14 +399,14 @@ template <typename T>
     return mpsc_fiber_wait_pop_for(state, timeout);
   }
   // one absolute deadline: a stale or spurious token must not extend the wait
-  const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + timeout;
+  const std::chrono::steady_clock::time_point deadline = saturating_deadline(timeout);
   for (;;) {
     tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(state);
     if (!popped.has_value()) {
       return tl::unexpected(popped.error());
     }
     if (popped->has_value()) {
-      return std::move(popped);
+      return popped;
     }
     state.waiting.store(true, std::memory_order_seq_cst);
     tl::expected<std::optional<T>, QueueError> recheck = mpsc_try_pop(state);
@@ -397,14 +416,14 @@ template <typename T>
     }
     if (recheck->has_value()) {
       clear_waiting(state);
-      return std::move(recheck);
+      return recheck;
     }
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
     if (now >= deadline) {
       clear_waiting(state);
       return std::optional<T>{};
     }
-    const std::chrono::milliseconds remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    const std::chrono::milliseconds remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
     if (!wait_eventfd_for(state.item_event, remaining)) {
       clear_waiting(state);
       return std::optional<T>{};
@@ -472,8 +491,15 @@ template <typename T, typename Continuation>
   }
 }
 
-/// Drives the drain continuation: delivers every available item, reports Closed once the
-/// mailbox is closed and drained, and otherwise arms the eventfd trigger.
+/// Maximum number of items drained in one RingEngine pass by an auto-rearmed
+/// MailBoxReceiver continuation before yielding back to the event loop for fairness
+/// (so saturated mailboxes cannot starve timers or other completions).
+inline constexpr std::uint32_t k_default_mailbox_drain_batch = 64U;
+
+/// Drives the drain continuation: delivers up to k_default_mailbox_drain_batch available
+/// items per RingEngine pass, yields back to the ring via a self-notification when more
+/// items may remain, reports Closed once the mailbox is closed and drained, and otherwise
+/// arms the eventfd trigger.
 /// @tparam T the item type
 /// @tparam Continuation the drain continuation type
 /// @param engine the ring to drive the drain on
@@ -482,6 +508,7 @@ template <typename T, typename Continuation>
 template <typename T, typename Continuation>
 [[nodiscard]] OperationId pump_mailbox_receiver(RingEngine& engine,
                                                 SharedValue<MailBoxReceiverContinuation<T, Continuation>> context) {
+  std::uint32_t drained = 0;
   for (;;) {
     MailBoxState<T>& state = *context->state_;
     tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(state);
@@ -493,6 +520,13 @@ template <typename T, typename Continuation>
       context->continuation_(engine, tl::expected<T, QueueError>{std::move(**popped)});
       if (!context->auto_rearm_) {
         return k_invalid_operation_id;
+      }
+      drained += 1U;
+      if (drained >= k_default_mailbox_drain_batch) {
+        // Yield back to the RingEngine so other completions/timers make progress; write
+        // a self-token (leaving waiting == false) so the next turn resumes draining.
+        notify_eventfd(state.item_event, 1U);
+        return submit_mailbox_trigger(engine, std::move(context));
       }
       continue;
     }
@@ -509,14 +543,20 @@ template <typename T, typename Continuation>
       if (!context->auto_rearm_) {
         return k_invalid_operation_id;
       }
+      drained += 1U;
+      if (drained >= k_default_mailbox_drain_batch) {
+        notify_eventfd(state.item_event, 1U);
+        return submit_mailbox_trigger(engine, std::move(context));
+      }
       continue;
     }
     return submit_mailbox_trigger(engine, std::move(context));
   }
 }
 
-/// Arms the drain continuation, delivering the items already queued inline (no
-/// allocation) and allocating its shared state only when it has to wait.
+/// Arms the drain continuation, delivering up to k_default_mailbox_drain_batch items
+/// already queued inline (no allocation) and allocating its shared state only when it
+/// has to wait or yield.
 /// @tparam T the item type
 /// @tparam Continuation the drain continuation type
 /// @param engine the ring to drive the drain on
@@ -525,6 +565,7 @@ template <typename T, typename Continuation>
 template <typename T, typename Continuation>
 [[nodiscard]] OperationId arm_mailbox_receiver(RingEngine& engine,
                                                MailBoxReceiverContinuation<T, Continuation> context) {
+  std::uint32_t drained = 0;
   for (;;) {
     tl::expected<std::optional<T>, QueueError> popped = mpsc_try_pop(*context.state_);
     if (!popped.has_value()) {
@@ -535,6 +576,13 @@ template <typename T, typename Continuation>
       context.continuation_(engine, tl::expected<T, QueueError>{std::move(**popped)});
       if (!context.auto_rearm_) {
         return k_invalid_operation_id;
+      }
+      drained += 1U;
+      if (drained >= k_default_mailbox_drain_batch) {
+        auto shared = SharedValue<MailBoxReceiverContinuation<T, Continuation>>::make_with_allocator(
+            context.state_.resource(), std::move(context));
+        notify_eventfd(shared->state_->item_event, 1U);
+        return submit_mailbox_trigger(engine, std::move(shared));
       }
       continue;
     }
@@ -665,6 +713,9 @@ public:
     if (mailbox_.empty()) {
       return tl::unexpected(QueueError::Closed);
     }
+    if (mailbox_->registered.load(std::memory_order_acquire)) {
+      return tl::unexpected(QueueError::ReceiverAlreadyRegistered);
+    }
     return detail::mpsc_try_pop(*mailbox_);
   }
 
@@ -676,6 +727,9 @@ public:
     if (mailbox_.empty()) {
       return tl::unexpected(QueueError::Closed);
     }
+    if (mailbox_->registered.load(std::memory_order_acquire)) {
+      return tl::unexpected(QueueError::ReceiverAlreadyRegistered);
+    }
     return detail::mpsc_wait_pop(*mailbox_);
   }
 
@@ -686,6 +740,9 @@ public:
   [[nodiscard]] tl::expected<std::optional<T>, QueueError> dequeue_for(std::chrono::milliseconds timeout) {
     if (mailbox_.empty()) {
       return tl::unexpected(QueueError::Closed);
+    }
+    if (mailbox_->registered.load(std::memory_order_acquire)) {
+      return tl::unexpected(QueueError::ReceiverAlreadyRegistered);
     }
     return detail::mpsc_wait_pop_for(*mailbox_, timeout);
   }
@@ -704,6 +761,10 @@ public:
                                                       bool auto_rearm = false) {
     if (mailbox_.empty()) {
       continuation(engine, tl::unexpected(QueueError::Closed));
+      return k_invalid_operation_id;
+    }
+    if (mailbox_->registered.load(std::memory_order_acquire)) {
+      continuation(engine, tl::unexpected(QueueError::ReceiverAlreadyRegistered));
       return k_invalid_operation_id;
     }
     detail::MailBoxReceiverContinuation<T, std::remove_cvref_t<Continuation>> context{
@@ -883,28 +944,45 @@ public:
   /// @param value the item to enqueue
   /// @return true when enqueued, or QueueError::Closed
   [[nodiscard]] tl::expected<bool, QueueError> try_enqueue(T value) {
-    return sender_mailbox().try_enqueue(std::move(value));
+    if (state_.empty()) {
+      return tl::unexpected(QueueError::Closed);
+    }
+    return detail::mpsc_try_push(*state_, std::move(value));
   }
 
   /// Non-blocking enqueue (the mailbox grows, it cannot be full).
   /// @param value the item to enqueue
   /// @return void on success, or QueueError::Closed
-  [[nodiscard]] tl::expected<void, QueueError> enqueue(T value) { return sender_mailbox().enqueue(std::move(value)); }
+  [[nodiscard]] tl::expected<void, QueueError> enqueue(T value) {
+    tl::expected<bool, QueueError> result = try_enqueue(std::move(value));
+    if (!result.has_value()) {
+      return tl::unexpected(result.error());
+    }
+    return {};
+  }
 
   /// Number of items currently queued.
   /// @return the queued item count
-  [[nodiscard]] std::uint64_t pending_items() const { return sender_mailbox().pending_items(); }
+  [[nodiscard]] std::uint64_t pending_items() const {
+    return state_.empty() ? 0 : state_->pending.load(std::memory_order_relaxed);
+  }
 
   /// True once the mailbox was closed. A moved-from handle reports true.
   /// @return true when the mailbox is closed or the handle is moved-from
-  [[nodiscard]] bool closed() const { return sender_mailbox().closed(); }
+  [[nodiscard]] bool closed() const { return state_.empty() ? true : state_->closed.load(std::memory_order_acquire); }
 
   /// File descriptor signalled when an item is enqueued.
   /// @return the notification eventfd
-  [[nodiscard]] FileDescriptor notification_fd() const { return sender_mailbox().notification_fd(); }
+  [[nodiscard]] FileDescriptor notification_fd() const {
+    return state_.empty() ? FileDescriptor{} : FileDescriptor{state_->item_event};
+  }
 
   /// Closes the mailbox (both ends) and wakes the consumer. Idempotent.
-  void close() { sender_mailbox().close(); }
+  void close() {
+    if (!state_.empty()) {
+      detail::mpsc_close(state_);
+    }
+  }
 
 private:
   template <typename U> friend MailBox<U> make_mailbox(std::pmr::memory_resource*);
@@ -944,7 +1022,7 @@ private:
 template <typename T> [[nodiscard]] MailBox<T> make_mailbox(std::pmr::memory_resource* resource) {
   enforce_precondition(resource != nullptr);
   auto state = AtomicSharedValue<detail::MailBoxState<T>>::make_with_allocator(resource, resource);
-  return MailBox<T>{state};
+  return MailBox<T>{std::move(state)};
 }
 
 /// @tparam T the item type

@@ -30,7 +30,10 @@
 #include <dojio/fiber.hpp>
 
 #include <dojio/contracts.hpp>
+#include <dojio/detail/fiber_wait_hook.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <utility>
 #include <vector>
 
@@ -50,10 +53,14 @@ void set_current_scheduler(FiberScheduler* sched) noexcept { current_scheduler_s
 } // namespace detail
 
 FiberScheduler::FiberScheduler(RingEngine& engine, SchedulerOptions options) : engine_(engine), options_(options) {
+  enforce_precondition(options_.ready_batch_budget > 0U);
+  enforce_precondition(options_.poll_batch_budget > 0U);
   detail::context::StackPool& pool = detail::context::thread_stack_pool();
   prev_stack_size_ = pool.stack_size();
   prev_max_cached_ = pool.max_cached();
-  pool.set_default_stack_size(options_.stack_size);
+  if (options_.stack_size != 0U) {
+    pool.set_default_stack_size(options_.stack_size);
+  }
   pool.set_max_cached(options_.max_cached_stacks);
 }
 
@@ -316,8 +323,9 @@ void FiberScheduler::handle_deadlock() {
   // live fibers remain, the ready queue is empty and no ring op is pending:
   // cancel everything, then run until all fibers are done (bounded, deterministic)
   cancel_all_fibers();
-  std::uint32_t rounds = 0;
-  while (live_fibers_ > 0 && rounds < 1024) {
+  const std::uint64_t max_rounds = std::max<std::uint64_t>(1024U, live_fibers_ * 4U);
+  std::uint64_t rounds = 0;
+  while (live_fibers_ > 0 && rounds < max_rounds) {
     rounds += 1;
     if (!ready_queue_.empty()) {
       const FiberId fid = ready_queue_.front();
@@ -384,4 +392,406 @@ void FiberScheduler::run_loop() {
   }
 }
 
+Result<TimeoutResult> sleep(Timer::Duration duration) {
+  if (check_cancelled()) {
+    return tl::unexpected(Cancelled{});
+  }
+
+  std::optional<Result<TimeoutResult>> result_slot;
+  Timer timer{duration};
+  const SubmitIoEffect::SubmitFn submit_fn =
+      +[](RingEngine& engine, void* raw_op, void* raw_res, SubmitIoEffect::WakeFn wake_fn, void* sched,
+          FiberId fid) -> OperationId {
+    auto* typed_timer = static_cast<Timer*>(raw_op);
+    auto* typed_res = static_cast<std::optional<Result<TimeoutResult>>*>(raw_res);
+    return engine.submit(*typed_timer, [typed_res, wake_fn, sched, fid](RingEngine&, Result<TimeoutResult> res) {
+      if (!res.has_value() && std::holds_alternative<IoError>(res.error()) &&
+          std::get<IoError>(res.error()).value == -ECANCELED) {
+        typed_res->emplace(tl::unexpected(Cancelled{}));
+      } else {
+        typed_res->emplace(std::move(res));
+      }
+      wake_fn(sched, fid);
+    });
+  };
+  const bool cancelled_before_submit = effio::perform(SubmitIoEffect{submit_fn, &timer, &result_slot});
+  if (cancelled_before_submit) {
+    return tl::unexpected(Cancelled{});
+  }
+  enforce_invariant(result_slot.has_value());
+  return std::move(*result_slot);
+}
+
+void yield() { effio::perform(YieldEffect{}); }
+
+tl::expected<RegisteredMemoryPool, DojioError> create_registered_memory_pool(std::uint64_t buffer_size,
+                                                                             std::uint64_t count) {
+  FiberScheduler* sched = detail::current_scheduler();
+  enforce_precondition(sched != nullptr);
+  return RegisteredMemoryPool::create(sched->engine().ring(), buffer_size, count);
+}
+
+#if defined(__linux__)
+
+DirStream::DirStream(DirHandle handle, ReaddirOptions options, std::pmr::memory_resource* resource)
+    : handle_(std::move(handle)), options_(options), resource_(resource) {
+  enforce_precondition(options_.bulk_size > 0U);
+  enforce_precondition(resource_ != nullptr);
+}
+
+Result<DirEntryOpt> DirStream::next() {
+  for (;;) {
+    // drain the buffered bulk without suspending
+    while (handle_.valid() && handle_.has_pending_entries()) {
+      DirEntryOpt entry = handle_.parse_next_pending();
+      if (entry.has_value() && !filtered(*entry)) {
+        return Result<DirEntryOpt>(std::move(entry));
+      }
+      if (!entry.has_value()) {
+        break;
+      }
+    }
+    if (end_of_dir_) {
+      return Result<DirEntryOpt>(DirEntryOpt{std::nullopt});
+    }
+    if (!handle_.valid()) {
+      return Result<DirEntryOpt>(tl::unexpected(IoError{-EBADF}));
+    }
+    if (check_cancelled()) {
+      return Result<DirEntryOpt>(tl::unexpected(Cancelled{}));
+    }
+    // fetch the next bulk: the callback moves the handle back into the stream,
+    // saves the first entry (or end / error), wakes the fiber and stops
+    DirStreamFetch fetch{this, std::nullopt};
+    ReadDirOp op = dojio::readdir(std::move(handle_), options_, resource_);
+    handle_ = DirHandle{};
+    const bool cancelled_before_submit = effio::perform(SubmitIoEffect{&k_dir_submit_fn_impl, &op, &fetch});
+    if (cancelled_before_submit) {
+      // Restore the handle so the stream remains intact when cancelled before submission.
+      handle_ = std::move(op.handle);
+      return Result<DirEntryOpt>(tl::unexpected(Cancelled{}));
+    }
+    enforce_invariant(fetch.out.has_value());
+    Result<DirEntryOpt>& out = *fetch.out;
+    if (!out.has_value()) {
+      return std::move(out);
+    }
+    if (!out->has_value()) {
+      end_of_dir_ = true;
+      return Result<DirEntryOpt>(DirEntryOpt{std::nullopt});
+    }
+    DirEntryOpt entry = std::move(*out);
+    if (!filtered(*entry)) {
+      return Result<DirEntryOpt>(std::move(entry));
+    }
+    // filtered out: loop to drain the pending bulk
+  }
+}
+
+OperationId DirStream::k_dir_submit_fn_impl(RingEngine& engine, void* raw_op, void* raw_fetch,
+                                            SubmitIoEffect::WakeFn wake_fn, void* sched, FiberId fid) {
+  auto* op = static_cast<ReadDirOp*>(raw_op);
+  auto* fetch = static_cast<DirStreamFetch*>(raw_fetch);
+  return engine.submit(std::move(*op),
+                       [fetch, wake_fn, sched, fid](RingEngine&, ReadDirOp::result r) -> OperationAction {
+                         if (r.has_value()) {
+                           const bool delivered_entry = r->item.has_value();
+                           fetch->stream->handle_ = std::move(r->handle);
+                           fetch->out.emplace(Result<DirEntryOpt>(std::move(r->item)));
+                           if (delivered_entry) {
+                             // The async readdir action stops on the entry it just delivered
+                             // and leaves the handle's cursor on it (the paused/resumed
+                             // re-delivery semantics). Consume that entry here so the next
+                             // drain resumes on the following one instead of yielding it
+                             // a second time.
+                             static_cast<void>(fetch->stream->handle_.parse_next_pending());
+                           }
+                         } else {
+                           fetch->out.emplace(Result<DirEntryOpt>(tl::unexpected(r.error())));
+                         }
+                         wake_fn(sched, fid);
+                         return OperationAction::Stop;
+                       });
+}
+
+bool DirStream::filtered(const DirEntry& entry) const noexcept {
+  return !options_.include_dot_entries && (entry.name == "." || entry.name == "..");
+}
+
+namespace detail {
+
+DirEntryGenerator make_opendir_generator(DirHandle handle, ReaddirOptions options,
+                                         std::pmr::memory_resource* resource) {
+  return DirEntryGenerator([handle = std::move(handle), options, resource]() mutable {
+    DirStream stream{std::move(handle), options, resource};
+    for (;;) {
+      Result<DirEntryOpt> next = stream.next();
+      if (!next.has_value()) {
+        effio::perform(DirEntryItem{Result<DirEntry>(tl::unexpected(next.error()))});
+        return;
+      }
+      if (!next->has_value()) {
+        return;
+      }
+      effio::perform(DirEntryItem{Result<DirEntry>(next->value())});
+    }
+  });
+}
+
+} // namespace detail
+
+Result<DirEntryGenerator> opendir_generator(std::string_view path, ReaddirOptions options,
+                                            std::pmr::memory_resource* resource) {
+  Result<DirHandle> opened = open_dir(path);
+  if (!opened.has_value()) {
+    return tl::unexpected(opened.error());
+  }
+  return detail::make_opendir_generator(std::move(*opened), options, resource);
+}
+
+Result<DirEntryGenerator> opendir_generator(FileDescriptor parent, std::string_view path, ReaddirOptions options,
+                                            std::pmr::memory_resource* resource) {
+  Result<DirHandle> opened = open_dir(parent, path);
+  if (!opened.has_value()) {
+    return tl::unexpected(opened.error());
+  }
+  return detail::make_opendir_generator(std::move(*opened), options, resource);
+}
+
+#endif // defined(__linux__)
+
+void Switch::cancel() noexcept {
+  if (cancelled_) {
+    return;
+  }
+  cancelled_ = true;
+  for (Switch* child : child_switches_) {
+    child->cancel();
+  }
+  for (detail::FiberNode* cur = children_head_; cur != nullptr;) {
+    detail::FiberNode* next = cur->switch_next;
+    sched_.cancel_fiber(cur->id);
+    cur = next;
+  }
+}
+
+bool Switch::is_cancelled() const noexcept {
+  for (const Switch* s = this; s != nullptr; s = s->parent_) {
+    if (s->cancelled_) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void Switch::record_exception(std::exception_ptr err) noexcept {
+  if (!first_child_exception_) {
+    first_child_exception_ = std::move(err);
+  }
+}
+
+void Switch::add_child(detail::FiberNode* node) noexcept {
+  node->switch_prev = nullptr;
+  node->switch_next = children_head_;
+  if (children_head_ != nullptr) {
+    children_head_->switch_prev = node;
+  }
+  children_head_ = node;
+  active_children_ += 1;
+}
+
+void Switch::child_finished(detail::FiberNode* node) noexcept {
+  if (node->switch_prev != nullptr) {
+    node->switch_prev->switch_next = node->switch_next;
+  } else if (children_head_ == node) {
+    children_head_ = node->switch_next;
+  }
+  if (node->switch_next != nullptr) {
+    node->switch_next->switch_prev = node->switch_prev;
+  }
+  node->switch_prev = nullptr;
+  node->switch_next = nullptr;
+  active_children_ -= 1;
+  if (active_children_ == 0) {
+    for (const SuspendEffect::WaiterHandle& w : done_waiters_) {
+      static_cast<void>(w.wake(false));
+    }
+    done_waiters_.clear();
+  }
+}
+
+void Switch::wait_children() {
+  while (active_children_ > 0) {
+    static_cast<void>(effio::perform(SuspendEffect{&register_done_waiter, this, /*cancellable=*/false}));
+  }
+}
+
+void Switch::register_done_waiter(void* self, SuspendEffect::WaiterHandle waiter) {
+  auto* sw = static_cast<Switch*>(self);
+  if (sw->active_children_ == 0) {
+    static_cast<void>(waiter.wake(false));
+    return;
+  }
+  sw->done_waiters_.push_back(waiter);
+}
+
+void Switch::unlink_from_parent() noexcept {
+  if (parent_ == nullptr) {
+    return;
+  }
+  std::vector<Switch*>& siblings = parent_->child_switches_;
+  for (auto it = siblings.begin(); it != siblings.end(); ++it) {
+    if (*it == this) {
+      siblings.erase(it);
+      break;
+    }
+  }
+}
+
+void Promise<void>::resolve() {
+  if (resolved_) {
+    return;
+  }
+  resolved_ = true;
+  for (const SuspendEffect::WaiterHandle& w : waiters_) {
+    static_cast<void>(w.wake(false));
+  }
+  waiters_.clear();
+}
+
+Result<void> Promise<void>::await() {
+  if (resolved_) {
+    return {};
+  }
+  const bool cancelled = effio::perform(SuspendEffect{&register_waiter, this});
+  if (cancelled) {
+    return tl::unexpected(Cancelled{});
+  }
+  return {};
+}
+
+void Promise<void>::register_waiter(void* self, SuspendEffect::WaiterHandle waiter) {
+  auto* p = static_cast<Promise<void>*>(self);
+  if (p->resolved_) {
+    static_cast<void>(waiter.wake(false));
+    return;
+  }
+  p->waiters_.push_back(waiter);
+}
+
+bool Semaphore::try_acquire() noexcept {
+  if (count_ == 0) {
+    return false;
+  }
+  count_ -= 1;
+  return true;
+}
+
+Result<void> Semaphore::acquire() {
+  while (count_ == 0) {
+    const bool cancelled = effio::perform(SuspendEffect{&register_waiter, this});
+    if (cancelled) {
+      return tl::unexpected(Cancelled{});
+    }
+  }
+  count_ -= 1;
+  return {};
+}
+
+void Semaphore::release() noexcept {
+  count_ += 1;
+  while (!waiters_.empty()) {
+    const SuspendEffect::WaiterHandle w = waiters_.front();
+    waiters_.pop_front();
+    if (w.wake(false)) {
+      break; // woke a live waiter; stale cancelled entries are skipped
+    }
+  }
+}
+
+void Semaphore::register_waiter(void* self, SuspendEffect::WaiterHandle w) {
+  static_cast<Semaphore*>(self)->waiters_.push_back(w);
+}
+
+Result<void> Mutex::acquire() { return sem_.acquire(); }
+
+void Mutex::release() {
+  enforce_precondition(sem_.count() == 0U);
+  sem_.release();
+}
+
+std::optional<LockGuard> Mutex::try_lock() noexcept {
+  if (!sem_.try_acquire()) {
+    return std::nullopt;
+  }
+  return LockGuard{*this};
+}
+
+Result<LockGuard> Mutex::lock() {
+  Result<void> r = acquire();
+  if (!r.has_value()) {
+    return tl::unexpected(r.error());
+  }
+  return LockGuard{*this};
+}
+
+void LockGuard::release() noexcept {
+  if (mutex_ != nullptr) {
+    mutex_->release();
+    mutex_ = nullptr;
+  }
+}
+
 } // namespace dojio::effio
+
+namespace dojio::detail {
+
+namespace {
+inline constexpr std::uint64_t k_fiber_eventfd_read_size = 8;
+} // namespace
+
+bool running_in_fiber() noexcept { return effio::detail::current_scheduler() != nullptr; }
+
+bool wait_eventfd_in_fiber(std::int32_t fd) {
+  try {
+    const auto result = effio::submit(dojio::read(FileDescriptor{fd}, StaticBuffer<k_fiber_eventfd_read_size>{}));
+    return result.has_value();
+  } catch (...) {
+    return false;
+  }
+}
+
+FiberEventfdWait wait_eventfd_in_fiber_for(std::int32_t fd, std::chrono::milliseconds timeout) {
+  if (timeout <= std::chrono::milliseconds{0}) {
+    return FiberEventfdWait::TimedOut;
+  }
+  const Timer::Duration duration = std::chrono::duration_cast<Timer::Duration>(timeout);
+  bool consumed = false;
+  try {
+    auto raced = effio::with_timeout(duration, [fd, &consumed]() -> bool {
+      try {
+        if (effio::submit(dojio::read(FileDescriptor{fd}, StaticBuffer<k_fiber_eventfd_read_size>{})).has_value()) {
+          consumed = true;
+          return true;
+        }
+        return false;
+      } catch (...) {
+        return false;
+      }
+    });
+    if (consumed) {
+      return FiberEventfdWait::Signalled;
+    }
+    if (!raced.has_value()) {
+      if (effio::check_cancelled()) {
+        return FiberEventfdWait::Failed;
+      }
+      return FiberEventfdWait::TimedOut;
+    }
+    return *raced ? FiberEventfdWait::Signalled : FiberEventfdWait::Failed;
+  } catch (...) {
+    return consumed ? FiberEventfdWait::Signalled : FiberEventfdWait::Failed;
+  }
+}
+
+} // namespace dojio::detail

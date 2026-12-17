@@ -32,7 +32,6 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <fcntl.h>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -43,6 +42,7 @@
 
 #include <tl/expected.hpp>
 
+#include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/operations.hpp>
@@ -53,82 +53,71 @@ namespace dojio {
 
 namespace detail {
 
-// Flags used to confirm, without reading the directory, that a path that already
-// exists is a directory. O_DIRECTORY makes the kernel reject a non-directory at open
-// time, and O_PATH (Linux) resolves the entry without requiring read permission on
-// it, so an unreadable but existing directory is still reported as a directory (as
-// Rust's Path::is_dir() does). Symlinks are followed, like Path::is_dir().
-#if defined(O_PATH)
-inline constexpr std::int32_t k_mkdir_recursive_dir_check_flags = static_cast<std::int32_t>(O_PATH | O_DIRECTORY);
-#else
-inline constexpr std::int32_t k_mkdir_recursive_dir_check_flags = static_cast<std::int32_t>(O_RDONLY | O_DIRECTORY);
-#endif
+/// Flags used to confirm, without reading the directory, that an existing entry is a
+/// directory (O_PATH | O_DIRECTORY | O_CLOEXEC on Linux, O_RDONLY | O_DIRECTORY | O_CLOEXEC
+/// elsewhere). Implemented in the library (src/dojio/ops.cpp) so <fcntl.h> stays out of
+/// the public headers.
+[[nodiscard]] std::int32_t mkdir_recursive_dir_check_flags() noexcept;
 
-/// Strips the trailing '/' of a directory path, keeping the root "/" intact. The
-/// result is allocated from resource.
+/// Collapses repeated '/' separators and strips trailing '/' (keeping "/" intact).
+/// Allocated from resource in O(path.size()) time and memory.
 /// @param path the path to normalize
 /// @param resource memory resource the result is allocated from
-/// @return path without trailing slashes ("/" stays "/")
+/// @return normalized path without consecutive or trailing slashes ("/" stays "/")
 inline std::pmr::string normalize_dir_path(std::string_view path, std::pmr::memory_resource* resource) {
-  std::pmr::string normalized{path, resource};
+  std::pmr::string normalized{resource};
+  normalized.reserve(path.size());
+  for (const char ch : path) {
+    if (ch == '/' && !normalized.empty() && normalized.back() == '/') {
+      continue;
+    }
+    normalized.push_back(ch);
+  }
   while (normalized.size() > 1 && normalized.back() == '/') {
     normalized.pop_back();
   }
   return normalized;
 }
 
-/// Lexical parent of an already normalized path: "" when the path is a single
-/// relative component (its parent is the current directory) and "/" for a top-level
-/// absolute component. The result is allocated from resource.
-/// @param path the normalized path whose parent is wanted
-/// @param resource memory resource the result is allocated from
-/// @return the lexical parent of path ("" or "/" in the boundary cases)
-inline std::pmr::string parent_dir_path(std::string_view path, std::pmr::memory_resource* resource) {
-  if (path.size() <= 1) {
-    return std::pmr::string{resource};
+/// Prefix lengths of every candidate ancestor inside an already normalized path, deepest
+/// first and excluding the base ("/" or implicit current directory). Storing prefix
+/// lengths into one shared path string keeps memory O(L) instead of O(L^2).
+/// @param normalized the normalized path to decompose
+/// @param resource memory resource the vector is allocated from
+/// @return prefix lengths of each candidate directory, deepest first
+inline std::pmr::vector<std::size_t> dir_ancestor_lengths(std::string_view normalized,
+                                                          std::pmr::memory_resource* resource) {
+  std::pmr::vector<std::size_t> lengths{resource};
+  std::size_t len = normalized.size();
+  while (len > 0 && !(len == 1 && normalized[0] == '/')) {
+    lengths.push_back(len);
+    const std::size_t sep = normalized.substr(0, len).rfind('/');
+    if (sep == std::string_view::npos || sep == 0) {
+      break;
+    }
+    len = sep;
   }
-  const std::size_t separator = path.rfind('/');
-  if (separator == std::string_view::npos) {
-    return std::pmr::string{resource};
-  }
-  if (separator == 0) {
-    return std::pmr::string{"/", resource};
-  }
-  return std::pmr::string{path.substr(0, separator), resource};
-}
-
-/// The ancestors of a path that still need to be attempted, deepest first and
-/// excluding the base (the root "/" or the implicit current directory), mirroring
-/// Path::ancestors() with its terminator dropped. path must already be normalized;
-/// every stored string is allocated from resource.
-/// @param path the normalized path to decompose
-/// @param resource memory resource the result and its strings are allocated from
-/// @return the candidate directories of path, deepest first
-inline std::pmr::vector<std::pmr::string> dir_ancestors(std::pmr::string path, std::pmr::memory_resource* resource) {
-  std::pmr::vector<std::pmr::string> ancestors{resource};
-  std::pmr::string current = std::move(path);
-  while (!current.empty() && current != "/") {
-    ancestors.emplace_back(current);
-    current = parent_dir_path(current, resource);
-  }
-  return ancestors;
+  return lengths;
 }
 
 /// State carried across the chained operations of one mkdir_recursive() call.
 ///
-/// ancestors holds the candidate directories, deepest first. Descending fills
-/// uncreated with the ancestors that reported ENOENT; index walks ancestors and
-/// create_index walks uncreated backwards (shallowest first) once the deepest
-/// existing ancestor has been found.
+/// full_path holds the normalized path once; prefix_lengths indexes its candidate
+/// directories deepest first (O(L) total memory). Descending advances index over
+/// prefixes that reported ENOENT; once the deepest existing/created ancestor is found,
+/// create_index walks prefix_lengths[0 .. index-1] backwards (shallowest first).
 template <typename Callback> struct MkdirRecursiveState {
-  std::pmr::vector<std::pmr::string> ancestors;
-  std::pmr::vector<std::pmr::string> uncreated;
+  std::pmr::string full_path;
+  std::pmr::vector<std::size_t> prefix_lengths;
   std::size_t index = 0;
   std::size_t create_index = 0;
   FileDescriptor dirfd{k_at_fdcwd};
   std::uint32_t mode = 0;
-  std::pmr::memory_resource* resource = nullptr;
   Callback callback;
+
+  [[nodiscard]] std::string_view prefix_at(std::size_t idx) const noexcept {
+    return std::string_view{full_path.data(), prefix_lengths[idx]};
+  }
 };
 
 /// Reports the final outcome of a mkdir_recursive() chain.
@@ -156,8 +145,8 @@ void mkdir_recursive_create_next(RingEngine& engine, SharedValue<MkdirRecursiveS
 /// @param mkdir_error the original EEXIST error to report if the check fails
 template <typename Callback>
 void mkdir_recursive_check_dir(RingEngine& engine, SharedValue<MkdirRecursiveState<Callback>> state,
-                               std::pmr::string path, ErrorCode mkdir_error) {
-  engine.submit(open_at(state->dirfd, path, k_mkdir_recursive_dir_check_flags),
+                               std::string_view path, ErrorCode mkdir_error) {
+  engine.submit(open_at(state->dirfd, path, mkdir_recursive_dir_check_flags()),
                 [state, mkdir_error](RingEngine& ring, Result<OpenAtResult> opened) {
                   if (!opened.has_value()) {
                     mkdir_recursive_finish(ring, state, Result<void>(tl::unexpected(mkdir_error)));
@@ -174,7 +163,7 @@ void mkdir_recursive_check_dir(RingEngine& engine, SharedValue<MkdirRecursiveSta
 /// that won the race (EEXIST) is accepted when it produced a directory.
 /// @tparam Callback the user callback type stored in the state
 /// @param engine the ring to submit the mkdir_at operations to
-/// @param state the shared chain state holding the uncreated list
+/// @param state the shared chain state holding the prefix lengths
 template <typename Callback>
 void mkdir_recursive_create_next(RingEngine& engine, SharedValue<MkdirRecursiveState<Callback>> state) {
   if (state->create_index == 0) {
@@ -183,16 +172,15 @@ void mkdir_recursive_create_next(RingEngine& engine, SharedValue<MkdirRecursiveS
   }
   state->create_index -= 1;
   const std::size_t index = state->create_index;
-  const std::pmr::string& path = state->uncreated[index];
+  const std::string_view path = state->prefix_at(index);
   engine.submit(mkdir_at(state->dirfd, path, state->mode), [state, index](RingEngine& ring, Result<void> created) {
-    const std::pmr::string& current_path = state->uncreated[index];
     if (created.has_value()) {
       mkdir_recursive_create_next(ring, state);
       return;
     }
     const ErrorCode error = created.error();
     if (std::holds_alternative<IoError>(error) && std::get<IoError>(error).value == -EEXIST) {
-      mkdir_recursive_check_dir(ring, state, std::pmr::string{current_path, state->resource}, error);
+      mkdir_recursive_check_dir(ring, state, state->prefix_at(index), error);
       return;
     }
     mkdir_recursive_finish(ring, state, Result<void>(tl::unexpected(error)));
@@ -201,40 +189,38 @@ void mkdir_recursive_create_next(RingEngine& engine, SharedValue<MkdirRecursiveS
 
 /// Walks the ancestors from the deepest one up, attempting mkdirat(2) on each
 /// without ever pre-checking existence:
-///  - success means every deeper component is missing and must be created;
-///  - ENOENT means the parent is missing too, so record this ancestor and climb;
+///  - success means every deeper component (0 .. index-1) is missing and must be created;
+///  - ENOENT means the parent is missing too, so advance index and climb;
 ///  - EEXIST is only accepted after confirming the entry is a directory;
 ///  - any other error (e.g. EACCES, ENOTDIR) fails immediately, so the error is not
 ///    masked by a spurious directory check.
 /// @tparam Callback the user callback type stored in the state
 /// @param engine the ring to submit the probing mkdir_at operations to
-/// @param state the shared chain state holding the ancestor list
+/// @param state the shared chain state holding the ancestor prefixes
 template <typename Callback>
 void mkdir_recursive_descend(RingEngine& engine, SharedValue<MkdirRecursiveState<Callback>> state) {
-  if (state->index >= state->ancestors.size()) {
-    state->create_index = state->uncreated.size();
+  if (state->index >= state->prefix_lengths.size()) {
+    state->create_index = state->index;
     mkdir_recursive_create_next(engine, std::move(state));
     return;
   }
   const std::size_t index = state->index;
-  const std::pmr::string& path = state->ancestors[index];
+  const std::string_view path = state->prefix_at(index);
   engine.submit(mkdir_at(state->dirfd, path, state->mode), [state, index](RingEngine& ring, Result<void> created) {
-    const std::pmr::string& current_path = state->ancestors[index];
     if (created.has_value()) {
-      state->create_index = state->uncreated.size();
+      state->create_index = index;
       mkdir_recursive_create_next(ring, state);
       return;
     }
     const ErrorCode error = created.error();
     if (std::holds_alternative<IoError>(error) && std::get<IoError>(error).value == -ENOENT) {
-      state->uncreated.emplace_back(current_path);
       state->index += 1;
       mkdir_recursive_descend(ring, state);
       return;
     }
     if (std::holds_alternative<IoError>(error) && std::get<IoError>(error).value == -EEXIST) {
-      state->create_index = state->uncreated.size();
-      mkdir_recursive_check_dir(ring, state, std::pmr::string{current_path, state->resource}, error);
+      state->create_index = index;
+      mkdir_recursive_check_dir(ring, state, state->prefix_at(index), error);
       return;
     }
     mkdir_recursive_finish(ring, state, Result<void>(tl::unexpected(error)));
@@ -302,21 +288,25 @@ void mkdir_recursive(RingEngine& engine, FileDescriptor dirfd, std::string_view 
                      Callback callback, std::pmr::memory_resource* resource = std::pmr::get_default_resource()) {
   static_assert(std::is_invocable_v<Callback&, RingEngine&, Result<void>>,
                 "callback must be invocable as callback(RingEngine&, Result<void>)");
+  enforce_precondition(resource != nullptr);
+  if (path.find('\0') != std::string_view::npos) {
+    callback(engine, Result<void>(tl::unexpected(IoError{-EINVAL})));
+    return;
+  }
   std::pmr::string normalized = detail::normalize_dir_path(path, resource);
   if (normalized.empty() || normalized == "/") {
     callback(engine, Result<void>());
     return;
   }
+  std::pmr::vector<std::size_t> lengths = detail::dir_ancestor_lengths(normalized, resource);
   auto state = SharedValue<detail::MkdirRecursiveState<Callback>>::make_with_allocator(
-      resource,
-      detail::MkdirRecursiveState<Callback>{.ancestors = detail::dir_ancestors(std::move(normalized), resource),
-                                            .uncreated = std::pmr::vector<std::pmr::string>{resource},
-                                            .index = 0,
-                                            .create_index = 0,
-                                            .dirfd = dirfd,
-                                            .mode = mode,
-                                            .resource = resource,
-                                            .callback = std::move(callback)});
+      resource, detail::MkdirRecursiveState<Callback>{.full_path = std::move(normalized),
+                                                      .prefix_lengths = std::move(lengths),
+                                                      .index = 0,
+                                                      .create_index = 0,
+                                                      .dirfd = dirfd,
+                                                      .mode = mode,
+                                                      .callback = std::move(callback)});
   detail::mkdir_recursive_descend(engine, std::move(state));
 }
 

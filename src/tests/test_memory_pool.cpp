@@ -900,4 +900,53 @@ TEST_CASE("borrow_with_continuation wakes reliably when buffers are released fro
   CHECK(pool.available() == k_pool_size);
 }
 
+TEST_CASE("RegisteredMemoryPool destruction waits for concurrent worker releases to finish") {
+  auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64});
+  REQUIRE(ring_engine_result.has_value());
+  auto engine = std::move(ring_engine_result).value();
+
+  for (std::int32_t round = 0; round < 50; ++round) {
+    std::vector<std::thread> workers;
+    workers.reserve(4U);
+    {
+      auto pool_result = dojio::RegisteredMemoryPool::create(engine->ring(), 64U, 4U);
+      REQUIRE(pool_result.has_value());
+      // On even rounds, arm the waiter path once so k_waiters_armed_bit is set and
+      // release() exercises the tracked notify_one_waiter() + in_flight_releases_ path.
+      if (round % 2 == 0) {
+        std::vector<dojio::RegisteredBuffer> drain;
+        drain.reserve(4U);
+        for (std::int32_t j = 0; j < 4; ++j) {
+          drain.push_back(borrow_or_fail(*pool_result));
+        }
+        bool got = false;
+        const dojio::OperationId id = pool_result->borrow_with_continuation(
+            *engine, [&got](dojio::RingEngine&, dojio::Result<dojio::RegisteredBuffer> res) {
+              REQUIRE(res.has_value());
+              got = true;
+            });
+        REQUIRE(id != dojio::k_invalid_operation_id);
+        drain.clear();
+        engine->process(dojio::RingEngine::ProcessMode::Batch);
+        REQUIRE(got);
+      }
+      for (std::int32_t w = 0; w < 4; ++w) {
+        dojio::RegisteredBuffer buf = borrow_or_fail(*pool_result);
+        workers.emplace_back([b = std::move(buf)]() mutable {
+          // Drop buffer on worker thread immediately
+          b = dojio::RegisteredBuffer{};
+        });
+      }
+      // Wait until all buffers show up as available (racing with worker's trailing release() code!)
+      while (pool_result->available() < 4U) {
+        std::this_thread::yield();
+      }
+      // Destroy pool immediately at scope exit while worker threads may still be exiting release()
+    }
+    for (auto& t : workers) {
+      t.join();
+    }
+  }
+}
+
 #endif // defined(__linux__)

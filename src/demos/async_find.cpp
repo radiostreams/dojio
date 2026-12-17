@@ -19,11 +19,9 @@
 
 #include <cstdint>
 #include <cstdio> // for stderr
-#include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
 #include <memory_resource>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -120,36 +118,38 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   // reported names are relative to it, so the demo prefixes its own root for display
   engine->submit(dojio::opendir(std::move(root_path)), [&](dojio::RingEngine& ring, dojio::OpenDirOp::result opened) {
     if (!opened.has_value()) {
-      fmt::print(stderr, "demo_async_find: {}: {}\n", root, dojio::detail::describe(opened.error()));
+      fmt::print(stderr, "demo_async_find: {}: {}\n", root, dojio::describe(opened.error()));
       had_error = true;
       return;
     }
-    dojio::readdir_recursive(
-        ring, std::move(opened).value(), list_options, resource,
-        [&](dojio::RingEngine&, dojio::Result<dojio::DirRecursiveEntryOpt> result,
-            dojio::RecursiveDirHandle&) -> dojio::OperationAction {
-          if (!result.has_value()) {
-            fmt::print(stderr, "demo_async_find: {}: {}\n", root, dojio::detail::describe(result.error()));
-            had_error = true;
-            return dojio::OperationAction::Continue;
-          }
-          if (!result->has_value()) {
-            return dojio::OperationAction::Stop;
-          }
-          const dojio::DirEntry& entry = **result;
-          if (type_filter.set && entry.type != type_filter.type) {
-            return dojio::OperationAction::Continue;
-          }
-          if (has_name_pattern && ::fnmatch(name_pattern.c_str(), basename_of(entry.name).c_str(), 0) != 0) {
-            return dojio::OperationAction::Continue;
-          }
-          if (entry.name == ".") {
-            fmt::print("{}\n", root);
-          } else {
-            fmt::print("{}/{}\n", root, entry.name);
-          }
-          return dojio::OperationAction::Continue;
-        });
+    dojio::readdir_recursive(ring, std::move(opened).value(), list_options, resource,
+                             [&](dojio::RingEngine&, dojio::Result<dojio::DirRecursiveEntryOpt> result,
+                                 dojio::RecursiveDirHandle&) -> dojio::OperationAction {
+                               if (!result.has_value()) {
+                                 fmt::print(stderr, "demo_async_find: {}: {}\n", root, dojio::describe(result.error()));
+                                 had_error = true;
+                                 return dojio::OperationAction::Continue;
+                               }
+                               if (!result->has_value()) {
+                                 return dojio::OperationAction::Stop;
+                               }
+                               const dojio::DirEntry& entry = **result;
+                               if (type_filter.set && entry.type != type_filter.type) {
+                                 return dojio::OperationAction::Continue;
+                               }
+                               if (has_name_pattern &&
+                                   ::fnmatch(name_pattern.c_str(), basename_of(entry.name).c_str(), 0) != 0) {
+                                 return dojio::OperationAction::Continue;
+                               }
+                               if (entry.name == ".") {
+                                 fmt::print("{}\n", root);
+                               } else if (!root.empty() && root.back() == '/') {
+                                 fmt::print("{}{}\n", root, entry.name);
+                               } else {
+                                 fmt::print("{}/{}\n", root, entry.name);
+                               }
+                               return dojio::OperationAction::Continue;
+                             });
   });
   engine->process(dojio::RingEngine::ProcessMode::Batch);
   return had_error ? 1 : 0;

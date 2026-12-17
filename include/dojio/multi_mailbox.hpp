@@ -47,9 +47,9 @@
 #include <dojio/atomic_shared_value.hpp>
 #include <dojio/buffer.hpp>
 #include <dojio/contracts.hpp>
+#include <dojio/detail/fiber_wait_hook.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
-#include <dojio/fiber.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/ring_engine.hpp>
@@ -144,59 +144,21 @@ void close_eventfd(std::int32_t fd);
 /// std::uint64_t).
 inline constexpr std::uint64_t k_eventfd_read_size = 8;
 
-/// Outcome of a fiber-aware eventfd wait.
-enum class FiberEventfdWait : std::uint8_t {
-  Signalled = 0, ///< one token was consumed
-  TimedOut = 1,  ///< the timeout expired before a token arrived
-  Failed = 2,    ///< the wait was cancelled or the read failed
-};
-
-/// True when the current OS thread is executing an effio fiber.
-/// @return true when a fiber scheduler is installed on this thread
-[[nodiscard]] inline bool running_in_fiber() noexcept { return effio::detail::current_scheduler() != nullptr; }
-
-/// Waits for one eventfd token by suspending the current fiber on the scheduler's
-/// RingEngine instead of blocking the OS thread. Returns false when the wait was
-/// cancelled or the read failed.
-/// @param fd the eventfd to wait on
-/// @return true when a token was consumed, false when the wait failed or was cancelled
-[[nodiscard]] inline bool wait_eventfd_in_fiber(std::int32_t fd) {
-  try {
-    const auto result = effio::submit(dojio::read(FileDescriptor{fd}, StaticBuffer<k_eventfd_read_size>{}));
-    return result.has_value();
-  } catch (...) {
-    return false;
-  }
-}
-
-/// Timed fiber-aware eventfd wait: races the eventfd read against a timer on the
-/// current fiber's RingEngine. A timeout does not consume an eventfd token.
-/// @param fd the eventfd to wait on
-/// @param timeout the maximum time to wait
-/// @return Signalled when a token was consumed, TimedOut on timeout, Failed on error/cancel
-[[nodiscard]] inline FiberEventfdWait wait_eventfd_in_fiber_for(std::int32_t fd, std::chrono::milliseconds timeout) {
+/// Computes steady_clock::now() + timeout without signed duration overflow.
+/// @param timeout the relative wait duration
+/// @return now + timeout, clamped to [now, steady_clock::time_point::max()]
+[[nodiscard]] inline std::chrono::steady_clock::time_point
+saturating_deadline(std::chrono::milliseconds timeout) noexcept {
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
   if (timeout <= std::chrono::milliseconds{0}) {
-    return FiberEventfdWait::TimedOut;
+    return now;
   }
-  const Timer::Duration duration = std::chrono::duration_cast<Timer::Duration>(timeout);
-  try {
-    auto raced = effio::with_timeout(duration, [fd]() -> bool {
-      try {
-        return effio::submit(dojio::read(FileDescriptor{fd}, StaticBuffer<k_eventfd_read_size>{})).has_value();
-      } catch (...) {
-        return false;
-      }
-    });
-    if (!raced.has_value()) {
-      if (effio::check_cancelled()) {
-        return FiberEventfdWait::Failed;
-      }
-      return FiberEventfdWait::TimedOut;
-    }
-    return *raced ? FiberEventfdWait::Signalled : FiberEventfdWait::Failed;
-  } catch (...) {
-    return FiberEventfdWait::Failed;
+  const std::chrono::steady_clock::time_point max_tp = std::chrono::steady_clock::time_point::max();
+  const std::chrono::milliseconds max_add = std::chrono::duration_cast<std::chrono::milliseconds>(max_tp - now);
+  if (timeout >= max_add) {
+    return max_tp;
   }
+  return now + timeout;
 }
 
 /// A pooled mailbox slot: an optional value plus the intrusive links of the free list
@@ -204,7 +166,6 @@ enum class FiberEventfdWait : std::uint8_t {
 /// handle.
 template <typename T> struct MultiMailBoxNode {
   MultiMailBoxNode() = default;
-  explicit MultiMailBoxNode(T initial_value) : value(std::move(initial_value)) {}
 
   MultiMailBoxNode* next_free = nullptr;
   MultiMailBoxNode* next_queued = nullptr;
@@ -396,10 +357,12 @@ template <typename T> void push_back(MultiMailBoxState<T>& state, T value) {
   }
   enforce_invariant(state.free_nodes != nullptr);
   MultiMailBoxNode<T>* node = state.free_nodes;
+  // Construct the value before detaching node from free_nodes so a throwing move
+  // constructor never leaks a pooled slot (which would exhaust a bounded mailbox).
+  node->value.emplace(std::move(value));
   state.free_nodes = node->next_free;
   node->next_free = nullptr;
   node->next_queued = nullptr;
-  node->value.emplace(std::move(value));
   if (state.head == nullptr) {
     state.head = node;
   } else {
@@ -471,9 +434,8 @@ template <typename T>
 [[nodiscard]] tl::expected<std::optional<T>, QueueError>
 fiber_dequeue(MultiMailBoxState<T>& state, std::optional<std::chrono::milliseconds> timeout) {
   const std::optional<std::chrono::steady_clock::time_point> deadline =
-      timeout.has_value()
-          ? std::optional<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now() + *timeout)
-          : std::nullopt;
+      timeout.has_value() ? std::optional<std::chrono::steady_clock::time_point>(saturating_deadline(*timeout))
+                          : std::nullopt;
   for (;;) {
     std::optional<T> item;
     bool closed = false;
@@ -511,8 +473,7 @@ fiber_dequeue(MultiMailBoxState<T>& state, std::optional<std::chrono::millisecon
         rollback_fiber_receiver(state);
         return std::optional<T>{};
       }
-      const std::chrono::milliseconds remaining =
-          std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now);
+      const std::chrono::milliseconds remaining = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now);
       wait_status = wait_eventfd_in_fiber_for(state.item_event, remaining);
     } else {
       wait_status = wait_eventfd_in_fiber(state.item_event) ? FiberEventfdWait::Signalled : FiberEventfdWait::Failed;
@@ -542,9 +503,8 @@ thread_dequeue(MultiMailBoxState<T>& state, std::optional<std::chrono::milliseco
     return fiber_dequeue(state, timeout);
   }
   const std::optional<std::chrono::steady_clock::time_point> deadline =
-      timeout.has_value()
-          ? std::optional<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now() + *timeout)
-          : std::nullopt;
+      timeout.has_value() ? std::optional<std::chrono::steady_clock::time_point>(saturating_deadline(*timeout))
+                          : std::nullopt;
   std::optional<T> item;
   bool closed = false;
   std::int32_t notify_fd = -1;
@@ -658,7 +618,7 @@ template <typename T, typename Continuation> struct ReceiverContinuation {
 /// @param context the continuation context to roll back
 /// @param waiting_field the waiter counter member of MultiMailBoxState to decrement
 template <typename Context, typename T>
-void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::*waiting_field) {
+void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::* waiting_field) {
   MultiMailBoxState<T>& state = *context->queue_;
   std::lock_guard<std::mutex> lock{state.mutex};
   if (state.*waiting_field > 0) {
@@ -1333,14 +1293,26 @@ public:
 
   /// Number of items currently queued.
   /// @return the queued item count
-  [[nodiscard]] std::uint64_t pending_items() const { return receiver_mailbox().pending_items(); }
+  [[nodiscard]] std::uint64_t pending_items() const {
+    return state_.empty() ? 0 : state_->pending_count.load(std::memory_order_acquire);
+  }
 
   /// True once the mailbox was closed. A moved-from handle reports true.
   /// @return true when the mailbox is closed or the handle is moved-from
-  [[nodiscard]] bool closed() const { return receiver_mailbox().closed(); }
+  [[nodiscard]] bool closed() const {
+    if (state_.empty()) {
+      return true;
+    }
+    std::lock_guard<std::mutex> lock{state_->mutex};
+    return state_->closed;
+  }
 
   /// Closes the mailbox (both ends) and wakes every waiter. Idempotent.
-  void close() { sender_mailbox().close(); }
+  void close() {
+    if (!state_.empty()) {
+      detail::close_queue(state_);
+    }
+  }
 
 private:
   template <typename U> friend MultiMailBox<U> make_multi_mailbox(MultiMailBoxOptions, std::pmr::memory_resource*);
@@ -1389,7 +1361,7 @@ template <typename T>
   enforce_precondition(options.max_items > 0);
   auto state =
       AtomicSharedValue<detail::MultiMailBoxState<T>>::make_with_allocator(resource, options.max_items, resource);
-  return MultiMailBox<T>{state};
+  return MultiMailBox<T>{std::move(state)};
 }
 
 } // namespace dojio

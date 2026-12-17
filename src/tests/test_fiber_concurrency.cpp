@@ -500,3 +500,60 @@ TEST_CASE("O(1) scheduler scales cleanly to 1000 concurrent fibers") {
   REQUIRE(res.has_value());
   CHECK(completed == 1000);
 }
+
+TEST_CASE("effio::first and effio::with_timeout propagate exceptions without deadlocking") {
+  const auto start = std::chrono::steady_clock::now();
+  bool caught_first = false;
+  bool caught_timeout = false;
+  bool void_timeout_ok = false;
+
+  run_fiber([&] {
+    try {
+      static_cast<void>(dojio::effio::first(
+          []() -> std::int32_t {
+            static_cast<void>(dojio::effio::sleep(std::chrono::seconds(5)));
+            return 1;
+          },
+          []() -> std::int32_t {
+            static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds(5)));
+            throw std::runtime_error("first boom");
+          }));
+    } catch (const std::runtime_error&) {
+      caught_first = true;
+    }
+
+    try {
+      static_cast<void>(dojio::effio::with_timeout(std::chrono::seconds(5), []() -> std::int32_t {
+        static_cast<void>(dojio::effio::sleep(std::chrono::milliseconds(5)));
+        throw std::runtime_error("timeout boom");
+      }));
+    } catch (const std::runtime_error&) {
+      caught_timeout = true;
+    }
+
+    auto void_res = dojio::effio::with_timeout(std::chrono::seconds(1), []() { dojio::effio::yield(); });
+    void_timeout_ok = void_res.has_value();
+  });
+
+  CHECK(caught_first);
+  CHECK(caught_timeout);
+  CHECK(void_timeout_ok);
+  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+}
+
+TEST_CASE("Promise supports non-default-constructible types and Mutex::release enforces lock") {
+  struct NonDefault {
+    explicit NonDefault(std::int32_t v) : value(v) {}
+    std::int32_t value;
+  };
+  run_fiber([&] {
+    dojio::effio::Promise<NonDefault> p;
+    p.resolve(NonDefault{99});
+    auto r = p.await();
+    REQUIRE(r.has_value());
+    CHECK(r->value == 99);
+
+    dojio::effio::Mutex m;
+    CHECK_THROWS_AS(m.release(), std::logic_error);
+  });
+}

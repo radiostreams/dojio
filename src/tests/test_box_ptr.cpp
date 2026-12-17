@@ -278,3 +278,26 @@ TEST_CASE("BoxPtr multiple-inheritance conversion deallocates the original alloc
   CHECK(resource.last_deallocation_ptr == resource.last_allocation_ptr);
   CHECK(resource.last_deallocation_size == sizeof(MultiDerived));
 }
+
+TEST_CASE("BoxPtr self-referential move assignment destroys old node after stealing child") {
+  struct Node {
+    std::int32_t id = 0;
+    dojio::BoxPtr<Node> next;
+  };
+  CountingResource resource;
+  std::pmr::polymorphic_allocator<Node> alloc{&resource};
+
+  auto head = dojio::BoxPtr<Node>::make_with_allocator(alloc);
+  head->id = 1;
+  head->next = dojio::BoxPtr<Node>::make_with_allocator(alloc);
+  head->next->id = 2;
+
+  head = std::move(head->next);
+  REQUIRE(static_cast<bool>(head));
+  CHECK(head->id == 2);
+  CHECK_FALSE(static_cast<bool>(head->next));
+  CHECK(resource.deallocations == 1);
+
+  head.reset();
+  CHECK(resource.deallocations == 2);
+}

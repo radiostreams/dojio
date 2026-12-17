@@ -1,8 +1,10 @@
 #include <doctest/doctest.h>
 
 #include <chrono>
+#include <stdexcept>
 #include <variant>
 
+#include <dojio/operations.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
 #include <dojio/timer.hpp>
@@ -42,4 +44,20 @@ TEST_CASE("Timer can be cancelled before it fires") {
   CHECK(called);
   CHECK(engine->count_operations(dojio::RingEngine::OperationState::Failed) == 1);
   CHECK(engine->count_operations(dojio::RingEngine::OperationState::Completed) == 0);
+}
+
+TEST_CASE("TimeoutOp submitted directly succeeds on expiry and rejects negative duration") {
+  CHECK_THROWS_AS(static_cast<void>(dojio::timeout(std::chrono::milliseconds(-1))), std::logic_error);
+
+  auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64});
+  REQUIRE(ring_engine_result.has_value());
+  auto engine = std::move(ring_engine_result).value();
+  bool fired = false;
+  engine->submit(dojio::timeout(std::chrono::milliseconds(10)),
+                 [&](dojio::RingEngine&, dojio::Result<dojio::TimeoutResult> r) {
+                   CHECK(r.has_value());
+                   fired = true;
+                 });
+  engine->process(dojio::RingEngine::ProcessMode::Batch);
+  CHECK(fired);
 }

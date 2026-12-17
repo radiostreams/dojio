@@ -54,7 +54,6 @@
 #include <chrono>
 #include <cstdint>
 #include <latch>
-#include <memory>
 #include <memory_resource>
 #include <string_view>
 #include <system_error>
@@ -109,6 +108,10 @@ struct Measurement {
     return "FAILED";
   }
   return "ok";
+}
+
+[[nodiscard]] constexpr std::uint64_t triangle_sum(std::uint64_t total) noexcept {
+  return (total % 2U == 0U) ? (total / 2U) * (total - 1U) : total * ((total - 1U) / 2U);
 }
 
 struct ProducerState {
@@ -231,7 +234,7 @@ Measurement run_blocking(std::uint64_t total, std::uint64_t max_items) {
   measurement.transfers = received;
   measurement.seconds = std::chrono::duration<double>(end - begin).count();
   measurement.checksum = checksum;
-  measurement.expected_checksum = total * (total - 1) / 2;
+  measurement.expected_checksum = triangle_sum(total);
   if (status.load() != k_ok || received != total || checksum != measurement.expected_checksum) {
     measurement.status = k_failed;
   }
@@ -242,7 +245,7 @@ Measurement run_blocking(std::uint64_t total, std::uint64_t max_items) {
 /// continuations.
 Measurement run_two_rings(std::uint64_t total, std::uint64_t max_items) {
   Measurement measurement;
-  measurement.expected_checksum = total * (total - 1) / 2;
+  measurement.expected_checksum = triangle_sum(total);
 
   auto producer_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{});
   auto consumer_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{});

@@ -355,7 +355,7 @@ TEST_CASE("mkdir creates a directory and reports EEXIST when it already exists")
     CHECK(created);
 
     // the directory really exists on the filesystem
-    struct stat st {};
+    struct stat st{};
     REQUIRE(::stat(dir.c_str(), &st) == 0);
     CHECK(S_ISDIR(st.st_mode));
 
@@ -409,7 +409,7 @@ TEST_CASE("mkdir_at creates a directory relative to a dirfd") {
     engine->process(Mode::Batch);
     CHECK(created);
 
-    struct stat st {};
+    struct stat st{};
     REQUIRE(::stat((base + "/child").c_str(), &st) == 0);
     CHECK(S_ISDIR(st.st_mode));
 
@@ -444,7 +444,7 @@ TEST_CASE("unlink removes a file and reports ENOENT when it is already gone") {
     engine->process(Mode::Batch);
     CHECK(removed);
 
-    struct stat st {};
+    struct stat st{};
     CHECK(::stat(path.c_str(), &st) != 0);
 
     // removing it a second time fails with the mapped I/O code
@@ -488,7 +488,7 @@ TEST_CASE("rmdir removes an empty directory and refuses a non-empty one") {
     });
     engine->process(Mode::Batch);
     CHECK(dir_removed);
-    struct stat st {};
+    struct stat st{};
     CHECK(::stat(dir.c_str(), &st) != 0);
 
     // rmdir on a non-empty directory fails with the mapped I/O code

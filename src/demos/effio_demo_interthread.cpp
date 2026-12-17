@@ -28,6 +28,7 @@
 #include <cstdio> // for stderr
 #include <cxxopts.hpp>
 #include <fmt/format.h>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -135,8 +136,10 @@ void print_stats(std::string_view title, Latencies& latencies, Clock::duration e
   std::sort(latencies.begin(), latencies.end());
   const std::size_t count = latencies.size();
   const double elapsed_s = std::chrono::duration<double>(elapsed).count();
-  const double mean_ns = static_cast<double>(std::accumulate(latencies.begin(), latencies.end(), std::int64_t{0})) /
-                         static_cast<double>(count);
+  const double mean_ns =
+      std::accumulate(latencies.begin(), latencies.end(), 0.0,
+                      [](double acc, std::int64_t value) { return acc + static_cast<double>(value); }) /
+      static_cast<double>(count);
   const double round_trips_per_second = elapsed_s > 0.0 ? static_cast<double>(count) / elapsed_s : 0.0;
 
   fmt::print("{}: {} round trips in {:.3f} ms ({:.0f}/s)\n", title, static_cast<std::uint64_t>(count),
@@ -241,6 +244,10 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const bool sqpoll = args.count("sqpoll") != 0;
   if (iterations == 0) {
     fmt::print(stderr, "iterations must be strictly positive\n");
+    return 1;
+  }
+  if (warmup > std::numeric_limits<std::uint64_t>::max() - iterations) {
+    fmt::print(stderr, "iterations + warmup overflows uint64_t\n");
     return 1;
   }
   const dojio::effio::SchedulerOptions scheduler_options{.ring = {.entries = 64, .sqpoll = sqpoll}};

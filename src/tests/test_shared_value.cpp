@@ -288,3 +288,49 @@ TEST_CASE("SharedValue converting move construction deallocates the concrete obj
   // the storage is returned with the size of the derived object, not the base
   CHECK(resource.last_deallocation_size >= sizeof(Derived));
 }
+
+TEST_CASE("SharedValue self-referential copy and move assignment stay memory safe") {
+  struct Node {
+    std::int32_t id = 0;
+    dojio::SharedValue<Node> next;
+  };
+  CountingResource resource;
+
+  auto head = dojio::SharedValue<Node>::make_with_allocator(&resource);
+  head->id = 1;
+  head->next = dojio::SharedValue<Node>::make_with_allocator(&resource);
+  head->next->id = 2;
+  head->next->next = dojio::SharedValue<Node>::make_with_allocator(&resource);
+  head->next->next->id = 3;
+
+  // Copy assignment from a member owned by *this
+  head = head->next;
+  REQUIRE(static_cast<bool>(head));
+  CHECK(head->id == 2);
+  CHECK(resource.deallocations == 1);
+
+  // Move assignment from a member owned by *this
+  head = std::move(head->next);
+  REQUIRE(static_cast<bool>(head));
+  CHECK(head->id == 3);
+  CHECK_FALSE(static_cast<bool>(head->next));
+  CHECK(resource.deallocations == 2);
+
+  head = dojio::SharedValue<Node>{};
+  CHECK(resource.deallocations == 3);
+}
+
+TEST_CASE("SharedValue empty get_allocator returns default resource and null resource throws") {
+  dojio::SharedValue<Widget> empty;
+  CHECK(empty.get_allocator().resource() == std::pmr::get_default_resource());
+  CHECK_THROWS_AS(static_cast<void>(dojio::SharedValue<Widget>::make_with_allocator(nullptr, 1)), std::logic_error);
+}
+
+namespace {
+struct NonVirtualBase {
+  std::int32_t v = 0;
+};
+struct NonVirtualDerived : NonVirtualBase {};
+} // namespace
+
+static_assert(!std::is_convertible_v<dojio::SharedValue<NonVirtualDerived>, dojio::SharedValue<NonVirtualBase>>);

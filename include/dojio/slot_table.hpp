@@ -104,6 +104,7 @@ public:
       free_head_ = slots_[static_cast<std::size_t>(index)].next_free;
     }
     Slot& slot = slots_[static_cast<std::size_t>(index)];
+    slot.active = true;
     slot.next_free = k_no_free;
     active_count_ += 1;
     return make_id(index, slot.generation);
@@ -248,6 +249,7 @@ private:
     /// Intrusive FIFO link of the slot (k_invalid_id when unset).
     Id next = k_invalid_id;
     std::uint32_t generation = 1;
+    bool active = false;
     std::uint64_t next_free = k_no_free;
   };
 
@@ -266,7 +268,7 @@ private:
       return std::nullopt;
     }
     const std::size_t slot_index = static_cast<std::size_t>(index);
-    if (slots_[slot_index].generation != generation_of(id)) {
+    if (!slots_[slot_index].active || slots_[slot_index].generation != generation_of(id)) {
       return std::nullopt;
     }
     return slot_index;
@@ -274,6 +276,7 @@ private:
 
   void release_slot(std::size_t index) noexcept {
     Slot& slot = slots_[index];
+    slot.active = false;
     slot.value.reset();
     slot.next = k_invalid_id;
     // advance the generation within its 20-bit field, skipping both reserved values

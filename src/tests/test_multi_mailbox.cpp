@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include <dojio/fiber.hpp>
 #include <dojio/multi_mailbox.hpp>
 
 namespace {
@@ -789,4 +790,14 @@ TEST_CASE("effio::register_mailbox splits a MultiMailBox into sender and fiber r
   });
   REQUIRE(result.has_value());
   CHECK(*result);
+}
+
+TEST_CASE("MultiMailBox dequeue_for honors short timeouts without immediate expiry") {
+  QueueEnds ends = make_queue(4);
+  const auto start = std::chrono::steady_clock::now();
+  auto res = ends.receiver.dequeue_for(std::chrono::milliseconds{2});
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  REQUIRE(res.has_value());
+  CHECK_FALSE(res->has_value());
+  CHECK(elapsed >= std::chrono::milliseconds{1});
 }

@@ -30,11 +30,11 @@
 #pragma once
 
 #include <array>
+#include <compare>
 #include <cstdint>
 #include <string_view>
 #include <variant>
 
-#include <dojio/buffer.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/result.hpp>
 
@@ -89,11 +89,6 @@ constexpr SocketFlag operator|(SocketFlag a, SocketFlag b) {
 Result<FileDescriptor> create_socket(AddressFamily family, SocketType type,
                                      SocketProtocol protocol = SocketProtocol::Default,
                                      SocketFlag flags = SocketFlag::None);
-
-/// Size of a sockaddr_in on Linux; used as the address storage of the Connect operation.
-inline constexpr std::uint64_t k_sockaddr_in_size = 16;
-/// Size of a sockaddr_in6 on Linux.
-inline constexpr std::uint64_t k_sockaddr_in6_size = 28;
 
 /// An IPv4 endpoint: address and port in host byte order.
 struct Ipv4Endpoint {

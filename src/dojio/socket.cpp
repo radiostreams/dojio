@@ -36,11 +36,12 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
-#include <string>
+#include <optional>
 
 // Library side of the socket helpers: this is where the C API constants (AF_*,
 // SOCK_*, IPPROTO_*, sockaddr_in, inet_pton) are used, so they never leak into the
@@ -51,7 +52,6 @@ namespace dojio {
 // The buffers handed to the kernel as a sockaddr must be aligned for the address types.
 static_assert(alignof(StaticBuffer<k_sockaddr_storage_size>) >= alignof(sockaddr_in));
 static_assert(alignof(StaticBuffer<k_sockaddr_storage_size>) >= alignof(sockaddr_in6));
-static_assert(alignof(StaticBuffer<k_sockaddr_in_size>) >= alignof(sockaddr_in));
 
 // The POD mirrors embedded in SendToOp / RecvFromOp must match the real C types the
 // kernel expects in a msghdr, field by field (64-bit Linux ABI).
@@ -112,7 +112,10 @@ std::int32_t map_protocol(SocketProtocol protocol) {
 }
 
 std::uint32_t map_flags(SocketFlag flags) {
+  constexpr std::uint32_t k_valid_flags =
+      static_cast<std::uint32_t>(SocketFlag::NonBlock) | static_cast<std::uint32_t>(SocketFlag::CloExec);
   const std::uint32_t f = static_cast<std::uint32_t>(flags);
+  enforce_precondition((f & ~k_valid_flags) == 0U);
   std::uint32_t out = 0;
   if ((f & static_cast<std::uint32_t>(SocketFlag::NonBlock)) != 0) {
     out |= static_cast<std::uint32_t>(SOCK_NONBLOCK);
@@ -121,6 +124,32 @@ std::uint32_t map_flags(SocketFlag flags) {
     out |= static_cast<std::uint32_t>(SOCK_CLOEXEC);
   }
   return out;
+}
+
+/// Encodes an IPv4 endpoint into a StaticBuffer<k_sockaddr_storage_size> in network byte order.
+std::uint32_t encode_sockaddr(StaticBuffer<k_sockaddr_storage_size>& dst, const Ipv4Endpoint& endpoint) {
+  sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_addr.s_addr = htonl(endpoint.address);
+  sa.sin_port = htons(endpoint.port);
+  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
+  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
+  // aligned buffer
+  std::memcpy(dst.data(), &sa, sizeof(sa));
+  return static_cast<std::uint32_t>(sizeof(sa));
+}
+
+/// Encodes an IPv6 endpoint into a StaticBuffer<k_sockaddr_storage_size> in network byte order.
+std::uint32_t encode_sockaddr(StaticBuffer<k_sockaddr_storage_size>& dst, const Ipv6Endpoint& endpoint) {
+  sockaddr_in6 sa{};
+  sa.sin6_family = AF_INET6;
+  sa.sin6_addr = std::bit_cast<decltype(sa.sin6_addr)>(endpoint.address);
+  sa.sin6_port = htons(endpoint.port);
+  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
+  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
+  // aligned buffer
+  std::memcpy(dst.data(), &sa, sizeof(sa));
+  return static_cast<std::uint32_t>(sizeof(sa));
 }
 
 } // namespace
@@ -136,19 +165,28 @@ Result<FileDescriptor> create_socket(AddressFamily family, SocketType type, Sock
 }
 
 Result<Ipv4Endpoint> Ipv4Endpoint::parse(std::string_view ip, std::uint16_t port) {
-  const std::string ip_str{ip};
+  if (ip.empty() || ip.size() >= static_cast<std::size_t>(INET_ADDRSTRLEN) || ip.find('\0') != std::string_view::npos) {
+    return tl::unexpected(IoError{-EINVAL});
+  }
+  std::array<char, INET_ADDRSTRLEN> ip_buf{};
+  std::memcpy(ip_buf.data(), ip.data(), ip.size());
   in_addr addr{};
-  if (::inet_pton(AF_INET, ip_str.c_str(), &addr) != 1) {
+  if (::inet_pton(AF_INET, ip_buf.data(), &addr) != 1) {
     return tl::unexpected(IoError{-EINVAL});
   }
   return Ipv4Endpoint{static_cast<std::uint32_t>(ntohl(addr.s_addr)), port};
 }
 
 Result<Ipv6Endpoint> Ipv6Endpoint::parse(std::string_view ip, std::uint16_t port) {
-  const std::string ip_str{ip};
+  if (ip.empty() || ip.size() >= static_cast<std::size_t>(INET6_ADDRSTRLEN) ||
+      ip.find('\0') != std::string_view::npos) {
+    return tl::unexpected(IoError{-EINVAL});
+  }
+  std::array<char, INET6_ADDRSTRLEN> ip_buf{};
+  std::memcpy(ip_buf.data(), ip.data(), ip.size());
   Ipv6Endpoint ep{};
   ep.port = port;
-  if (::inet_pton(AF_INET6, ip_str.c_str(), ep.address.data()) != 1) {
+  if (::inet_pton(AF_INET6, ip_buf.data(), ep.address.data()) != 1) {
     return tl::unexpected(IoError{-EINVAL});
   }
   return ep;
@@ -157,64 +195,28 @@ Result<Ipv6Endpoint> Ipv6Endpoint::parse(std::string_view ip, std::uint16_t port
 BindOp bind(FileDescriptor fd, Ipv4Endpoint endpoint) {
   BindOp op{};
   op.fd = fd;
-  op.endpoint = endpoint;
-  sockaddr_in sa{};
-  sa.sin_family = AF_INET;
-  sa.sin_addr.s_addr = htonl(endpoint.address);
-  sa.sin_port = htons(endpoint.port);
-  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
-  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
-  // aligned buffer
-  std::memcpy(op.addr.data(), &sa, sizeof(sa));
-  op.addr_len = static_cast<std::uint32_t>(sizeof(sa));
+  op.addr_len = encode_sockaddr(op.addr, endpoint);
   return op;
 }
 
 BindOp bind(FileDescriptor fd, Ipv6Endpoint endpoint) {
   BindOp op{};
   op.fd = fd;
-  op.endpoint = endpoint;
-  sockaddr_in6 sa{};
-  sa.sin6_family = AF_INET6;
-  sa.sin6_addr = std::bit_cast<decltype(sa.sin6_addr)>(endpoint.address);
-  sa.sin6_port = htons(endpoint.port);
-  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
-  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
-  // aligned buffer
-  std::memcpy(op.addr.data(), &sa, sizeof(sa));
-  op.addr_len = static_cast<std::uint32_t>(sizeof(sa));
+  op.addr_len = encode_sockaddr(op.addr, endpoint);
   return op;
 }
 
 ConnectOp connect(FileDescriptor fd, Ipv4Endpoint endpoint) {
   ConnectOp op{};
   op.fd = fd;
-  op.endpoint = endpoint;
-  sockaddr_in sa{};
-  sa.sin_family = AF_INET;
-  sa.sin_addr.s_addr = htonl(endpoint.address);
-  sa.sin_port = htons(endpoint.port);
-  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
-  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
-  // aligned buffer
-  std::memcpy(op.addr.data(), &sa, sizeof(sa));
-  op.addr_len = static_cast<std::uint32_t>(sizeof(sa));
+  op.addr_len = encode_sockaddr(op.addr, endpoint);
   return op;
 }
 
 ConnectOp connect(FileDescriptor fd, Ipv6Endpoint endpoint) {
   ConnectOp op{};
   op.fd = fd;
-  op.endpoint = endpoint;
-  sockaddr_in6 sa{};
-  sa.sin6_family = AF_INET6;
-  sa.sin6_addr = std::bit_cast<decltype(sa.sin6_addr)>(endpoint.address);
-  sa.sin6_port = htons(endpoint.port);
-  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
-  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
-  // aligned buffer
-  std::memcpy(op.addr.data(), &sa, sizeof(sa));
-  op.addr_len = static_cast<std::uint32_t>(sizeof(sa));
+  op.addr_len = encode_sockaddr(op.addr, endpoint);
   return op;
 }
 
@@ -225,48 +227,46 @@ namespace detail {
 /// this boundary; the copy is bounded by a static_assert on sizeof(sockaddr_in[6]).
 void fill_sockaddr(MsgScratch& msg, const IpEndpoint& endpoint) {
   if (std::holds_alternative<Ipv4Endpoint>(endpoint)) {
-    const Ipv4Endpoint& ep = std::get<Ipv4Endpoint>(endpoint);
-    sockaddr_in sa{};
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(ep.address);
-    sa.sin_port = htons(ep.port);
-    static_assert(sizeof(sa) <= k_sockaddr_storage_size);
-    // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into
-    // the aligned buffer
-    std::memcpy(msg.addr.data(), &sa, sizeof(sa));
-    msg.msg.msg_namelen = static_cast<std::uint32_t>(sizeof(sa));
+    msg.msg.msg_namelen = encode_sockaddr(msg.addr, std::get<Ipv4Endpoint>(endpoint));
     return;
   }
-  const Ipv6Endpoint& ep = std::get<Ipv6Endpoint>(endpoint);
-  sockaddr_in6 sa{};
-  sa.sin6_family = AF_INET6;
-  sa.sin6_addr = std::bit_cast<decltype(sa.sin6_addr)>(ep.address);
-  sa.sin6_port = htons(ep.port);
-  static_assert(sizeof(sa) <= k_sockaddr_storage_size);
-  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: memcpy copies a trivially-copyable sockaddr into the
-  // aligned buffer
-  std::memcpy(msg.addr.data(), &sa, sizeof(sa));
-  msg.msg.msg_namelen = static_cast<std::uint32_t>(sizeof(sa));
+  msg.msg.msg_namelen = encode_sockaddr(msg.addr, std::get<Ipv6Endpoint>(endpoint));
+}
+
+std::optional<IpEndpoint> try_sockaddr_to_ip_endpoint(const void* addr, std::uint32_t addr_len) {
+  if (addr == nullptr || addr_len < sizeof(sa_family_t)) {
+    return std::nullopt;
+  }
+  // Copy the kernel-filled bytes into typed sockaddr objects instead of dereferencing
+  // through casts, avoiding strict-aliasing and object-lifetime UB.
+  sa_family_t family = AF_UNSPEC;
+  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: lift kernel-written sockaddr bytes
+  std::memcpy(&family, addr, sizeof(family));
+  if (addr_len >= sizeof(sockaddr_in) && family == AF_INET) {
+    sockaddr_in sa4{};
+    // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: lift kernel-written sockaddr_in bytes
+    std::memcpy(&sa4, addr, sizeof(sa4));
+    return IpEndpoint{Ipv4Endpoint{static_cast<std::uint32_t>(ntohl(sa4.sin_addr.s_addr)),
+                                   static_cast<std::uint16_t>(ntohs(sa4.sin_port))}};
+  }
+  if (addr_len >= sizeof(sockaddr_in6) && family == AF_INET6) {
+    sockaddr_in6 sa6{};
+    // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: lift kernel-written sockaddr_in6 bytes
+    std::memcpy(&sa6, addr, sizeof(sa6));
+    Ipv6Endpoint ep{};
+    ep.address = std::bit_cast<std::array<std::uint8_t, 16>>(sa6.sin6_addr);
+    ep.port = static_cast<std::uint16_t>(ntohs(sa6.sin6_port));
+    return IpEndpoint{ep};
+  }
+  return std::nullopt;
 }
 
 IpEndpoint sockaddr_to_ip_endpoint(const void* addr, std::uint32_t addr_len) {
-  // addr points at a sockaddr_in / sockaddr_in6 stored by the kernel (C ABI boundary)
-  const auto* sa = static_cast<const sockaddr*>(addr);
-  if (addr_len >= sizeof(sockaddr_in) && sa->sa_family == AF_INET) {
-    const auto* sa4 = static_cast<const sockaddr_in*>(addr);
-    return Ipv4Endpoint{static_cast<std::uint32_t>(ntohl(sa4->sin_addr.s_addr)),
-                        static_cast<std::uint16_t>(ntohs(sa4->sin_port))};
-  }
-  if (addr_len >= sizeof(sockaddr_in6) && sa->sa_family == AF_INET6) {
-    const auto* sa6 = static_cast<const sockaddr_in6*>(addr);
-    Ipv6Endpoint ep{};
-    ep.address = std::bit_cast<std::array<std::uint8_t, 16>>(sa6->sin6_addr);
-    ep.port = static_cast<std::uint16_t>(ntohs(sa6->sin6_port));
-    return ep;
-  }
+  enforce_precondition(addr != nullptr);
+  const std::optional<IpEndpoint> ep = try_sockaddr_to_ip_endpoint(addr, addr_len);
   // recvmsg returned a sockaddr family that is neither AF_INET nor AF_INET6: a bug
-  enforce_invariant(false);
-  return Ipv4Endpoint{};
+  enforce_invariant(ep.has_value());
+  return *ep;
 }
 
 } // namespace detail

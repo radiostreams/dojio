@@ -83,7 +83,13 @@ void destroy_segment(SegmentId id) noexcept {
 void unwind_and_destroy(SegmentId id) noexcept {
   ThreadEffectRuntime& rt = thread_runtime();
   FiberSegment* seg = rt.find_segment(id);
-  enforce_precondition(seg != nullptr && seg->active_effect != nullptr);
+  enforce_precondition(seg != nullptr);
+  if (seg->active_effect == nullptr) {
+    // Unstarted segment (e.g. shallow::fiber destroyed or discontinued before its first
+    // continue_with): no body frame is active on its stack, so destroy it directly.
+    destroy_segment(id);
+    return;
+  }
   seg->active_effect->flags.set(k_effect_flag_unwind);
   // switch into the segment once: perform() sees the flag, throws FiberUnwind,
   // the trampoline catches it (Unwound) and jumps back here

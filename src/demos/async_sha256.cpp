@@ -42,6 +42,7 @@
 //   -p, --pool-size N  registered chunk pool capacity in MiB (default: scaled to jobs)
 //   -h, --help         print this help and exit
 
+#include "demo_common.hpp"
 #include "sha256.hpp"
 
 #include <fcntl.h>
@@ -236,18 +237,6 @@ struct DemoState {
 
 using DemoStateValue = dojio::SharedValue<DemoState>;
 
-/// Joins root and a relative directory entry name without producing a duplicate '/'.
-[[nodiscard]] std::string join_root_path(std::string_view root, std::string_view relative) {
-  std::string path;
-  path.reserve(root.size() + relative.size() + 1U);
-  path.append(root);
-  if (!path.empty() && path.back() != '/') {
-    path.push_back('/');
-  }
-  path.append(relative);
-  return path;
-}
-
 void open_file(dojio::RingEngine& engine, DemoStateValue state, std::uint32_t file_slot);
 void drive_file(dojio::RingEngine& engine, DemoStateValue state, std::uint32_t file_slot);
 void maybe_finish(dojio::RingEngine& engine, DemoStateValue state);
@@ -303,7 +292,7 @@ void submit_chunk_read(dojio::RingEngine& engine, DemoStateValue state, std::uin
 
         if (!result.has_value()) {
           if (!current.flags.test(file_flag::k_failed)) {
-            fmt::print(stderr, "demo_async_sha256: {}: {}\n", current.path, dojio::detail::describe(result.error()));
+            fmt::print(stderr, "demo_async_sha256: {}: {}\n", current.path, dojio::describe(result.error()));
             local->flags.set(demo_flag::k_had_error);
             current.flags.set(file_flag::k_failed);
           }
@@ -360,7 +349,7 @@ void request_chunk_read(dojio::RingEngine& engine, DemoStateValue state, std::ui
 
         if (!borrowed.has_value()) {
           if (!current.flags.test(file_flag::k_failed)) {
-            fmt::print(stderr, "demo_async_sha256: {}: {}\n", current.path, dojio::detail::describe(borrowed.error()));
+            fmt::print(stderr, "demo_async_sha256: {}: {}\n", current.path, dojio::describe(borrowed.error()));
             local->flags.set(demo_flag::k_had_error);
             current.flags.set(file_flag::k_failed);
           }
@@ -487,8 +476,7 @@ void open_file(dojio::RingEngine& engine, DemoStateValue state, std::uint32_t fi
                   DemoStateValue local = state;
                   FileSlot& file = local->file_slots[static_cast<std::size_t>(file_slot)];
                   if (!opened_file.has_value()) {
-                    fmt::print(stderr, "demo_async_sha256: {}: {}\n", file.path,
-                               dojio::detail::describe(opened_file.error()));
+                    fmt::print(stderr, "demo_async_sha256: {}: {}\n", file.path, dojio::describe(opened_file.error()));
                     local->flags.set(demo_flag::k_had_error);
                     close_and_finish(open_ring, local, file_slot);
                     return;
@@ -514,8 +502,7 @@ struct TraversalCallback {
                                     dojio::RecursiveDirHandle& handle) const {
     DemoStateValue local = state;
     if (!result.has_value()) {
-      fmt::print(stderr, "demo_async_sha256: {}: traversal: {}\n", local->root,
-                 dojio::detail::describe(result.error()));
+      fmt::print(stderr, "demo_async_sha256: {}: traversal: {}\n", local->root, dojio::describe(result.error()));
       local->flags.set(demo_flag::k_had_error);
       return dojio::OperationAction::Continue;
     }
@@ -534,7 +521,7 @@ struct TraversalCallback {
     }
     const std::uint32_t file_slot = local->free_file_slots.back();
     local->free_file_slots.pop_back();
-    local->file_slots[static_cast<std::size_t>(file_slot)].reset(join_root_path(local->root, entry.name));
+    local->file_slots[static_cast<std::size_t>(file_slot)].reset(dojio::demo::join_path(local->root, entry.name));
     local->pending_files += 1;
     open_file(engine, local, file_slot);
     return dojio::OperationAction::Continue;
@@ -553,15 +540,6 @@ void resume_traversal_if_paused(dojio::RingEngine& engine, DemoStateValue state)
   state->paused_walk = dojio::RecursiveDirHandle{};
   static_cast<void>(dojio::readdir_recursive(engine, std::move(walk), state->list_options, state->resource,
                                              TraversalCallback{state}));
-}
-
-/// Parses a non-negative thread count option.
-[[nodiscard]] std::uint32_t parse_jobs(std::uint64_t value, std::uint32_t max_jobs) {
-  if (value == 0) {
-    return 1;
-  }
-  const std::uint64_t capped = value > max_jobs ? max_jobs : value;
-  return static_cast<std::uint32_t>(capped);
 }
 
 /// Parses a registered pool capacity (chunk count). Clamped to a minimum of two chunks
@@ -597,22 +575,13 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   options.show_positional_help();
 
   cxxopts::ParseResult args;
-  try {
-    args = options.parse(argc, argv);
-  } catch (const cxxopts::exceptions::exception& error) {
-    fmt::print(stderr, "{}: {}\n\n{}", options.program(), error.what(), options.help());
-    return 1;
-  }
-  if (args.count("help") != 0) {
-    fmt::print("{}", options.help());
-    return 0;
+  if (const auto exit_code = dojio::demo::parse_cli_options(options, argc, argv, args); exit_code.has_value()) {
+    return *exit_code;
   }
 
-  const std::uint32_t cores = []() {
-    const std::uint32_t detected = static_cast<std::uint32_t>(std::thread::hardware_concurrency());
-    return detected == 0U ? std::uint32_t{1} : detected;
-  }();
-  const std::uint32_t jobs = args.count("jobs") != 0 ? parse_jobs(args["jobs"].as<std::uint64_t>(), cores) : cores;
+  const std::uint32_t cores = dojio::demo::detect_hardware_cores();
+  const std::uint32_t jobs =
+      args.count("jobs") != 0 ? dojio::demo::parse_jobs(args["jobs"].as<std::uint64_t>(), cores) : cores;
   // Scale open-file concurrency with worker count, and size the registered chunk pool so
   // every active file can double-buffer I/O against hashing while lone large files
   // saturate read-ahead up to k_max_file_readahead. An explicit --pool-size overrides the
@@ -692,6 +661,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
         *engine, [state](dojio::RingEngine& ring, dojio::Result<ChunkResult> envelope) {
           if (!envelope.has_value() || !envelope->has_value()) {
             state->flags.set(demo_flag::k_had_error);
+            ring.request_stop();
             return;
           }
           const ChunkDone& result = envelope->value();
@@ -715,18 +685,18 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
 
     const std::chrono::steady_clock::time_point process_started = std::chrono::steady_clock::now();
 
-    engine->submit(
-        dojio::opendir(std::move(root_path)), [state](dojio::RingEngine& ring, dojio::OpenDirOp::result opened) {
-          if (!opened.has_value()) {
-            fmt::print(stderr, "demo_async_sha256: {}: {}\n", state->root, dojio::detail::describe(opened.error()));
-            state->flags.set(demo_flag::k_had_error);
-            state->flags.set(demo_flag::k_traversal_done);
-            maybe_finish(ring, state);
-            return;
-          }
-          static_cast<void>(dojio::readdir_recursive(ring, std::move(opened).value(), state->list_options,
-                                                     state->resource, TraversalCallback{state}));
-        });
+    engine->submit(dojio::opendir(std::move(root_path)),
+                   [state](dojio::RingEngine& ring, dojio::OpenDirOp::result opened) {
+                     if (!opened.has_value()) {
+                       fmt::print(stderr, "demo_async_sha256: {}: {}\n", state->root, dojio::describe(opened.error()));
+                       state->flags.set(demo_flag::k_had_error);
+                       state->flags.set(demo_flag::k_traversal_done);
+                       maybe_finish(ring, state);
+                       return;
+                     }
+                     static_cast<void>(dojio::readdir_recursive(ring, std::move(opened).value(), state->list_options,
+                                                                state->resource, TraversalCallback{state}));
+                   });
 
     engine->process(dojio::RingEngine::ProcessMode::Forever);
 

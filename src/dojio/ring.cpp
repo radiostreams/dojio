@@ -40,7 +40,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <system_error>
 
@@ -131,21 +133,32 @@ tl::expected<void, DojioError> IoUring::setup(std::uint32_t entries, std::uint32
         DojioError{ErrorOpcode::IoUringSetup, fmt::format("dojio: io_uring_setup(entries={}) failed: {}", entries,
                                                           std::error_code(err, std::generic_category()).message())});
   }
+  enforce_invariant(params_.sq_entries > 0U && std::has_single_bit(params_.sq_entries));
+  enforce_invariant(params_.cq_entries > 0U && std::has_single_bit(params_.cq_entries));
   sq_mask_ = params_.sq_entries - 1;
   cq_mask_ = params_.cq_entries - 1;
   sq_ring_size_ = static_cast<std::uint64_t>(params_.sq_off.array) +
                   static_cast<std::uint64_t>(params_.sq_entries) * sizeof(std::uint32_t);
   cq_ring_size_ = static_cast<std::uint64_t>(params_.cq_off.cqes) +
                   static_cast<std::uint64_t>(params_.cq_entries) * sizeof(io_uring_cqe);
-  sq_ring_ = map_ring(fd_, sq_ring_size_, IORING_OFF_SQ_RING);
-  cq_ring_ = map_ring(fd_, cq_ring_size_, IORING_OFF_CQ_RING);
-  sqes_ = static_cast<io_uring_sqe*>(
-      map_ring(fd_, static_cast<std::uint64_t>(params_.sq_entries) * sizeof(io_uring_sqe), IORING_OFF_SQES));
-  if (sq_ring_ == nullptr || cq_ring_ == nullptr || sqes_ == nullptr) {
+  const auto mmap_error = []() {
     const std::int32_t err = static_cast<std::int32_t>(errno);
     return tl::unexpected(
         DojioError{ErrorOpcode::IoUringMmap, fmt::format("dojio: io_uring ring mmap failed: {}",
                                                          std::error_code(err, std::generic_category()).message())});
+  };
+  sq_ring_ = map_ring(fd_, sq_ring_size_, IORING_OFF_SQ_RING);
+  if (sq_ring_ == nullptr) {
+    return mmap_error();
+  }
+  cq_ring_ = map_ring(fd_, cq_ring_size_, IORING_OFF_CQ_RING);
+  if (cq_ring_ == nullptr) {
+    return mmap_error();
+  }
+  sqes_ = static_cast<io_uring_sqe*>(
+      map_ring(fd_, static_cast<std::uint64_t>(params_.sq_entries) * sizeof(io_uring_sqe), IORING_OFF_SQES));
+  if (sqes_ == nullptr) {
+    return mmap_error();
   }
   auto* sq_base = static_cast<std::uint8_t*>(sq_ring_);
   auto* cq_base = static_cast<std::uint8_t*>(cq_ring_);
@@ -166,13 +179,17 @@ void IoUring::probe_opcodes() {
   if (rc != 0) {
     return;
   }
-  auto* header = uring_cast<io_uring_probe*>(probe.bytes.data());
-  auto* ops = uring_cast<io_uring_probe_op*>(probe.bytes.data() + sizeof(io_uring_probe));
-  const std::uint32_t count =
-      std::min<std::uint32_t>(static_cast<std::uint32_t>(header->last_op) + 1U, k_max_probe_ops);
+  io_uring_probe header{};
+  // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: lift kernel-written probe header
+  std::memcpy(&header, probe.bytes.data(), sizeof(header));
+  const std::uint32_t count = std::min<std::uint32_t>(static_cast<std::uint32_t>(header.ops_len), k_max_probe_ops);
   for (std::uint32_t i = 0; i < count; ++i) {
-    if ((ops[i].flags & IO_URING_OP_SUPPORTED) != 0U) {
-      supported_ops_[ops[i].op] = true;
+    io_uring_probe_op op_entry{};
+    const std::size_t offset = sizeof(io_uring_probe) + (static_cast<std::size_t>(i) * sizeof(io_uring_probe_op));
+    // cppcheck-suppress misra-cpp-2023-24.5.2 ; MISRA C++ deviation: lift kernel-written probe entry
+    std::memcpy(&op_entry, probe.bytes.data() + offset, sizeof(op_entry));
+    if ((op_entry.flags & IO_URING_OP_SUPPORTED) != 0U) {
+      supported_ops_[op_entry.op] = true;
     }
   }
 }
@@ -215,9 +232,12 @@ bool IoUring::cq_overflow() const noexcept {
 /// kernel operations before the actions and their buffers are freed.
 IoUring::~IoUring() {
   if (fd_ >= 0 && sqpoll()) {
-    // nudge the SQPOLL kernel thread so it observes the ring shutdown promptly
-    const std::int32_t ret = static_cast<std::int32_t>(sys_io_uring_enter(fd_, 0, 0, IORING_ENTER_SQ_WAKEUP));
-    enforce_precondition(ret >= 0);
+    // best-effort nudge so the SQPOLL kernel thread observes the shutdown promptly;
+    // never throw from a destructor on EINTR or kernel teardown races
+    long ret = 0;
+    do {
+      ret = sys_io_uring_enter(fd_, 0, 0, IORING_ENTER_SQ_WAKEUP);
+    } while (ret < 0 && errno == EINTR);
   }
   if (sqes_ != nullptr) {
     const std::uint64_t sqes_size = static_cast<std::uint64_t>(params_.sq_entries) * sizeof(io_uring_sqe);
@@ -225,11 +245,11 @@ IoUring::~IoUring() {
     enforce_invariant(rc == 0);
   }
   if (sq_ring_ != nullptr) {
-    const std::int32_t rc = ::munmap(sq_ring_, sq_ring_size_);
+    const std::int32_t rc = ::munmap(sq_ring_, static_cast<std::size_t>(sq_ring_size_));
     enforce_invariant(rc == 0);
   }
   if (cq_ring_ != nullptr) {
-    const std::int32_t rc = ::munmap(cq_ring_, cq_ring_size_);
+    const std::int32_t rc = ::munmap(cq_ring_, static_cast<std::size_t>(cq_ring_size_));
     enforce_invariant(rc == 0);
   }
   if (fd_ >= 0) {

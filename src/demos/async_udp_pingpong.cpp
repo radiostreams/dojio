@@ -18,7 +18,6 @@
 //
 // usage: demo_async_udp_pingpong [options]  (see --help; positional iterations/payload_size are accepted)
 
-#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -31,7 +30,6 @@
 #include <cstring>
 #include <cxxopts.hpp>
 #include <fmt/format.h>
-#include <memory_resource>
 #include <numeric>
 #include <string>
 #include <system_error>
@@ -141,6 +139,11 @@ void ping_a_recv(dojio::RingEngine& ring, dojio::FileDescriptor fd, std::uint64_
     // the datagram carries its own sequence number: look up when that send was stamped
     std::int32_t seq = 0;
     std::memcpy(&seq, res->buffer.data(), sizeof(seq));
+    if (seq < 0 || seq >= iterations || counters->completed >= iterations) {
+      counters->failed += 1;
+      r.request_stop();
+      return;
+    }
     const auto now = std::chrono::steady_clock::now();
     counters->latencies_ns[static_cast<std::size_t>(counters->completed)] =
         std::chrono::duration_cast<std::chrono::nanoseconds>(now - counters->send_times[static_cast<std::size_t>(seq)])
@@ -205,14 +208,18 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   }
 
   const std::int32_t iterations = args["iterations"].as<std::int32_t>();
-  const std::uint64_t payload_size = static_cast<std::uint64_t>(args["payload"].as<std::int32_t>());
+  const std::int32_t raw_payload = args["payload"].as<std::int32_t>();
   const std::int32_t window = args["window"].as<std::int32_t>();
   const bool ipv6 = args.count("ipv6") != 0;
   const bool sqpoll = args.count("sqpoll") != 0;
-  if (iterations <= 0 || payload_size == 0 || window <= 0) {
-    fmt::print(stderr, "iterations, payload and window must be positive\n");
+  constexpr std::int32_t k_min_payload = static_cast<std::int32_t>(sizeof(std::int32_t));
+  constexpr std::int32_t k_max_payload = 65507;
+  if (iterations <= 0 || window <= 0 || raw_payload < k_min_payload || raw_payload > k_max_payload) {
+    fmt::print(stderr, "iterations and window must be positive; payload must be in [{}, {}]\n", k_min_payload,
+               k_max_payload);
     return 1;
   }
+  const std::uint64_t payload_size = static_cast<std::uint64_t>(raw_payload);
   const dojio::AddressFamily family = ipv6 ? dojio::AddressFamily::Inet6 : dojio::AddressFamily::Inet;
 
   auto engine = dojio::result_or_fail(
@@ -226,6 +233,8 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   if (::connect(a, reinterpret_cast<const sockaddr*>(&addr_b.storage), addr_b.length) != 0 ||
       ::connect(b, reinterpret_cast<const sockaddr*>(&addr_a.storage), addr_a.length) != 0) {
     fmt::print(stderr, "connect: {}\n", std::error_code(errno, std::system_category()).message());
+    ::close(a);
+    ::close(b);
     return 1;
   }
 
@@ -264,8 +273,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const std::uint64_t lat_count = static_cast<std::uint64_t>(latencies_ns.size());
   const std::int64_t p50 = latencies_ns[static_cast<std::size_t>(lat_count / 2)];
   const std::int64_t p99 = latencies_ns[static_cast<std::size_t>((lat_count * 99) / 100)];
-  const double avg = static_cast<double>(std::accumulate(latencies_ns.begin(), latencies_ns.end(), std::int64_t{0})) /
-                     static_cast<double>(lat_count);
+  const double avg = std::accumulate(latencies_ns.begin(), latencies_ns.end(), 0.0) / static_cast<double>(lat_count);
 
   fmt::print("dojio UDP ping-pong: {} round trips, payload {} bytes, window {} (sqpoll {})\n", counters->completed,
              payload_size, window, sqpoll ? "on" : "off");

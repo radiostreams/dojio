@@ -57,9 +57,14 @@ PoolOptions action_pool_options(std::uint32_t entries) {
 } // namespace
 
 tl::expected<std::unique_ptr<RingEngine>, DojioError> RingEngine::create(RingEngineOptions options) {
-  auto ring =
-      detail::IoUring::create(options.entries, options.sqpoll ? IORING_SETUP_SQPOLL : 0u,
-                              options.sqpoll ? static_cast<std::uint32_t>(options.sqpoll_poll_time.count()) : 0u);
+  std::uint32_t idle_ms = 0U;
+  if (options.sqpoll) {
+    enforce_precondition(options.sqpoll_poll_time >= std::chrono::milliseconds{0});
+    enforce_precondition(options.sqpoll_poll_time.count() <=
+                         static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max()));
+    idle_ms = static_cast<std::uint32_t>(options.sqpoll_poll_time.count());
+  }
+  auto ring = detail::IoUring::create(options.entries, options.sqpoll ? IORING_SETUP_SQPOLL : 0u, idle_ms);
   if (!ring.has_value()) {
     return tl::unexpected(std::move(ring).error());
   }
@@ -180,7 +185,11 @@ std::int32_t RingEngine::enter_wait(std::uint32_t to_submit, std::uint32_t min_c
   std::int32_t ret = 0;
   do {
     ret = ring_->enter(to_submit, min_complete, flags);
-  } while (ret < 0 && errno == EINTR);
+  } while (ret < 0 && (errno == EINTR || errno == EAGAIN));
+  if (ret < 0 && errno == EBUSY && min_complete == 0) {
+    // CQ ring is overcommitted while submitting: let the caller reap CQEs next
+    return 0;
+  }
   // any other error is a bug (e.g. bad ring fd); without this check the process
   // loops would spin forever on a dead ring
   enforce_precondition(ret >= 0);
@@ -356,13 +365,26 @@ bool RingEngine::drain_unsubmitted(std::uint64_t max_hook_size) {
 }
 
 std::uint64_t RingEngine::run_waiting_hooks() {
-  const std::uint64_t dispatched = static_cast<std::uint64_t>(waiting_hook_.size());
-  for (auto& [action, res] : waiting_hook_) {
+  // Move the batch into a local vector before running callbacks so reentrant poll()/process()
+  // calls cannot invalidate iterators or re-run completed actions, and exceptions cannot
+  // leave already-dispatched actions in waiting_hook_.
+  std::vector<std::pair<BoxPtr<ActionBase>, std::int32_t>> local;
+  local.swap(waiting_hook_);
+  struct RestoreHookBuffer {
+    std::vector<std::pair<BoxPtr<ActionBase>, std::int32_t>>& dst;
+    std::vector<std::pair<BoxPtr<ActionBase>, std::int32_t>>& src;
+    ~RestoreHookBuffer() {
+      src.clear();
+      if (dst.empty()) {
+        dst.swap(src);
+      }
+    }
+  };
+  RestoreHookBuffer restore{waiting_hook_, local};
+  const std::uint64_t dispatched = static_cast<std::uint64_t>(local.size());
+  for (auto& [action, res] : local) {
     finish(*action, res);
   }
-  // destroy the completed actions now (as a local vector would) and keep the
-  // reserved capacity for the next call
-  waiting_hook_.clear();
   return dispatched;
 }
 

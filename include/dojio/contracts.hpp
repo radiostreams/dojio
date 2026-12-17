@@ -30,9 +30,7 @@
 #pragma once
 
 #include <cstdlib>
-#include <exception>
 #include <source_location>
-#include <string_view>
 #include <type_traits>
 
 // Contracts for dojio, adapted from arcane-lang's utils/contracts.hpp.
@@ -101,13 +99,7 @@ constexpr void enforce_precondition(bool condition,
 /// On failure: throws std::logic_error at runtime, fails compilation in a constant expression.
 constexpr void enforce_invariant(bool condition,
                                  const std::source_location location = std::source_location::current()) {
-  if (!condition) [[unlikely]] {
-    if (std::is_constant_evaluated()) {
-      intern::compile_time_enforce(location);
-    } else {
-      intern::log_and_throw(location);
-    }
-  }
+  enforce_precondition(condition, location);
 }
 
 /// Marks a code path as unreachable, throwing if it is executed.

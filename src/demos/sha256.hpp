@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -29,7 +30,8 @@
 #include <string_view>
 #include <type_traits>
 
-#if defined(__aarch64__) && defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__aarch64__) && defined(__linux__) && (defined(__GNUC__) || defined(__clang__)) &&                         \
+    defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
 #include <arm_neon.h>
 #include <asm/hwcap.h>
 #include <sys/auxv.h>
@@ -55,11 +57,6 @@ using Digest = std::array<std::byte, digest_size>;
 using Hex = std::array<char, hex_size>;
 
 namespace detail {
-
-/// Rotates a 32-bit word right by count bits (1 <= count < 32).
-[[nodiscard]] constexpr std::uint32_t rotate_right(std::uint32_t value, std::uint32_t count) noexcept {
-  return (value >> count) | (value << (32U - count));
-}
 
 /// The 64 SHA-256 round constants (FIPS 180-4 section 4.2.2).
 inline constexpr std::array<std::uint32_t, 64> round_constants{
@@ -217,7 +214,6 @@ compress_blocks_aarch64_sha2(std::array<std::uint32_t, state_words>& state, cons
     efgh = vsha256h2q_u32(efgh, prev, tmp2);
     msg2 = vsha256su1q_u32(msg2, msg0, msg1);
 
-    tmp0 = vaddq_u32(msg0, k48);
     msg3 = vsha256su0q_u32(msg3, msg0);
     prev = abcd;
     abcd = vsha256hq_u32(abcd, efgh, tmp3);
@@ -247,11 +243,19 @@ compress_blocks_aarch64_sha2(std::array<std::uint32_t, state_words>& state, cons
 /// A plain value type: it has no indirection and can be copied freely (the demo copies
 /// the running state into every chunk task and back, so a file can be hashed chunk by
 /// chunk without keeping one context alive across threads).
+///
+/// Intended for non-secret integrity checksumming: the internal buffer and state are not
+/// explicitly wiped on destruction. Per FIPS 180-4, the total message length must stay
+/// strictly below 2^61 bytes (2^64 bits).
 class Sha256 {
 public:
+  /// Maximum FIPS 180-4 message length in bytes (2^61 - 1; bit length fits in uint64_t).
+  static constexpr std::uint64_t max_bytes = (std::uint64_t{1} << 61U) - 1U;
+
   constexpr Sha256() noexcept = default;
 
   /// Hashes the next bytes of the stream.
+  /// Precondition: total_bytes + data.size() <= max_bytes.
   constexpr void update(std::span<const std::byte> data) noexcept {
     total_bytes_ += static_cast<std::uint64_t>(data.size());
     std::size_t offset = 0;
@@ -277,40 +281,44 @@ public:
     }
   }
 
-  /// Hashes the next bytes of a text (each char is one byte). Kept as a convenience for
-  /// compile-time use: unlike the span overload, it cannot reinterpret the chars, so it
-  /// feeds the stream one byte at a time.
+  /// Hashes the next bytes of a text (each char is one byte). Uses block batching and
+  /// hardware acceleration at runtime while staying constexpr at compile time.
   constexpr void update(std::string_view text) noexcept {
+    if (!std::is_constant_evaluated()) {
+      update(std::as_bytes(std::span<const char>{text.data(), text.size()}));
+      return;
+    }
     for (const char character : text) {
       const std::byte value = static_cast<std::byte>(static_cast<unsigned char>(character));
       update(std::span<const std::byte>{&value, 1});
     }
   }
 
-  /// Pads the stream and returns the 32-byte digest. The state must not be updated
-  /// afterwards.
-  [[nodiscard]] constexpr Digest finalize() noexcept {
-    const std::uint64_t bit_length = total_bytes_ * 8U;
-    block_[block_len_] = std::byte{0x80};
-    block_len_ += 1;
-    if (block_len_ > block_size - sizeof(std::uint64_t)) {
-      std::fill(block_.begin() + block_len_, block_.end(), std::byte{0x00});
-      compress(block_.data());
-      block_len_ = 0;
+  /// Pads a local copy of the stream and returns the 32-byte digest without mutating
+  /// the running state, so finalize() is idempotent and intermediate digests are safe.
+  [[nodiscard]] constexpr Digest finalize() const noexcept {
+    Sha256 copy = *this;
+    const std::uint64_t bit_length = copy.total_bytes_ * 8U;
+    copy.block_[copy.block_len_] = std::byte{0x80};
+    copy.block_len_ += 1;
+    if (copy.block_len_ > block_size - sizeof(std::uint64_t)) {
+      std::fill(copy.block_.begin() + copy.block_len_, copy.block_.end(), std::byte{0x00});
+      copy.compress_blocks(copy.block_.data(), 1);
+      copy.block_len_ = 0;
     }
-    std::fill(block_.begin() + block_len_, block_.begin() + (block_size - sizeof(std::uint64_t)), std::byte{0x00});
+    std::fill(copy.block_.begin() + copy.block_len_, copy.block_.begin() + (block_size - sizeof(std::uint64_t)),
+              std::byte{0x00});
     for (std::size_t index = 0; index < sizeof(std::uint64_t); ++index) {
-      block_[(block_size - sizeof(std::uint64_t)) + index] =
+      copy.block_[(block_size - sizeof(std::uint64_t)) + index] =
           static_cast<std::byte>((bit_length >> (56U - (8U * index))) & 0xFFU);
     }
-    compress(block_.data());
-    block_len_ = 0;
+    copy.compress_blocks(copy.block_.data(), 1);
 
     Digest digest{};
-    for (std::size_t word = 0; word < state_.size(); ++word) {
+    for (std::size_t word = 0; word < copy.state_.size(); ++word) {
       for (std::size_t byte = 0; byte < sizeof(std::uint32_t); ++byte) {
         digest[(word * sizeof(std::uint32_t)) + byte] =
-            static_cast<std::byte>((state_[word] >> (24U - (8U * byte))) & 0xFFU);
+            static_cast<std::byte>((copy.state_[word] >> (24U - (8U * byte))) & 0xFFU);
       }
     }
     return digest;
@@ -342,10 +350,10 @@ private:
                      static_cast<std::uint32_t>(block[(index * 4U) + 3U]);
     }
     for (std::size_t index = 16; index < words.size(); ++index) {
-      const std::uint32_t s0 = detail::rotate_right(words[index - 15], 7U) ^
-                               detail::rotate_right(words[index - 15], 18U) ^ (words[index - 15] >> 3U);
-      const std::uint32_t s1 = detail::rotate_right(words[index - 2], 17U) ^
-                               detail::rotate_right(words[index - 2], 19U) ^ (words[index - 2] >> 10U);
+      const std::uint32_t s0 =
+          std::rotr(words[index - 15], 7) ^ std::rotr(words[index - 15], 18) ^ (words[index - 15] >> 3U);
+      const std::uint32_t s1 =
+          std::rotr(words[index - 2], 17) ^ std::rotr(words[index - 2], 19) ^ (words[index - 2] >> 10U);
       words[index] = words[index - 16] + s0 + words[index - 7] + s1;
     }
 
@@ -358,12 +366,10 @@ private:
     std::uint32_t g = state_[6];
     std::uint32_t h = state_[7];
     for (std::size_t index = 0; index < detail::round_constants.size(); ++index) {
-      const std::uint32_t s1 =
-          detail::rotate_right(e, 6U) ^ detail::rotate_right(e, 11U) ^ detail::rotate_right(e, 25U);
+      const std::uint32_t s1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
       const std::uint32_t choose = (e & f) ^ (~e & g);
       const std::uint32_t temp1 = h + s1 + choose + detail::round_constants[index] + words[index];
-      const std::uint32_t s0 =
-          detail::rotate_right(a, 2U) ^ detail::rotate_right(a, 13U) ^ detail::rotate_right(a, 22U);
+      const std::uint32_t s0 = std::rotr(a, 2) ^ std::rotr(a, 13) ^ std::rotr(a, 22);
       const std::uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
       const std::uint32_t temp2 = s0 + majority;
       h = g;
@@ -417,17 +423,17 @@ private:
   return hex;
 }
 
-/// Compares a formatted digest with the expected lowercase hexadecimal text.
+/// Compares a formatted digest with the expected lowercase hexadecimal text in constant time.
 [[nodiscard]] constexpr bool equals(const Hex& hex, std::string_view expected) noexcept {
   if (expected.size() != hex.size()) {
     return false;
   }
+  std::uint32_t diff = 0U;
   for (std::size_t index = 0; index < hex.size(); ++index) {
-    if (hex[index] != expected[index]) {
-      return false;
-    }
+    diff |= static_cast<std::uint32_t>(static_cast<unsigned char>(hex[index])) ^
+            static_cast<std::uint32_t>(static_cast<unsigned char>(expected[index]));
   }
-  return true;
+  return diff == 0U;
 }
 
 /// Convenience run-time helper: the digest as a std::string.
@@ -452,16 +458,17 @@ template <std::size_t N> [[nodiscard]] constexpr std::array<std::byte, N> to_byt
   return bytes;
 }
 
-} // namespace detail
-
 /// Hashes `bytes` in two updates split at `split`, to pin the streaming block boundary.
 template <std::size_t N>
 [[nodiscard]] constexpr Digest hash_split(const std::array<std::byte, N>& bytes, std::size_t split) noexcept {
+  const std::size_t clamped = split <= N ? split : N;
   Sha256 context;
-  context.update(std::span<const std::byte>{bytes.data(), split});
-  context.update(std::span<const std::byte>{bytes.data() + split, N - split});
+  context.update(std::span<const std::byte>{bytes.data(), clamped});
+  context.update(std::span<const std::byte>{bytes.data() + clamped, N - clamped});
   return context.finalize();
 }
+
+} // namespace detail
 
 static_assert(equals(to_hex(hash(std::string_view{""})),
                      "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
@@ -481,17 +488,17 @@ inline constexpr auto k_two_block_bytes = detail::to_bytes<k_two_block_vector.si
 static_assert(equals(to_hex(hash(std::span<const std::byte>{k_two_block_bytes})),
                      "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"),
               "SHA-256 of the two-block FIPS 180-4 vector must match");
-static_assert(hash_split(k_two_block_bytes, 55) == hash(std::span<const std::byte>{k_two_block_bytes}),
+static_assert(detail::hash_split(k_two_block_bytes, 55) == hash(std::span<const std::byte>{k_two_block_bytes}),
               "streaming SHA-256 must not depend on the update split (55)");
-static_assert(hash_split(k_two_block_bytes, 56) == hash(std::span<const std::byte>{k_two_block_bytes}),
+static_assert(detail::hash_split(k_two_block_bytes, 56) == hash(std::span<const std::byte>{k_two_block_bytes}),
               "streaming SHA-256 must not depend on the update split (56)");
-static_assert(hash_split(k_two_block_bytes, 63) == hash(std::span<const std::byte>{k_two_block_bytes}),
+static_assert(detail::hash_split(k_two_block_bytes, 63) == hash(std::span<const std::byte>{k_two_block_bytes}),
               "streaming SHA-256 must not depend on the update split (63)");
-static_assert(hash_split(k_two_block_bytes, 64) == hash(std::span<const std::byte>{k_two_block_bytes}),
+static_assert(detail::hash_split(k_two_block_bytes, 64) == hash(std::span<const std::byte>{k_two_block_bytes}),
               "streaming SHA-256 must not depend on the update split (64)");
-static_assert(hash_split(k_two_block_bytes, 65) == hash(std::span<const std::byte>{k_two_block_bytes}),
+static_assert(detail::hash_split(k_two_block_bytes, 65) == hash(std::span<const std::byte>{k_two_block_bytes}),
               "streaming SHA-256 must not depend on the update split (65)");
-static_assert(hash_split(k_two_block_bytes, 111) == hash(std::span<const std::byte>{k_two_block_bytes}),
+static_assert(detail::hash_split(k_two_block_bytes, 111) == hash(std::span<const std::byte>{k_two_block_bytes}),
               "streaming SHA-256 must not depend on the update split (111)");
 
 } // namespace sha256

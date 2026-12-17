@@ -35,8 +35,6 @@
 #include <type_traits>
 #include <utility>
 
-#include <tl/expected.hpp>
-
 #include <dojio/buffer.hpp>
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
@@ -57,15 +55,14 @@
 //
 // Waiting: the counter is bounded to [min, max]. increment_and_do succeeds while
 // value < max and decrement_and_do succeeds while value > min; a call that cannot make
-// progress parks an IORING_OP_READ on a shared EFD_SEMAPHORE eventfd. A successful
-// change of the counter claims one opposite waiter (decrementing its registration
-// count) and writes one token, so at most one token per parked waiter is ever in
-// flight and no wakeup is lost. A woken waiter retries; it parks again if another
-// waiter consumed the freed slot first.
+// progress parks an IORING_OP_READ on its direction's EFD_SEMAPHORE eventfd
+// (increment_event or decrement_event), so opposite-direction waiters never steal each
+// other's wakeup tokens. A successful change of the counter claims one opposite waiter
+// (decrementing its registration count) and writes one token to the opposite eventfd, so
+// at most one token per parked waiter is ever in flight and no wakeup is lost. A woken
+// waiter retries; it parks again if another waiter consumed the freed slot first.
 
 namespace dojio {
-
-class RingEngine;
 
 namespace detail {
 
@@ -99,16 +96,25 @@ inline constexpr std::uint64_t k_limiter_eventfd_read_size = 8;
 /// references it.
 struct LimiterState {
   LimiterState(std::int64_t min_value, std::int64_t max_value) : min(min_value), max(max_value), value(min_value) {
-    wake_event = create_limiter_eventfd();
-    enforce_invariant(wake_event >= 0);
+    increment_event = create_limiter_eventfd();
+    enforce_invariant(increment_event >= 0);
+    decrement_event = create_limiter_eventfd();
+    if (decrement_event < 0) {
+      close_limiter_eventfd(increment_event);
+      increment_event = -1;
+      enforce_invariant(false);
+    }
   }
 
   LimiterState(const LimiterState&) = delete;
   LimiterState& operator=(const LimiterState&) = delete;
 
   ~LimiterState() {
-    if (wake_event >= 0) {
-      close_limiter_eventfd(wake_event);
+    if (increment_event >= 0) {
+      close_limiter_eventfd(increment_event);
+    }
+    if (decrement_event >= 0) {
+      close_limiter_eventfd(decrement_event);
     }
   }
 
@@ -118,8 +124,10 @@ struct LimiterState {
   std::int64_t max = 0;
   /// The counter itself, always within [min, max].
   std::atomic<std::int64_t> value;
-  /// Eventfd a parked waiter reads; one token wakes one waiter.
-  std::int32_t wake_event = -1;
+  /// Eventfd parked incrementers read; woken by decrements (and close()).
+  std::int32_t increment_event = -1;
+  /// Eventfd parked decrementers read; woken by increments (and close()).
+  std::int32_t decrement_event = -1;
   /// Set by close(): new operations are refused and parked waiters are woken then
   /// dropped.
   bool closed = false;
@@ -149,7 +157,7 @@ struct LimiterState {
         // an increment frees a decrementer blocked on the lower bound
         if (state.waiting_decrements > 0) {
           state.waiting_decrements -= 1;
-          notify_limiter_eventfd(state.wake_event, 1);
+          notify_limiter_eventfd(state.decrement_event, 1);
         }
         return true;
       }
@@ -162,7 +170,7 @@ struct LimiterState {
         // a decrement frees an incrementer blocked on the upper bound
         if (state.waiting_increments > 0) {
           state.waiting_increments -= 1;
-          notify_limiter_eventfd(state.wake_event, 1);
+          notify_limiter_eventfd(state.increment_event, 1);
         }
         return true;
       }
@@ -212,7 +220,7 @@ template <typename Callback> void park_waiter(RingEngine& engine, SharedValue<Li
 /// @param waiter the parked waiter to arm
 template <typename Callback>
 void submit_waiter_trigger(RingEngine& engine, SharedValue<LimiterWaiter<Callback>> waiter) {
-  const std::int32_t event_fd = waiter->state_->wake_event;
+  const std::int32_t event_fd = waiter->increment ? waiter->state_->increment_event : waiter->state_->decrement_event;
   try {
     static_cast<void>(engine.submit(read(FileDescriptor{event_fd}, StaticBuffer<k_limiter_eventfd_read_size>{}),
                                     [waiter](RingEngine& ring, auto result) mutable {
@@ -306,16 +314,7 @@ public:
   /// @param engine the ring owning the limiter
   /// @param callback invoked once the increment has been applied
   template <typename Callback> void increment_and_do(RingEngine& engine, Callback&& callback) {
-    if (!state_ || state_->closed) {
-      return;
-    }
-    using CallbackType = std::remove_cvref_t<Callback>;
-    if (detail::limiter_try_inline(engine, *state_, true, callback)) {
-      return;
-    }
-    auto waiter = SharedValue<detail::LimiterWaiter<CallbackType>>::make_with_allocator(
-        state_.resource(), state_, std::forward<Callback>(callback), true);
-    detail::park_waiter(engine, std::move(waiter));
+    change_and_do(engine, true, std::forward<Callback>(callback));
   }
 
   /// Decrements the counter and runs callback(engine) once the decrement succeeded.
@@ -327,16 +326,7 @@ public:
   /// @param engine the ring owning the limiter
   /// @param callback invoked once the decrement has been applied
   template <typename Callback> void decrement_and_do(RingEngine& engine, Callback&& callback) {
-    if (!state_ || state_->closed) {
-      return;
-    }
-    using CallbackType = std::remove_cvref_t<Callback>;
-    if (detail::limiter_try_inline(engine, *state_, false, callback)) {
-      return;
-    }
-    auto waiter = SharedValue<detail::LimiterWaiter<CallbackType>>::make_with_allocator(
-        state_.resource(), state_, std::forward<Callback>(callback), false);
-    detail::park_waiter(engine, std::move(waiter));
+    change_and_do(engine, false, std::forward<Callback>(callback));
   }
 
   /// Closes the limiter: every parked continuation is woken and dropped (its callback
@@ -351,11 +341,15 @@ public:
     }
     detail::LimiterState& state = *state_;
     state.closed = true;
-    const std::uint64_t wake = state.waiting_increments + state.waiting_decrements;
+    const std::uint64_t wake_inc = state.waiting_increments;
+    const std::uint64_t wake_dec = state.waiting_decrements;
     state.waiting_increments = 0;
     state.waiting_decrements = 0;
-    if (wake > 0) {
-      detail::notify_limiter_eventfd(state.wake_event, wake);
+    if (wake_inc > 0) {
+      detail::notify_limiter_eventfd(state.increment_event, wake_inc);
+    }
+    if (wake_dec > 0) {
+      detail::notify_limiter_eventfd(state.decrement_event, wake_dec);
     }
   }
 
@@ -371,6 +365,21 @@ public:
 
 private:
   friend Limiter create_limiter(std::int64_t min, std::int64_t max, std::pmr::memory_resource* resource);
+
+  template <typename Callback> void change_and_do(RingEngine& engine, bool increment, Callback&& callback) {
+    using CallbackType = std::remove_cvref_t<Callback>;
+    static_assert(std::is_invocable_v<CallbackType&, RingEngine&>,
+                  "callback must be invocable as callback(RingEngine&)");
+    if (!state_ || state_->closed) {
+      return;
+    }
+    if (detail::limiter_try_inline(engine, *state_, increment, callback)) {
+      return;
+    }
+    auto waiter = SharedValue<detail::LimiterWaiter<CallbackType>>::make_with_allocator(
+        state_.resource(), state_, std::forward<Callback>(callback), increment);
+    detail::park_waiter(engine, std::move(waiter));
+  }
 
   explicit Limiter(SharedValue<detail::LimiterState> state) noexcept : state_(std::move(state)) {}
 

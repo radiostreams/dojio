@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include <dojio/fiber.hpp>
 #include <dojio/mailbox.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
@@ -537,4 +538,62 @@ TEST_CASE("effio::register_mailbox splits a MailBox into sender and fiber receiv
   });
   REQUIRE(result.has_value());
   CHECK(*result);
+}
+
+TEST_CASE("MailBox dequeue_for respects sub-millisecond and short timeouts without busy spinning") {
+  auto box = dojio::make_mailbox<std::uint64_t>();
+  auto receiver = box.receiver_mailbox();
+  REQUIRE(receiver.has_value());
+
+  const auto start = std::chrono::steady_clock::now();
+  auto timed_out = receiver->dequeue_for(std::chrono::milliseconds{2});
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  REQUIRE(timed_out.has_value());
+  CHECK_FALSE(timed_out->has_value());
+  CHECK(elapsed >= std::chrono::milliseconds{1});
+
+  // Enqueue then immediately close: receiver must still drain the enqueued value
+  auto sender = box.sender_mailbox();
+  REQUIRE(sender.try_enqueue(std::uint64_t{77}).value());
+  sender.close();
+
+  auto item = receiver->try_dequeue();
+  REQUIRE(item.has_value());
+  REQUIRE(item->has_value());
+  CHECK(**item == 77U);
+
+  auto closed = receiver->try_dequeue();
+  REQUIRE_FALSE(closed.has_value());
+  CHECK(closed.error() == dojio::QueueError::Closed);
+}
+
+TEST_CASE("register_mailbox bounds per-pass drain and yields fairly to RingEngine") {
+  auto engine = make_engine();
+  dojio::MailBox<std::uint64_t> mailbox = dojio::make_mailbox<std::uint64_t>();
+  constexpr std::uint64_t k_total = 200U;
+  for (std::uint64_t i = 0; i < k_total; ++i) {
+    REQUIRE(mailbox.try_enqueue(i).value());
+  }
+  mailbox.close();
+
+  std::uint64_t sum = 0;
+  std::uint64_t count = 0;
+  bool saw_closed = false;
+  auto reg = engine->register_mailbox(mailbox, [&](dojio::RingEngine&, MailBoxItemResult result) {
+    if (!result.has_value()) {
+      saw_closed = true;
+      return;
+    }
+    sum += *result;
+    count += 1U;
+  });
+  REQUIRE(reg.has_value());
+  // Initial inline registration must not starve the ring by draining all 200 items at once.
+  CHECK(count == dojio::detail::k_default_mailbox_drain_batch);
+  CHECK_FALSE(saw_closed);
+
+  // Subsequent engine passes finish draining cleanly and report Closed.
+  REQUIRE(poll_until(*engine, [&] { return saw_closed; }, std::chrono::seconds{2}));
+  CHECK(count == k_total);
+  CHECK(sum == k_total * (k_total - 1U) / 2U);
 }
