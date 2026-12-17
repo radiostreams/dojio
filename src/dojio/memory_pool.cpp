@@ -47,13 +47,18 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -684,6 +689,369 @@ void RegisteredBuffer::resize(std::uint64_t size) {
 }
 
 void RegisteredBuffer::clear() { length_ = 0; }
+
+// ---------------------------------------------------------------------------------
+// Size-class pool resources
+// ---------------------------------------------------------------------------------
+
+namespace detail {
+
+namespace {
+
+/// Maximum number of size classes: k_pool_alignment << 31, i.e. 32 GiB on the supported
+/// targets, far above any size a caller pools through these resources.
+inline constexpr std::uint32_t k_pool_max_size_classes = 32;
+
+/// A block of the per-class free list; the block storage itself holds the link, so the
+/// free list costs no memory beyond the chunk it came from.
+struct PoolFreeBlock {
+  PoolFreeBlock* next = nullptr;
+};
+
+/// Number of k_pool_alignment units a request needs (at least one).
+[[nodiscard]] std::uint64_t align_units(std::uint64_t bytes) noexcept {
+  return bytes == 0 ? 1 : (bytes + k_pool_alignment - 1) / k_pool_alignment;
+}
+
+/// Size class serving a request of bytes bytes: class i holds blocks of
+/// k_pool_alignment << i bytes.
+[[nodiscard]] std::uint32_t class_index(std::uint64_t bytes) noexcept {
+  const std::uint64_t units = align_units(bytes);
+  if (units <= 1) {
+    return 0;
+  }
+  // 2 units -> 1, 3 and 4 -> 2, 5 to 8 -> 3, ...
+  return static_cast<std::uint32_t>(std::bit_width(units - 1));
+}
+
+/// Block size of a size class.
+[[nodiscard]] std::uint64_t class_block_size(std::uint32_t index) noexcept { return k_pool_alignment << index; }
+
+/// One contiguous run of equal-sized blocks obtained from the upstream resource. The
+/// record lives in the allocation itself, right before the first block.
+struct PoolChunk {
+  /// Next chunk of the same size class.
+  PoolChunk* next = nullptr;
+  /// Next never-handed-out block (bump allocation).
+  std::byte* bump = nullptr;
+  /// End of the block area.
+  std::byte* end = nullptr;
+  /// First byte of the upstream allocation (this record).
+  std::byte* base = nullptr;
+  /// Size of the upstream allocation, as handed to upstream->deallocate().
+  std::uint64_t allocation_size = 0;
+};
+
+/// One size class: its chunk list, its recycled blocks and its growth counter.
+struct PoolSizeClass {
+  PoolChunk* chunks = nullptr;
+  PoolFreeBlock* free_blocks = nullptr;
+  /// Number of blocks the next chunk of this class is carved into (doubles on every
+  /// chunk until max_blocks_per_chunk).
+  std::uint64_t next_chunk_blocks = 1;
+};
+
+} // namespace
+
+/// Whether a PoolArena enforces the single-thread contract of the unsynchronized pool
+/// resource.
+enum class PoolThreadAffinity : std::uint8_t {
+  /// Any thread may use the arena: the caller serializes the accesses (see
+  /// SynchronizedPoolResource, which locks around every call).
+  Unrestricted = 0,
+  /// Only the thread of the first pool operation may use the arena: it is recorded on the
+  /// first call and every later call is checked against it (see
+  /// UnsynchronizedPoolResource).
+  SingleThread = 1,
+};
+
+/// The pool itself, without any synchronization: PoolArena is used as-is by
+/// UnsynchronizedPoolResource and behind a mutex by LockedPoolArena.
+class PoolArena {
+public:
+  /// @param options the resolved pool tuning
+  /// @param upstream the resource the chunks are obtained from (never null)
+  /// @param affinity whether the arena enforces its owner thread
+  PoolArena(PoolOptions options, std::pmr::memory_resource* upstream,
+            PoolThreadAffinity affinity = PoolThreadAffinity::Unrestricted);
+  PoolArena(const PoolArena&) = delete;
+  PoolArena& operator=(const PoolArena&) = delete;
+  ~PoolArena();
+
+  /// Allocates bytes bytes with the given alignment, from the pool when the request is
+  /// poolable and from the upstream resource otherwise.
+  /// @return the new block (never nullptr)
+  [[nodiscard]] void* allocate(std::size_t bytes, std::size_t alignment);
+
+  /// Returns the block to its size class free list, or to the upstream resource when the
+  /// request was not poolable. Must be given the same bytes / alignment as allocate().
+  /// An exception thrown by the upstream resource while returning a non-pooled block
+  /// propagates to the caller.
+  void deallocate(void* pointer, std::size_t bytes, std::size_t alignment);
+
+  /// Returns every chunk to the upstream resource and resets the growth counters.
+  /// Precondition (SingleThread affinity): called from the owner thread.
+  void release();
+
+  /// @return the resolved options (no zero entry)
+  [[nodiscard]] PoolOptions options() const noexcept { return options_; }
+
+  /// @return the resource the chunks are obtained from
+  [[nodiscard]] std::pmr::memory_resource* upstream_resource() const noexcept { return upstream_; }
+
+private:
+  /// True when a request is served from the pool: it fits the largest pooled class and
+  /// does not need a stricter alignment than a block provides.
+  [[nodiscard]] bool is_pooled(std::uint64_t bytes, std::uint64_t alignment) const noexcept {
+    return alignment <= k_pool_alignment && bytes <= largest_pooled_;
+  }
+
+  /// Carves a new block out of the newest chunk of klass, obtaining a new chunk from the
+  /// upstream resource when that chunk is exhausted.
+  [[nodiscard]] void* allocate_from_chunk(std::uint32_t klass);
+
+  /// Registers the calling thread as the owner of the arena on the first pool operation,
+  /// and enforces that every later operation comes from that thread (SingleThread
+  /// affinity only; a no-op for Unrestricted).
+  void enforce_owner_thread();
+
+  /// Returns every chunk to the upstream resource and resets the growth counters, without
+  /// the owner-thread check.
+  void release_chunks() noexcept;
+
+  std::pmr::memory_resource* upstream_;
+  PoolOptions options_;
+  std::array<PoolSizeClass, k_pool_max_size_classes> classes_{};
+  std::uint32_t class_count_ = 0;
+  std::uint64_t max_blocks_per_chunk_ = 0;
+  std::uint64_t largest_pooled_ = 0;
+  PoolThreadAffinity affinity_ = PoolThreadAffinity::Unrestricted;
+  /// Thread of the first pool operation (SingleThread affinity): set once, read by every
+  /// later call. std::thread::id values may be recycled by the implementation, which only
+  /// makes the check more permissive, never unsafe.
+  std::optional<std::thread::id> owner_thread_{};
+};
+
+PoolArena::PoolArena(PoolOptions options, std::pmr::memory_resource* upstream, PoolThreadAffinity affinity)
+    : upstream_(upstream), options_(options), affinity_(affinity) {
+  enforce_precondition(upstream_ != nullptr);
+  if (options_.max_blocks_per_chunk == 0) {
+    options_.max_blocks_per_chunk = k_default_max_blocks_per_chunk;
+  }
+  if (options_.largest_required_pool_block == 0) {
+    options_.largest_required_pool_block = k_default_largest_required_pool_block;
+  }
+  max_blocks_per_chunk_ = options_.max_blocks_per_chunk;
+  // the size classes are a fixed array: clamp a larger ceiling to the last class (32 GiB
+  // on the supported targets), then round the ceiling up to its class so that every
+  // pooled request has a class
+  const std::uint64_t largest_class = class_block_size(k_pool_max_size_classes - 1U);
+  options_.largest_required_pool_block = std::min(options_.largest_required_pool_block, largest_class);
+  largest_pooled_ = class_block_size(class_index(options_.largest_required_pool_block));
+  class_count_ = class_index(largest_pooled_) + 1U;
+  // the largest chunk this configuration can request must stay representable, otherwise the
+  // allocation size would wrap and a chunk would be carved past its end
+  const std::uint64_t max_chunk_header = sizeof(PoolChunk) + k_pool_alignment - 1U;
+  const std::uint64_t max_representable_blocks =
+      (static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max()) - max_chunk_header) /
+      class_block_size(class_count_ - 1U);
+  enforce_precondition(max_blocks_per_chunk_ <= max_representable_blocks);
+}
+
+PoolArena::~PoolArena() {
+  // the destructor path cannot report a contract violation (it is noexcept), so it only
+  // returns the chunks: the owner-thread rule is enforced by the public entry points
+  release_chunks();
+}
+
+void PoolArena::release() {
+  enforce_owner_thread();
+  release_chunks();
+}
+
+void PoolArena::enforce_owner_thread() {
+  if (affinity_ != PoolThreadAffinity::SingleThread) {
+    return;
+  }
+  const std::thread::id current = std::this_thread::get_id();
+  if (!owner_thread_.has_value()) {
+    // first pool operation: this thread owns the arena from now on
+    owner_thread_ = current;
+    return;
+  }
+  enforce_precondition(*owner_thread_ == current);
+}
+
+void* PoolArena::allocate(std::size_t bytes, std::size_t alignment) {
+  enforce_owner_thread();
+  if (!is_pooled(bytes, alignment)) {
+    return upstream_->allocate(bytes, alignment);
+  }
+  const std::uint32_t klass = class_index(bytes);
+  if (PoolFreeBlock* block = classes_[klass].free_blocks; block != nullptr) {
+    classes_[klass].free_blocks = block->next;
+    return block;
+  }
+  return allocate_from_chunk(klass);
+}
+
+void PoolArena::deallocate(void* pointer, std::size_t bytes, std::size_t alignment) {
+  enforce_owner_thread();
+  if (pointer == nullptr) {
+    return;
+  }
+  if (!is_pooled(bytes, alignment)) {
+    upstream_->deallocate(pointer, bytes, alignment);
+    return;
+  }
+  const std::uint32_t klass = class_index(bytes);
+  auto* block = static_cast<PoolFreeBlock*>(pointer);
+  block->next = classes_[klass].free_blocks;
+  classes_[klass].free_blocks = block;
+}
+
+void* PoolArena::allocate_from_chunk(std::uint32_t klass) {
+  PoolSizeClass& size_class = classes_[klass];
+  const std::uint64_t block_size = class_block_size(klass);
+  PoolChunk* chunk = size_class.chunks;
+  if (chunk != nullptr && chunk->bump != chunk->end) {
+    std::byte* block = chunk->bump;
+    chunk->bump += static_cast<std::ptrdiff_t>(block_size);
+    return block;
+  }
+  // geometric chunk growth, capped by max_blocks_per_chunk: the total waste of a class is
+  // bounded by its largest chunk while the number of upstream calls stays logarithmic
+  const std::uint64_t blocks = std::min(size_class.next_chunk_blocks, max_blocks_per_chunk_);
+  const std::uint64_t header = (sizeof(PoolChunk) + k_pool_alignment - 1) / k_pool_alignment * k_pool_alignment;
+  const std::uint64_t allocation_size = header + blocks * block_size;
+  auto* base =
+      static_cast<std::byte*>(upstream_->allocate(static_cast<std::size_t>(allocation_size), k_pool_alignment));
+  auto* fresh = std::construct_at(reinterpret_cast<PoolChunk*>(base));
+  fresh->base = base;
+  fresh->allocation_size = allocation_size;
+  fresh->bump = base + header + block_size;
+  fresh->end = base + allocation_size;
+  fresh->next = size_class.chunks;
+  size_class.chunks = fresh;
+  // the next chunk of this class is twice as large, up to the cap
+  size_class.next_chunk_blocks = std::min(size_class.next_chunk_blocks * 2U, max_blocks_per_chunk_);
+  return base + header;
+}
+
+void PoolArena::release_chunks() noexcept {
+  for (std::uint32_t klass = 0; klass < class_count_; ++klass) {
+    PoolSizeClass& size_class = classes_[klass];
+    PoolChunk* chunk = size_class.chunks;
+    while (chunk != nullptr) {
+      PoolChunk* next = chunk->next;
+      std::byte* base = chunk->base;
+      const std::uint64_t allocation_size = chunk->allocation_size;
+      std::destroy_at(chunk);
+      upstream_->deallocate(base, static_cast<std::size_t>(allocation_size), k_pool_alignment);
+      chunk = next;
+    }
+    size_class.chunks = nullptr;
+    size_class.free_blocks = nullptr;
+    size_class.next_chunk_blocks = 1;
+  }
+}
+
+/// Serializes the PoolArena calls of SynchronizedPoolResource.
+class LockedPoolArena {
+public:
+  LockedPoolArena(PoolOptions options, std::pmr::memory_resource* upstream)
+      : arena_(options, upstream, PoolThreadAffinity::Unrestricted) {}
+  LockedPoolArena(const LockedPoolArena&) = delete;
+  LockedPoolArena& operator=(const LockedPoolArena&) = delete;
+  ~LockedPoolArena() = default;
+
+  [[nodiscard]] void* allocate(std::size_t bytes, std::size_t alignment) {
+    std::lock_guard<std::mutex> lock{mutex_};
+    return arena_.allocate(bytes, alignment);
+  }
+
+  void deallocate(void* pointer, std::size_t bytes, std::size_t alignment) {
+    std::lock_guard<std::mutex> lock{mutex_};
+    arena_.deallocate(pointer, bytes, alignment);
+  }
+
+  void release() noexcept {
+    std::lock_guard<std::mutex> lock{mutex_};
+    arena_.release();
+  }
+
+  [[nodiscard]] PoolOptions options() const noexcept { return arena_.options(); }
+  [[nodiscard]] std::pmr::memory_resource* upstream_resource() const noexcept { return arena_.upstream_resource(); }
+
+private:
+  std::mutex mutex_;
+  PoolArena arena_;
+};
+
+} // namespace detail
+
+UnsynchronizedPoolResource::UnsynchronizedPoolResource() : UnsynchronizedPoolResource(PoolOptions{}, nullptr) {}
+
+UnsynchronizedPoolResource::UnsynchronizedPoolResource(PoolOptions options, std::pmr::memory_resource* upstream)
+    : arena_(std::make_unique<detail::PoolArena>(options,
+                                                 upstream == nullptr ? std::pmr::new_delete_resource() : upstream,
+                                                 detail::PoolThreadAffinity::SingleThread)) {}
+
+UnsynchronizedPoolResource::UnsynchronizedPoolResource(std::pmr::memory_resource* upstream)
+    : UnsynchronizedPoolResource(PoolOptions{}, upstream) {}
+
+UnsynchronizedPoolResource::~UnsynchronizedPoolResource() = default;
+
+void UnsynchronizedPoolResource::release() { arena_->release(); }
+
+PoolOptions UnsynchronizedPoolResource::options() const noexcept { return arena_->options(); }
+
+std::pmr::memory_resource* UnsynchronizedPoolResource::upstream_resource() const noexcept {
+  return arena_->upstream_resource();
+}
+
+void* UnsynchronizedPoolResource::do_allocate(std::size_t bytes, std::size_t alignment) {
+  return arena_->allocate(bytes, alignment);
+}
+
+void UnsynchronizedPoolResource::do_deallocate(void* pointer, std::size_t bytes, std::size_t alignment) {
+  arena_->deallocate(pointer, bytes, alignment);
+}
+
+bool UnsynchronizedPoolResource::do_is_equal(const std::pmr::memory_resource& other) const noexcept {
+  return this == &other;
+}
+
+SynchronizedPoolResource::SynchronizedPoolResource() : SynchronizedPoolResource(PoolOptions{}, nullptr) {}
+
+SynchronizedPoolResource::SynchronizedPoolResource(PoolOptions options, std::pmr::memory_resource* upstream)
+    : arena_(std::make_unique<detail::LockedPoolArena>(options, upstream == nullptr ? std::pmr::new_delete_resource()
+                                                                                    : upstream)) {}
+
+SynchronizedPoolResource::SynchronizedPoolResource(std::pmr::memory_resource* upstream)
+    : SynchronizedPoolResource(PoolOptions{}, upstream) {}
+
+SynchronizedPoolResource::~SynchronizedPoolResource() = default;
+
+void SynchronizedPoolResource::release() { arena_->release(); }
+
+PoolOptions SynchronizedPoolResource::options() const noexcept { return arena_->options(); }
+
+std::pmr::memory_resource* SynchronizedPoolResource::upstream_resource() const noexcept {
+  return arena_->upstream_resource();
+}
+
+void* SynchronizedPoolResource::do_allocate(std::size_t bytes, std::size_t alignment) {
+  return arena_->allocate(bytes, alignment);
+}
+
+void SynchronizedPoolResource::do_deallocate(void* pointer, std::size_t bytes, std::size_t alignment) {
+  arena_->deallocate(pointer, bytes, alignment);
+}
+
+bool SynchronizedPoolResource::do_is_equal(const std::pmr::memory_resource& other) const noexcept {
+  return this == &other;
+}
 
 } // namespace dojio
 

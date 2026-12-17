@@ -627,9 +627,9 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
 
   // Scratch allocator for traversal paths and limiter waiters; declared first so it
   // outlives the RingEngine and DemoState.
-  std::pmr::pool_options pool_options;
+  dojio::PoolOptions pool_options;
   pool_options.largest_required_pool_block = 65536;
-  std::pmr::unsynchronized_pool_resource scratch_pool(pool_options, std::pmr::get_default_resource());
+  dojio::UnsynchronizedPoolResource scratch_pool(pool_options, std::pmr::get_default_resource());
   std::pmr::memory_resource* resource = &scratch_pool;
   std::pmr::string root_path(root.data(), root.size(), resource);
 

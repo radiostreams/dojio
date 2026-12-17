@@ -46,6 +46,7 @@
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/fd.hpp>
+#include <dojio/memory_pool.hpp>
 #include <dojio/multi_mailbox.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
@@ -58,7 +59,7 @@
 // The mailbox is an intrusive MPSC linked queue: every producer publishes its node with
 // one tail exchange and one release store, the single consumer removes the head node
 // and recycles it. Publication and removal are therefore lock-free; only the node
-// allocator (a std::pmr::synchronized_pool_resource) may synchronize internally. Nodes
+// allocator (a dojio::SynchronizedPoolResource) may synchronize internally. Nodes
 // are allocated one by one from the pool so the mailbox grows dynamically from one item
 // and returns popped nodes for reuse, which keeps the steady state allocation free.
 //
@@ -80,7 +81,9 @@
 //
 // Threading: senders may be copied and used from any number of threads. The consumer
 // (the MailBox handle, its MailBoxReceiver, or the registered ring continuation) must be
-// used from one thread only. The continuation variants call RingEngine::submit and must
+// used from one thread only. The node pool keeps no thread-specific state, so dropping the
+// last handle does not depend on the lifetime of the threads that produced into or
+// consumed from the mailbox. The continuation variants call RingEngine::submit and must
 // run on the RingEngine thread (see misc/DOJIO_USAGE_GUIDELINE.md, rule #3).
 
 namespace dojio {
@@ -134,7 +137,7 @@ public:
   }
 
   /// Node allocator: synchronized because every producer allocates concurrently.
-  std::pmr::synchronized_pool_resource pool;
+  SynchronizedPoolResource pool;
   /// Consumer notification eventfd (EFD_SEMAPHORE).
   std::int32_t item_event = -1;
   /// Oldest node: the consumer-only dummy head.

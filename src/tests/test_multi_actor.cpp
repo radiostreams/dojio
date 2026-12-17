@@ -297,7 +297,9 @@ TEST_CASE("close drains the accepted work but cancels queued work on destruction
   }
   REQUIRE(poll_until(*engine, [&started] { return started.load(); }, std::chrono::seconds{5}));
 
-  { ValueActor owned = std::move(actor); } // destructor: stops the worker, cancels everything still queued
+  {
+    ValueActor owned = std::move(actor);
+  } // destructor: stops the worker, cancels everything still queued
 
   REQUIRE(poll_until(
       *engine, [&successes, &cancelled] { return successes + cancelled == k_total; }, std::chrono::seconds{10}));
@@ -459,6 +461,77 @@ TEST_CASE("tasks can reply to distinct MailBox and MultiMailBox senders") {
   });
   REQUIRE(result.has_value());
   CHECK(*result);
+}
+
+TEST_CASE("a bounded reply mailbox back-pressures the workers instead of losing results") {
+  // One slot for two replies: the second worker must wait for the consumer, never drop
+  // its Result<Out> (every accepted input produces exactly one reply).
+  auto mailbox = dojio::make_multi_mailbox<ActorResult>(dojio::MultiMailBoxOptions{.max_items = 1});
+  dojio::MultiMailBoxSender<ActorResult> sender = mailbox.sender_mailbox();
+  dojio::MultiMailBoxReceiver<ActorResult> receiver = mailbox.receiver_mailbox();
+  ValueActor actor =
+      make_value_actor(dojio::MultiActorOptions{.min_threads = 2, .max_threads = 2, .nominal_threads = 2});
+
+  REQUIRE(actor.enqueue(std::uint64_t{1}, sender).has_value());
+  REQUIRE(actor.enqueue(std::uint64_t{2}, sender).has_value());
+
+  std::vector<std::uint64_t> values;
+  for (std::uint64_t remaining = 2; remaining > 0; --remaining) {
+    auto delivered = receiver.dequeue_for(std::chrono::seconds{10});
+    REQUIRE(delivered.has_value());
+    REQUIRE(delivered->has_value());
+    const std::optional<ActorResult>& result = *delivered;
+    REQUIRE(result->has_value());
+    values.push_back(**result);
+  }
+  std::sort(values.begin(), values.end());
+  CHECK(values == std::vector<std::uint64_t>{2, 4});
+  actor.close();
+}
+
+TEST_CASE("closing a full bounded reply mailbox releases a worker parked on it") {
+  // The single worker blocks publishing a reply into a full bounded mailbox: closing
+  // that mailbox must release it (dropping the reply) instead of freezing the team.
+  std::unique_ptr<dojio::RingEngine> engine = make_engine();
+  auto mailbox = dojio::make_multi_mailbox<ActorResult>(dojio::MultiMailBoxOptions{.max_items = 1});
+  dojio::MultiMailBoxSender<ActorResult> sender = mailbox.sender_mailbox();
+  dojio::MultiMailBoxReceiver<ActorResult> receiver = mailbox.receiver_mailbox();
+  ValueActor actor =
+      make_value_actor(dojio::MultiActorOptions{.min_threads = 1, .max_threads = 1, .nominal_threads = 1});
+
+  REQUIRE(actor.enqueue(std::uint64_t{1}, sender).has_value()); // fills the single slot
+  REQUIRE(actor.enqueue(std::uint64_t{2}, sender).has_value()); // parks the only worker
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+  while (receiver.pending_items() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{1});
+  }
+  REQUIRE(receiver.pending_items() == 1);
+  // give the worker the time to park on the now full mailbox
+  std::this_thread::sleep_for(std::chrono::milliseconds{50});
+
+  mailbox.close();
+  // the parked worker resumes, drops its closed-mailbox reply (dropping every accepted
+  // item would leave exactly one) and picks up the next task instead of staying stuck
+  std::uint64_t successes = 0;
+  ActorReply fresh = make_reply(*engine, [&successes](dojio::RingEngine&, ActorResult result) {
+    if (result.has_value()) {
+      successes += 1;
+    }
+  });
+  REQUIRE(actor.enqueue(std::uint64_t{3}, fresh.sender).has_value());
+  REQUIRE(poll_until(*engine, [&successes] { return successes == 1; }, std::chrono::seconds{5}));
+
+  // the reply accepted before the close stays consumable, then the mailbox reports Closed
+  std::uint64_t delivered = 0;
+  for (;;) {
+    auto item = receiver.try_dequeue();
+    if (!item.has_value() || !item->has_value()) {
+      break;
+    }
+    REQUIRE((**item).has_value());
+    delivered += 1;
+  }
+  CHECK(delivered == 1);
 }
 
 TEST_CASE("moving a MultiActor into another tears the replaced team down") {

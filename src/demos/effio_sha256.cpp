@@ -23,8 +23,13 @@
 //     recycled through a small pool bounded by max_in_flight, avoiding a per-file eventfd
 //     allocation while still giving every in-flight fiber a dedicated reply channel.
 //   - Two effio semaphores bound the number of open files and borrowed registered
-//     buffers. Buffer permits are released only after the worker returned the chunk to
-//     the pool, keeping the pool accounting exact.
+//     buffers. A buffer permit is released as soon as its chunk left the fiber: either
+//     returned to the pool, or handed to a worker, which returns it when it destroys the
+//     task (including an abandoned task whose reply was never consumed). A file fiber
+//     holds one chunk while it is hashed and a second one for the overlapped pread, so
+//     the number of in-flight files is additionally capped by
+//     pool_capacity / k_min_pool_chunks: with fewer chunks than that, every fiber would
+//     hold one permit and wait forever for a second one.
 //
 // Safety: file opens use O_NOFOLLOW and the traversal hashes only regular directory
 // entries, so symlinks are never followed while checksumming. Errors are reported to
@@ -127,6 +132,16 @@ struct Shared {
   /// Returns a reply channel to the pool once every worker reply was consumed.
   void release_reply_channel(std::uint32_t index) { free_replies.push_back(index); }
 
+  /// Returns a reply channel whose last offloaded task was abandoned before its reply was
+  /// consumed. That worker may still publish afterwards, so the lease is handed back with
+  /// a fresh mailbox: a stale result must never be read as the next file's checksum. The
+  /// old mailbox stays alive through the sender copy held by the abandoned task and is
+  /// released once the worker is done with it.
+  void discard_reply_channel(std::uint32_t index) {
+    replies[index] = make_reply_channel();
+    free_replies.push_back(index);
+  }
+
   dojio::MultiActor<ChunkTask, ChunkDone>& actor; ///< checksum worker pool
   dojio::RegisteredMemoryPool pool;               ///< borrowed pool for fixed-buffer preads
   dojio::effio::Semaphore buffer_permits;         ///< one permit per pool chunk
@@ -217,6 +232,9 @@ void hash_file(Shared& state, const std::string& path) {
   std::uint64_t offset = 0;
   bool ok = true;
   std::optional<std::uint32_t> reply_index;
+  // True while a task carrying this file's reply sender is in the worker pool and its
+  // reply was not consumed yet: the lease can then not be recycled as-is.
+  bool reply_pending = false;
 
   auto current = read_chunk(state, fd, offset);
   if (!current.has_value()) {
@@ -252,11 +270,17 @@ void hash_file(Shared& state, const std::string& path) {
       ok = false;
       break;
     }
+    reply_pending = true;
 
     // Overlap the next pread with hashing on a worker thread, then yield until the
     // worker publishes the updated hash state into this file's reply mailbox.
     auto next = read_chunk(state, fd, offset);
     auto hashed = state.replies[*reply_index].receiver.dequeue();
+    // The worker owns the chunk from the moment the task was accepted, so its permit is
+    // released whatever the reply says: leaking it would let a single cancelled file
+    // shrink the pool for every later file (the buffer itself returns to the pool when
+    // the worker destroys the abandoned task).
+    state.buffer_permits.release();
     if (!hashed.has_value() || !hashed->has_value()) {
       if (next.has_value()) {
         release_chunk(state, *next);
@@ -265,7 +289,7 @@ void hash_file(Shared& state, const std::string& path) {
       ok = false;
       break;
     }
-    state.buffer_permits.release();
+    reply_pending = false;
     sha = (*hashed)->sha;
     if (!next.has_value()) {
       report_error(state, path, dojio::detail::describe(next.error()));
@@ -288,7 +312,11 @@ void hash_file(Shared& state, const std::string& path) {
   }
 
   if (reply_index.has_value()) {
-    state.release_reply_channel(*reply_index);
+    if (reply_pending) {
+      state.discard_reply_channel(*reply_index);
+    } else {
+      state.release_reply_channel(*reply_index);
+    }
   }
 
   auto closed = dojio::effio::close(fd);
@@ -354,6 +382,17 @@ void traverse_dir(Shared& state, const std::string& directory, dojio::effio::Swi
   return std::min<std::uint64_t>(clamped, std::numeric_limits<std::uint16_t>::max());
 }
 
+/// Derives the number of concurrently open file fibers from the worker count and the
+/// registered pool capacity, so that the buffer permits can never deadlock.
+/// @param jobs checksum worker count
+/// @param pool_capacity registered chunk pool capacity in 1 MiB chunks
+/// @return in-flight file count in [1, jobs * 2]
+[[nodiscard]] std::uint32_t derive_max_in_flight(std::uint32_t jobs, std::uint64_t pool_capacity) {
+  const std::uint64_t from_pool = pool_capacity / k_min_pool_chunks;
+  const std::uint64_t wanted = static_cast<std::uint64_t>(jobs) * 2ULL;
+  return static_cast<std::uint32_t>(std::max<std::uint64_t>(std::min<std::uint64_t>(from_pool, wanted), 1ULL));
+}
+
 } // namespace
 
 /// Command-line entry point: parses options, creates the ring, registered pool and
@@ -390,10 +429,14 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
     return detected == 0U ? std::uint32_t{1} : detected;
   }();
   const std::uint32_t jobs = args.count("jobs") != 0 ? parse_jobs(args["jobs"].as<std::uint64_t>(), cores) : cores;
-  const std::uint32_t max_in_flight = jobs * 2U;
-  const std::uint64_t pool_capacity =
-      args.count("pool-size") != 0 ? parse_pool_size(args["pool-size"].as<std::uint64_t>())
-                                   : std::max<std::uint64_t>(static_cast<std::uint64_t>(max_in_flight) * 2ULL, 16ULL);
+  const std::uint64_t pool_capacity = args.count("pool-size") != 0
+                                          ? parse_pool_size(args["pool-size"].as<std::uint64_t>())
+                                          : std::max<std::uint64_t>(static_cast<std::uint64_t>(jobs) * 4ULL, 16ULL);
+  // See derive_max_in_flight(): a file fiber holds one chunk while it is hashed and a
+  // second one for the overlapped pread, so the in-flight file count is bound by the pool
+  // capacity as well as by the worker count. Without the pool bound a small --pool-size
+  // would leave every fiber holding one permit and blocked forever on its second one.
+  const std::uint32_t max_in_flight = derive_max_in_flight(jobs, pool_capacity);
   const std::string root = args["path"].as<std::string>();
 
   auto engine = dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 1024}),
@@ -406,16 +449,30 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   actor_options.min_threads = 1U;
   actor_options.nominal_threads = jobs;
   actor_options.max_threads = jobs;
-  auto actor = dojio::make_multi_actor<ChunkTask, ChunkDone>(
-      [](ChunkTask task) -> ChunkDone {
-        task.sha.update(std::span<const std::byte>{task.buffer.data(), static_cast<std::size_t>(task.buffer.size())});
-        ChunkDone done{};
-        done.sha = task.sha;
-        return done;
-      },
-      actor_options);
+  // The checksum pool is owned through a BoxPtr so that it can be torn down explicitly at
+  // the end of main(): the workers are stopped and joined BEFORE the reply mailboxes of
+  // `shared` are destroyed, so no worker can still be publishing into a mailbox that is
+  // going away (the async twin demo keeps the same order).
+  auto checksum = [](ChunkTask task) -> ChunkDone {
+    task.sha.update(std::span<const std::byte>{task.buffer.data(), static_cast<std::size_t>(task.buffer.size())});
+    ChunkDone done{};
+    done.sha = task.sha;
+    return done;
+  };
+  auto actor = dojio::BoxPtr<dojio::MultiActor<ChunkTask, ChunkDone>>::make(
+      dojio::make_multi_actor<ChunkTask, ChunkDone>(checksum, actor_options));
 
-  Shared shared{actor, std::move(fixed_pool), pool_capacity, max_in_flight};
+  Shared shared{*actor, std::move(fixed_pool), pool_capacity, max_in_flight};
+  // Unwinding guard: ~Shared destroys the reply mailboxes, so the workers must be stopped
+  // and joined first on every exit path, including the one where effio::run() rethrows a
+  // file fiber's exception. Declared after `shared` so it is destroyed before it; the
+  // explicit actor.reset() below makes the normal path self-documenting (reset() is
+  // idempotent).
+  struct JoinWorkersFirst {
+    dojio::BoxPtr<dojio::MultiActor<ChunkTask, ChunkDone>>& actor;
+    ~JoinWorkersFirst() { actor.reset(); }
+  };
+  JoinWorkersFirst join_workers_first{actor};
   const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
   dojio::effio::run(
       *engine,
@@ -423,12 +480,15 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
       dojio::effio::SchedulerOptions{.ring = {.entries = 1024}});
   const double elapsed_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
-  actor.close();
+  actor->close();
 
   std::fflush(stdout);
   const double mebibytes = static_cast<double>(shared.bytes_hashed) / (1024.0 * 1024.0);
   fmt::print(stderr, "demo_effio_sha256: {} files, {:.2f} MiB in {:.3f} s ({:.2f} MiB/s), {} workers\n",
              shared.hashed_files, mebibytes, elapsed_seconds, elapsed_seconds > 0.0 ? mebibytes / elapsed_seconds : 0.0,
              jobs);
+  // Stops and joins the workers while the reply mailboxes are still alive (see the
+  // BoxPtr comment above); ~Shared then destroys them at the end of main().
+  actor.reset();
   return shared.failed ? 1 : 0;
 }

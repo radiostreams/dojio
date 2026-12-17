@@ -73,10 +73,14 @@
 // staying idle for teardown_time. Threads are joined, never detached.
 //
 // Results: every accepted input produces exactly one Result<Out> delivered to the reply
-// sender supplied with that input. If the actor is closed or destroyed before an item is
-// processed, its processor is not invoked and the reply is Cancelled. A processor already
-// running when destruction starts is allowed to finish, but its reply is replaced by
-// Cancelled.
+// sender supplied with that input. A bounded MultiMailBox reply mailbox only delays that
+// delivery: the worker waits for a free slot instead of dropping the result, so a slow
+// consumer back-pressures the team rather than losing results. Closing the reply mailbox
+// is the only way to drop a result (the caller then no longer waits for it), and a
+// shutdown-time Cancelled reply is published best effort so teardown never blocks on a
+// full reply mailbox. If the actor is closed or destroyed before an item is processed,
+// its processor is not invoked and the reply is Cancelled. A processor already running
+// when destruction starts is allowed to finish, but its reply is replaced by Cancelled.
 //
 // Lifetime: destroying the actor joins every worker, so it can block while a processor
 // is running and must not be done on the RingEngine thread. Reply mailbox state lives in
@@ -173,12 +177,27 @@ template <typename In, typename Out> struct ActorWork {
   ReplySenderVariant<Out> reply; ///< where the worker publishes the Result<Out>
 };
 
-/// Delivers result to the task's reply mailbox. Dropping the result when the reply
-/// mailbox is closed is intentional: the caller no longer waits for it.
+/// Delivers result to the task's reply mailbox, honouring the exactly-once result
+/// contract: a bounded reply mailbox applies back-pressure, i.e. the worker waits for a
+/// free slot instead of losing the result (MailBox is unbounded, so its enqueue never
+/// waits). Dropping the result when the reply mailbox is closed is intentional: the
+/// caller no longer waits for it.
+/// @note Blocks the calling worker, never the RingEngine thread.
 /// @tparam Out the actor output type
 /// @param reply the task's reply sender
 /// @param result the result to deliver
 template <typename Out> void publish_result(ReplySenderVariant<Out>& reply, Result<Out> result) {
+  std::visit([&result](auto& sender) { static_cast<void>(sender.enqueue(std::move(result))); }, reply);
+}
+
+/// Delivers result without ever blocking, dropping it when a bounded reply mailbox is
+/// full. Used only for the Cancelled replies published while the actor tears down: the
+/// consumer may already have stopped draining, and a shutdown must not deadlock on a
+/// full reply mailbox.
+/// @tparam Out the actor output type
+/// @param reply the task's reply sender
+/// @param result the result to deliver
+template <typename Out> void publish_result_shutdown(ReplySenderVariant<Out>& reply, Result<Out> result) {
   std::visit([&result](auto& sender) { static_cast<void>(sender.try_enqueue(std::move(result))); }, reply);
 }
 
@@ -199,10 +218,12 @@ public:
   MultiActorState(const MultiActorState&) = delete;
   MultiActorState& operator=(const MultiActorState&) = delete;
 
-  /// Delivers a Cancelled result to the task's reply mailbox.
+  /// Delivers a Cancelled result to the task's reply mailbox. Best effort: a bounded reply
+  /// mailbox that is full drops it (see publish_result_shutdown), so interrupting the
+  /// workers can never block on a consumer that stopped draining.
   /// @param reply the task's reply sender
   void publish_cancelled(ReplySenderVariant<Out>& reply) {
-    publish_result(reply, Result<Out>{tl::unexpected(ErrorCode{Cancelled{}})});
+    publish_result_shutdown(reply, Result<Out>{tl::unexpected(ErrorCode{Cancelled{}})});
   }
 
   /// Runs the processor for one accepted input, replacing the output with Cancelled
@@ -651,8 +672,10 @@ template <typename In, typename Out, typename Processor>
 /// @return the trigger OperationId, or k_invalid_operation_id when enqueued inline or
 /// refused because the actor is closed
 /// @note Precondition: called from the thread owning engine. If the reply mailbox is
-/// closed before the result is published, the result is silently dropped. Every
-/// accepted input produces exactly one Result<Out> delivered to reply_sender.
+/// closed before the result is published, the result is silently dropped. A bounded
+/// MultiMailBox reply mailbox only delays the result: a worker waits for a free slot
+/// (it never blocks the engine thread). Every accepted input produces exactly one
+/// Result<Out> delivered to reply_sender.
 template <typename In, typename Out, typename ReplySender>
 [[nodiscard]] OperationId offload_on(RingEngine& engine, MultiActor<In, Out>& destination, In value,
                                      ReplySender&& reply_sender) {

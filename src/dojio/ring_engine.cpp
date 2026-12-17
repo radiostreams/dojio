@@ -48,10 +48,10 @@ inline constexpr std::uint64_t k_cancel_user_data = ~static_cast<std::uint64_t>(
 
 /// Pool options of the action pool: sized for max_size_action, with a chunk of at
 /// most one action per ring entry (RingEngineOptions::entries).
-std::pmr::pool_options action_pool_options(std::uint32_t entries) {
-  std::pmr::pool_options options{};
+PoolOptions action_pool_options(std::uint32_t entries) {
+  PoolOptions options{};
   options.largest_required_pool_block = max_size_action;
-  options.max_blocks_per_chunk = static_cast<std::size_t>(entries);
+  options.max_blocks_per_chunk = entries;
   return options;
 }
 } // namespace

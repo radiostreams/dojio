@@ -208,6 +208,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         LIBS dojio fmt::fmt Threads::Threads
     )
 
+    # the pool resources are shared between threads by design, so their target needs the
+    # thread library
+    dojio_add_test(dojio_pool_resource_tests
+        SOURCES "tests/entry_point_unit_test.cpp" "tests/test_pool_resource.cpp"
+        LIBS dojio fmt::fmt Threads::Threads
+    )
+
     # multi mailbox transfer benchmark (plain main: it measures a threaded end-to-end
     # run, so it does not use nanobench)
     add_executable(bench_multi_mailbox "benches/bench_multi_mailbox.cpp")

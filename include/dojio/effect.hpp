@@ -56,6 +56,7 @@
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/effect_context.hpp>
+#include <dojio/memory_pool.hpp>
 #include <dojio/slot_table.hpp>
 
 namespace dojio::effio {
@@ -203,7 +204,7 @@ template <typename T> [[nodiscard]] void* slot_ptr(BodyResultSlot<T>& slot) noex
 /// Thread-local runtime anchor of the current OS thread.
 struct ThreadEffectRuntime {
   // Declared first so it is destroyed LAST (after `segments` returns all BoxPtrs).
-  std::pmr::unsynchronized_pool_resource segment_pool{};
+  UnsynchronizedPoolResource segment_pool{};
   context::SwitchState main_switch_state{}; ///< SwitchState of the OS thread's native stack
   FiberSegment* current_segment = nullptr;  ///< nullptr on the native stack
   HandlerFrame* current_handler = nullptr;  ///< innermost active HandlerFrame

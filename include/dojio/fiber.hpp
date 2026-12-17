@@ -62,6 +62,7 @@
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/generator.hpp>
+#include <dojio/memory_pool.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/result.hpp>
 #include <dojio/ring_engine.hpp>
@@ -358,7 +359,7 @@ private:
   }
 
   // Declared before fibers_ so the pool outlives every BoxPtr<FiberNode> / FiberBody.
-  std::pmr::unsynchronized_pool_resource node_pool_{};
+  UnsynchronizedPoolResource node_pool_{};
   RingEngine& engine_;
   SchedulerOptions options_;
   std::uint64_t prev_stack_size_ = 0;

@@ -46,6 +46,7 @@
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/error.hpp>
+#include <dojio/memory_pool.hpp>
 #include <dojio/operation_id.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/slot_table.hpp>
@@ -368,7 +369,7 @@ private:
   // allocation size follows the concrete Action type). Declared first so it is
   // destroyed last: the BoxPtrs held by pending_ / waiting_hook_ deallocate into
   // it while the engine is torn down.
-  std::pmr::unsynchronized_pool_resource action_pool_;
+  UnsynchronizedPoolResource action_pool_;
   // opcodes the ring exposes, probed once at construction and passed to every
   // Action so compute_inline() stays a pure function of the operation
   OpCapabilities capabilities_{};

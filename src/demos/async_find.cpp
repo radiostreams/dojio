@@ -107,9 +107,9 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
 
   auto engine = dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256}),
                                       "demo_async_find: ring engine");
-  std::pmr::pool_options pool_opts;
+  dojio::PoolOptions pool_opts;
   pool_opts.largest_required_pool_block = 65536;
-  std::pmr::unsynchronized_pool_resource pool(pool_opts, std::pmr::get_default_resource());
+  dojio::UnsynchronizedPoolResource pool(pool_opts, std::pmr::get_default_resource());
   auto* resource = &pool;
 
   const std::string root = args["path"].as<std::string>();
