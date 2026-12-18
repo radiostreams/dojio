@@ -41,6 +41,7 @@
 #include <array>
 #include <cerrno>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -63,6 +64,9 @@ namespace {
 
 Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view path, std::int32_t flags,
                                       std::uint32_t mode) {
+  if (path.find('\0') != std::string_view::npos) {
+    return tl::unexpected(io_error(-EINVAL));
+  }
   const std::string owned_path{path};
   // openat(2) uses mode_t and int flags (C ABI boundary)
   const int fd = ::openat(dirfd.value(), owned_path.c_str(), flags, static_cast<mode_t>(mode));
@@ -73,6 +77,9 @@ Result<OpenAtResult> open_at_internal(FileDescriptor dirfd, std::string_view pat
 }
 
 Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, std::uint32_t mode) {
+  if (path.find('\0') != std::string_view::npos) {
+    return tl::unexpected(io_error(-EINVAL));
+  }
   const std::string owned_path{path};
   const std::int32_t res = mkdirat_fd(dirfd, owned_path.c_str(), mode);
   if (res < 0) {
@@ -82,6 +89,9 @@ Result<void> mkdir_at_internal(FileDescriptor dirfd, std::string_view path, std:
 }
 
 Result<void> unlink_at_internal(FileDescriptor dirfd, std::string path, std::uint32_t flags) {
+  if (path.find('\0') != std::string::npos) {
+    return tl::unexpected(io_error(-EINVAL));
+  }
   const std::int32_t res = unlinkat_fd(dirfd, path.c_str(), flags);
   if (res < 0) {
     return tl::unexpected(io_error(res));
@@ -102,6 +112,9 @@ Result<std::uint64_t> read_internal(FileDescriptor fd, MutableBufferView buffer)
 }
 
 Result<std::uint64_t> pread_internal(FileDescriptor fd, MutableBufferView buffer, std::uint64_t offset) {
+  if (offset > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) {
+    return tl::unexpected(io_error(-EINVAL));
+  }
   const ::ssize_t res =
       ::pread(fd.value(), buffer.data, static_cast<std::size_t>(buffer.size), static_cast<off_t>(offset));
   if (res < 0) {
@@ -119,6 +132,9 @@ Result<std::uint64_t> write_internal(FileDescriptor fd, ConstBufferView buffer) 
 }
 
 Result<std::uint64_t> pwrite_internal(FileDescriptor fd, ConstBufferView buffer, std::uint64_t offset) {
+  if (offset > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) {
+    return tl::unexpected(io_error(-EINVAL));
+  }
   const ::ssize_t res =
       ::pwrite(fd.value(), buffer.data, static_cast<std::size_t>(buffer.size), static_cast<off_t>(offset));
   if (res < 0) {
@@ -176,17 +192,22 @@ Result<ListenResult> listen_internal(FileDescriptor fd, std::int32_t backlog) {
 }
 
 Result<AcceptResult> accept_internal(FileDescriptor fd, std::int32_t flags) {
+  sockaddr_storage peer_addr{};
+  socklen_t peer_len = sizeof(peer_addr);
 #if defined(__linux__)
   // accept4(2) applies the SOCK_NONBLOCK / SOCK_CLOEXEC flags atomically
-  const int res = ::accept4(fd.value(), nullptr, nullptr, static_cast<int>(flags));
+  const int res = ::accept4(fd.value(), reinterpret_cast<sockaddr*>(&peer_addr), &peer_len, static_cast<int>(flags));
 #else
-  static_cast<void>(flags);
-  const int res = ::accept(fd.value(), nullptr, nullptr);
+  if (flags != 0) {
+    return tl::unexpected(io_error(-EINVAL));
+  }
+  const int res = ::accept(fd.value(), reinterpret_cast<sockaddr*>(&peer_addr), &peer_len);
 #endif
   if (res < 0) {
     return tl::unexpected(io_error(-errno));
   }
-  return AcceptResult{FileDescriptor{res}};
+  return AcceptResult{FileDescriptor{res},
+                      try_sockaddr_to_ip_endpoint(&peer_addr, static_cast<std::uint32_t>(peer_len))};
 }
 
 namespace {
@@ -285,6 +306,9 @@ Result<RecvFromInternalResult> recv_from_internal(FileDescriptor fd, MutableBuff
 #if defined(__linux__)
 
 Result<DirHandle> opendir_internal(FileDescriptor parent, std::pmr::string path) {
+  if (path.find('\0') != std::pmr::string::npos) {
+    return tl::unexpected(io_error(-EINVAL));
+  }
   const int fd = ::openat(parent.value(), path.c_str(), open_directory_flags(), 0);
   if (fd < 0) {
     return tl::unexpected(io_error(-errno));
@@ -300,6 +324,7 @@ Result<DirHandle> opendir_internal(FileDescriptor parent, std::pmr::string path)
 /// bulk cannot loop forever.
 Result<ReaddirEntry> readdir_internal(DirHandle& handle, ReaddirOptions options, std::pmr::memory_resource* resource) {
   enforce_precondition(options.bulk_size > 0);
+  enforce_precondition(resource != nullptr);
   for (;;) {
     while (handle.has_pending_entries()) {
       DirEntryOpt entry = handle.parse_next_pending();

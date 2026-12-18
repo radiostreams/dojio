@@ -33,6 +33,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <system_error>
 #include <variant>
@@ -40,12 +41,13 @@
 namespace dojio {
 
 std::string IoError::message() const {
+  if (value == std::numeric_limits<std::int32_t>::min()) {
+    return "Unknown error";
+  }
   // std::error_code gives the same textual description as strerror(3), without
   // relying on a shared static buffer
   return std::error_code(-value, std::generic_category()).message();
 }
-
-namespace detail {
 
 std::string describe(const ErrorCode& error) {
   if (const auto* io_error = std::get_if<IoError>(&error)) {
@@ -53,6 +55,8 @@ std::string describe(const ErrorCode& error) {
   }
   return "operation cancelled";
 }
+
+namespace detail {
 
 void fail(std::string_view message, std::string_view detail) {
   fmt::print(stderr, "{}: {}\n", message, detail);

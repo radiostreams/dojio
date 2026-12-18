@@ -41,12 +41,10 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include <tl/expected.hpp>
 
 #include <dojio/action.hpp>
-#include <dojio/buffer.hpp>
 #include <dojio/contracts.hpp>
 #include <dojio/dojio_memory.hpp>
 #include <dojio/error.hpp>
@@ -133,14 +131,6 @@ struct DirHandleImpl;
 /// @param resource memory resource the buffer is allocated from
 /// @return bytes held by the bulk (0 at end of directory), or negated errno
 std::int32_t fetch_dir_bulk(DirHandle& handle, std::uint64_t entries, std::pmr::memory_resource* resource);
-
-/// getdents64(2) wrapper, implemented in the library (src/dojio/dir.cpp). Returns
-/// the number of bytes read (positive), 0 at end of directory, or a negated errno.
-/// @param fd directory descriptor
-/// @param buffer destination buffer
-/// @param size capacity of the buffer in bytes
-/// @return bytes read (0 at end of directory), or negated errno
-std::int32_t getdents64_fd(FileDescriptor fd, std::byte* buffer, std::uint64_t size);
 
 /// open(2) flags used by opendir (O_RDONLY | O_DIRECTORY | O_CLOEXEC), implemented in
 /// the library so the POSIX <fcntl.h> constants stay out of the public header.
@@ -432,6 +422,13 @@ public:
     }
     op_.handle.set_cursor(cursor);
 
+    if (op_.handle.has_pending_entries()) {
+      // A malformed dirent record stalled parsing before reaching filled(): report EIO
+      // instead of resubmitting the exact same bulk in an infinite loop.
+      static_cast<void>(callback_(engine, ReadDirOp::result(tl::unexpected(IoError{-EIO}))));
+      return;
+    }
+
     if (op_.handle.filled() == 0) {
       // end of directory: report it once and terminate
       ReaddirEntry value{DirEntryOpt(std::nullopt), op_.handle};
@@ -477,6 +474,7 @@ inline OpenDirOp opendir(FileDescriptor parent, std::pmr::string path) {
 /// @return the ReadDirOp ready to submit
 inline ReadDirOp readdir(DirHandle handle, ReaddirOptions options, std::pmr::memory_resource* resource) {
   enforce_precondition(options.bulk_size > 0);
+  enforce_precondition(resource != nullptr);
   ReadDirOp op;
   op.handle = std::move(handle);
   op.options = options;
@@ -636,7 +634,8 @@ OperationId readdir_recursive(RingEngine& engine, std::variant<DirHandle, Recurs
   static_assert(
       std::is_invocable_r_v<OperationAction, Callback&, RingEngine&, Result<DirRecursiveEntryOpt>, RecursiveDirHandle&>,
       "readdir_recursive callback must return OperationAction as "
-      "callback(RingEngine&, Result<DirEntryOpt>, RecursiveDirHandle&)");
+      "callback(RingEngine&, Result<DirRecursiveEntryOpt>, RecursiveDirHandle&)");
+  enforce_precondition(resource != nullptr);
 
   // type-erase the callback so the walk implementation can live in the library
   std::pmr::polymorphic_allocator<detail::RecursiveCallbackModel<Callback>> allocator{resource};

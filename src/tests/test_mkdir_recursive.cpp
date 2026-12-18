@@ -336,3 +336,34 @@ TEST_CASE("mkdir_recursive allocates its internal state from the provided resour
   CHECK(resource.allocations > 0);
   std::filesystem::remove_all(base);
 }
+
+TEST_CASE("mkdir_recursive collapses consecutive slashes and rejects embedded NUL") {
+  auto ring_engine_result = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64});
+  REQUIRE(ring_engine_result.has_value());
+  auto engine = std::move(ring_engine_result).value();
+  const std::string base = make_tmp_path("slashes");
+  REQUIRE(::mkdir(base.c_str(), 0755) == 0);
+
+  bool ok = false;
+  dojio::mkdir_recursive(*engine, base + "//a///b//c/", 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
+    REQUIRE(r.has_value());
+    ok = true;
+  });
+  engine->process(dojio::RingEngine::ProcessMode::Batch);
+  CHECK(ok);
+  CHECK(is_dir(base + "/a/b/c"));
+
+  std::string nul_path = base + "/bad";
+  nul_path.push_back('\0');
+  nul_path += "tail";
+  bool rejected = false;
+  dojio::mkdir_recursive(*engine, nul_path, 0755, [&](dojio::RingEngine&, dojio::Result<void> r) {
+    CHECK_FALSE(r.has_value());
+    REQUIRE(std::holds_alternative<dojio::IoError>(r.error()));
+    CHECK(std::get<dojio::IoError>(r.error()).value == -EINVAL);
+    rejected = true;
+  });
+  CHECK(rejected);
+
+  std::filesystem::remove_all(base);
+}

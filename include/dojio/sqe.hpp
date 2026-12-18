@@ -108,11 +108,15 @@ struct OpCapabilities {
 
   /// True when the running kernel exposes the opcode backing the given offset.
   /// @param offset one of the static constexpr bit offsets (bind_listen, ftruncate, ...)
-  /// @return true if the corresponding io_uring opcode is supported by the running kernel
-  [[nodiscard]] bool has(std::uint8_t offset) const noexcept { return supported[offset]; }
-  /// Marks the opcode backing the given offset as exposed.
+  /// @return true if offset < count and the corresponding io_uring opcode is supported
+  [[nodiscard]] bool has(std::uint8_t offset) const noexcept { return offset < count && supported[offset]; }
+  /// Marks the opcode backing the given offset as exposed. Out-of-range offsets are ignored.
   /// @param offset one of the static constexpr bit offsets (bind_listen, ftruncate, ...)
-  void set(std::uint8_t offset) noexcept { supported[offset] = true; }
+  void set(std::uint8_t offset) noexcept {
+    if (offset < count) {
+      supported[offset] = true;
+    }
+  }
 };
 
 /// AT_FDCWD (stable kernel uapi value).

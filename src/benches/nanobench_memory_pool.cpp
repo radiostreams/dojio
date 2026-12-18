@@ -1,6 +1,5 @@
 #include <nanobench.h>
 
-#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -27,7 +26,7 @@ int main() {
     ankerl::nanobench::doNotOptimizeAway(pool.capacity());
   });
 
-  bench.run("borrow 256 buffers", [&] {
+  {
     auto pool_result = dojio::RegisteredMemoryPool::create(engine->ring(), 4096, 256);
     if (!pool_result.has_value()) {
       throw std::runtime_error(pool_result.error().message);
@@ -35,26 +34,31 @@ int main() {
     auto& pool = *pool_result;
     std::vector<dojio::RegisteredBuffer> bufs;
     bufs.reserve(256);
-    for (std::int32_t i = 0; i < 256; ++i) {
-      bufs.push_back(pool.borrow().value());
-    }
-    ankerl::nanobench::doNotOptimizeAway(pool.active_count());
-  });
+    bench.run("borrow 256 buffers", [&] {
+      for (std::int32_t i = 0; i < 256; ++i) {
+        bufs.push_back(pool.borrow().value());
+      }
+      ankerl::nanobench::doNotOptimizeAway(pool.active_count());
+      bufs.clear();
+    });
+  }
 
-  bench.run("borrow + return 1 buffer x1000", [&] {
+  {
     auto pool_result = dojio::RegisteredMemoryPool::create(engine->ring(), 4096, 8);
     if (!pool_result.has_value()) {
       throw std::runtime_error(pool_result.error().message);
     }
     auto& pool = *pool_result;
-    for (std::int32_t i = 0; i < 1000; ++i) {
-      dojio::RegisteredBuffer buf = pool.borrow().value();
-      ankerl::nanobench::doNotOptimizeAway(buf.data());
-    }
-    ankerl::nanobench::doNotOptimizeAway(pool.active_count());
-  });
+    bench.run("borrow + return 1 buffer x1000", [&] {
+      for (std::int32_t i = 0; i < 1000; ++i) {
+        dojio::RegisteredBuffer buf = pool.borrow().value();
+        ankerl::nanobench::doNotOptimizeAway(buf.data());
+      }
+      ankerl::nanobench::doNotOptimizeAway(pool.active_count());
+    });
+  }
 
-  bench.run("borrow + return 1 buffer, 409/410 held x1000", [&] {
+  {
     auto pool_result = dojio::RegisteredMemoryPool::create(engine->ring(), 4096, 410);
     if (!pool_result.has_value()) {
       throw std::runtime_error(pool_result.error().message);
@@ -65,28 +69,33 @@ int main() {
     for (std::int32_t i = 0; i < 409; ++i) {
       held.push_back(pool.borrow().value());
     }
-    for (std::int32_t i = 0; i < 1000; ++i) {
-      dojio::RegisteredBuffer buf = pool.borrow().value();
-      ankerl::nanobench::doNotOptimizeAway(buf.data());
-    }
-    ankerl::nanobench::doNotOptimizeAway(pool.active_count());
-  });
+    bench.run("borrow + return 1 buffer, 409/410 held x1000", [&] {
+      for (std::int32_t i = 0; i < 1000; ++i) {
+        dojio::RegisteredBuffer buf = pool.borrow().value();
+        ankerl::nanobench::doNotOptimizeAway(buf.data());
+      }
+      ankerl::nanobench::doNotOptimizeAway(pool.active_count());
+    });
+  }
 
-  bench.run("borrow + return 8 buffers x1000", [&] {
+  {
     auto pool_result = dojio::RegisteredMemoryPool::create(engine->ring(), 4096, 8);
     if (!pool_result.has_value()) {
       throw std::runtime_error(pool_result.error().message);
     }
     auto& pool = *pool_result;
-    for (std::int32_t i = 0; i < 1000; ++i) {
-      std::vector<dojio::RegisteredBuffer> bufs;
-      bufs.reserve(8);
-      for (std::int32_t j = 0; j < 8; ++j) {
-        bufs.push_back(pool.borrow().value());
+    std::vector<dojio::RegisteredBuffer> bufs;
+    bufs.reserve(8);
+    bench.run("borrow + return 8 buffers x1000", [&] {
+      for (std::int32_t i = 0; i < 1000; ++i) {
+        for (std::int32_t j = 0; j < 8; ++j) {
+          bufs.push_back(pool.borrow().value());
+        }
+        ankerl::nanobench::doNotOptimizeAway(pool.active_count());
+        bufs.clear();
       }
-      ankerl::nanobench::doNotOptimizeAway(pool.active_count());
-    }
-  });
+    });
+  }
 
   return 0;
 }

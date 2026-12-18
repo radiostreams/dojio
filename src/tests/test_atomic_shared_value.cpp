@@ -322,3 +322,31 @@ TEST_CASE("readers and writers can access the same value concurrently") {
   std::lock_guard<std::mutex> lock{counter.mutex};
   CHECK(counter.value == k_writers * k_iterations);
 }
+
+TEST_CASE("AtomicSharedValue self-referential copy and move assignment stay memory safe") {
+  struct Node {
+    std::int32_t id = 0;
+    dojio::AtomicSharedValue<Node> next;
+  };
+  CountingResource resource;
+
+  auto head = dojio::AtomicSharedValue<Node>::make_with_allocator(&resource);
+  head->id = 1;
+  head->next = dojio::AtomicSharedValue<Node>::make_with_allocator(&resource);
+  head->next->id = 2;
+  head->next->next = dojio::AtomicSharedValue<Node>::make_with_allocator(&resource);
+  head->next->next->id = 3;
+
+  head = head->next;
+  REQUIRE(static_cast<bool>(head));
+  CHECK(head->id == 2);
+  CHECK(resource.deallocations == 1);
+
+  head = std::move(head->next);
+  REQUIRE(static_cast<bool>(head));
+  CHECK(head->id == 3);
+  CHECK(resource.deallocations == 2);
+
+  head = dojio::AtomicSharedValue<Node>{};
+  CHECK(resource.deallocations == 3);
+}

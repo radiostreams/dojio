@@ -32,6 +32,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -41,7 +42,7 @@
 #include <tl/expected.hpp>
 
 #include <dojio/buffer.hpp>
-#include <dojio/error.hpp>
+#include <dojio/contracts.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/result.hpp>
 #include <dojio/socket.hpp>
@@ -110,9 +111,11 @@ struct ListenResult {
   std::int32_t backlog = 0;
 };
 
-/// Result value of an AcceptOp: the descriptor of the accepted connection.
+/// Result value of an AcceptOp: the descriptor of the accepted connection and, for IPv4
+/// and IPv6 sockets, the peer endpoint captured by accept(2)/accept4(2).
 struct AcceptResult {
   FileDescriptor fd;
+  std::optional<IpEndpoint> peer{};
 };
 
 /// Result value of a SendOp: the submitted buffer, returned for reuse, and the number of
@@ -295,11 +298,11 @@ template <class Buffer> struct ReadOp {
 };
 
 /// Constructs a ReadOp operation (read at the current file position).
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd file descriptor to read from
 /// @param buffer destination buffer
 /// @return the ReadOp ready to submit
-template <BufferLike Buffer> ReadOp<Buffer> read(FileDescriptor fd, Buffer buffer) {
+template <MutableBufferLike Buffer> ReadOp<Buffer> read(FileDescriptor fd, Buffer buffer) {
   return ReadOp<Buffer>{fd, std::move(buffer)};
 }
 
@@ -314,12 +317,14 @@ template <class Buffer> struct PreadOp {
 };
 
 /// Constructs a PreadOp operation (read at an explicit offset).
-/// @tparam Buffer a BufferLike container
+/// Precondition: offset != ~std::uint64_t{0} (io_uring reserves -1 for current file position).
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd file descriptor to read from
 /// @param offset absolute file offset to read from
 /// @param buffer destination buffer
 /// @return the PreadOp ready to submit
-template <BufferLike Buffer> PreadOp<Buffer> pread(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
+template <MutableBufferLike Buffer> PreadOp<Buffer> pread(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
+  enforce_precondition(offset != ~static_cast<std::uint64_t>(0));
   return PreadOp<Buffer>{fd, offset, std::move(buffer)};
 }
 
@@ -352,12 +357,14 @@ template <class Buffer> struct PwriteOp {
 };
 
 /// Constructs a PwriteOp operation (write at an explicit offset).
+/// Precondition: offset != ~std::uint64_t{0} (io_uring reserves -1 for current file position).
 /// @tparam Buffer a BufferLike container
 /// @param fd file descriptor to write to
 /// @param offset absolute file offset to write to
 /// @param buffer bytes to write
 /// @return the PwriteOp ready to submit
 template <BufferLike Buffer> PwriteOp<Buffer> pwrite(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
+  enforce_precondition(offset != ~static_cast<std::uint64_t>(0));
   return PwriteOp<Buffer>{fd, offset, std::move(buffer)};
 }
 
@@ -489,12 +496,12 @@ template <class Buffer> struct RecvOp {
 };
 
 /// Constructs a RecvOp operation (recv(2) semantics on a connected socket).
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd connected socket
 /// @param buffer destination buffer
 /// @param flags recv(2) flags
 /// @return the RecvOp ready to submit
-template <BufferLike Buffer> RecvOp<Buffer> recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <MutableBufferLike Buffer> RecvOp<Buffer> recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return RecvOp<Buffer>{fd, flags, std::move(buffer)};
 }
 
@@ -568,12 +575,13 @@ template <class Buffer> struct RecvFromOp {
 };
 
 /// Constructs a RecvFromOp operation (recvmsg(2) semantics on an unconnected socket).
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param fd datagram socket
 /// @param buffer destination buffer
 /// @param flags recvmsg(2) flags
 /// @return the RecvFromOp ready to submit
-template <BufferLike Buffer> RecvFromOp<Buffer> recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <MutableBufferLike Buffer>
+RecvFromOp<Buffer> recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   return RecvFromOp<Buffer>{fd, flags, std::move(buffer), MsgScratch{}};
 }
 
@@ -582,7 +590,6 @@ template <class Buffer> struct SendToOp {
   FileDescriptor fd;
   std::int32_t flags = 0;
   Buffer buffer;
-  IpEndpoint peer{};
   MsgScratch msg{}; // msghdr + iovec + sockaddr_storage scratch, the sockaddr filled by send_to
   using result_value = SendToResult<Buffer>;
   using result = tl::expected<result_value, ErrorCode>;
@@ -611,7 +618,6 @@ SendToOp<Buffer> send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, std:
   op.fd = fd;
   op.flags = flags;
   op.buffer = std::move(buffer);
-  op.peer = peer;
   detail::fill_sockaddr(op.msg, peer);
   return op;
 }
@@ -645,7 +651,6 @@ inline FsyncOp fsync(FileDescriptor fd, bool use_datasync = false) { return Fsyn
 /// so no C socket type appears in the public API.
 struct BindOp {
   FileDescriptor fd;
-  std::variant<Ipv4Endpoint, Ipv6Endpoint> endpoint;
   StaticBuffer<k_sockaddr_storage_size> addr{}; // sockaddr_in / sockaddr_in6 storage, filled by the factory
   std::uint32_t addr_len = 0;                   // filled by the factory
   using result_value = BindResult;
@@ -672,7 +677,6 @@ BindOp bind(FileDescriptor fd, Ipv6Endpoint endpoint);
 /// so no C socket type appears in the public API.
 struct ConnectOp {
   FileDescriptor fd;
-  std::variant<Ipv4Endpoint, Ipv6Endpoint> endpoint;
   StaticBuffer<k_sockaddr_storage_size> addr{}; // sockaddr_in / sockaddr_in6 storage, filled by the factory
   std::uint32_t addr_len = 0;                   // filled by the factory
   using result_value = ConnectResult;
@@ -701,9 +705,11 @@ struct TimeoutOp {
 };
 
 /// Constructs a TimeoutOp operation firing after the given duration.
+/// Precondition: duration >= 0.
 /// @param duration the timeout to arm
 /// @return the TimeoutOp ready to submit
 inline TimeoutOp timeout(std::chrono::nanoseconds duration) {
+  enforce_precondition(duration >= std::chrono::nanoseconds{0});
   TimeoutOp op{};
   const std::int64_t ns = duration.count();
   op.ts.sec = ns / 1000000000LL;
@@ -745,12 +751,6 @@ concept OperationType =
       typename std::remove_cvref_t<Op>::result;
     } && std::is_same_v<typename std::remove_cvref_t<Op>::result,
                         tl::expected<typename std::remove_cvref_t<Op>::result_value, ErrorCode>>;
-
-/// True for the operations that have no io_uring opcode and are therefore executed
-/// synchronously by the RingEngine when the current batch is processed. An operation
-/// opts in by declaring a `static constexpr bool is_inline = true` tag member.
-template <typename Op>
-concept InlineOperation = std::decay_t<Op>::is_inline;
 
 /// Return value of a multi-produce operation callback.
 ///

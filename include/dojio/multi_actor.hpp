@@ -33,7 +33,6 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
-#include <memory_resource>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -78,9 +77,15 @@
 // consumer back-pressures the team rather than losing results. Closing the reply mailbox
 // is the only way to drop a result (the caller then no longer waits for it), and a
 // shutdown-time Cancelled reply is published best effort so teardown never blocks on a
-// full reply mailbox. If the actor is closed or destroyed before an item is processed,
-// its processor is not invoked and the reply is Cancelled. A processor already running
-// when destruction starts is allowed to finish, but its reply is replaced by Cancelled.
+// full reply mailbox. Calling close() closes the incoming mailbox and lets accepted work
+// finish normally; destroying the actor cancels unprocessed work (its processor is not
+// invoked and its reply is Cancelled). A processor already running when destruction starts
+// is allowed to finish, and its reply is replaced by Cancelled.
+//
+// Preconditions: the processor must not throw exceptions (an uncaught exception on a
+// worker thread terminates the process), and any bounded MultiMailBox reply mailbox must
+// be drained or closed before destroying the MultiActor so an in-flight worker does not
+// block on publishing its final reply.
 //
 // Lifetime: destroying the actor joins every worker, so it can block while a processor
 // is running and must not be done on the RingEngine thread. Reply mailbox state lives in
@@ -97,7 +102,7 @@ namespace dojio {
 /// @return std::thread::hardware_concurrency(), or 1 when it reports 0
 [[nodiscard]] inline std::uint32_t multi_actor_default_max_threads() noexcept {
   const std::uint32_t detected = static_cast<std::uint32_t>(std::thread::hardware_concurrency());
-  return detected == 0U ? std::uint32_t{1} : static_cast<std::uint32_t>(detected);
+  return detected == 0U ? std::uint32_t{1} : detected;
 }
 
 /// Options of a MultiActor.
@@ -246,16 +251,13 @@ public:
   /// Cancelled result each. Used when stopping interrupts a worker.
   void drain_cancelled() {
     for (;;) {
-      tl::expected<std::optional<ActorWork<In, Out>>, QueueError> item = receiver.try_dequeue();
+      // Blocks briefly only in the window between stopping.store(true) and receiver.close()
+      // inside teardown(), then wakes immediately when close() signals the condition variable.
+      tl::expected<ActorWork<In, Out>, QueueError> item = receiver.dequeue();
       if (!item.has_value()) {
         return;
       }
-      if (!item->has_value()) {
-        // the mailbox is not closed yet; the destructor closes it next
-        std::this_thread::sleep_for(std::chrono::milliseconds{1});
-        continue;
-      }
-      publish_cancelled(item->value().reply);
+      publish_cancelled(item->reply);
     }
   }
 
@@ -268,8 +270,8 @@ public:
   std::atomic<std::uint32_t> live_workers{0};
   /// Number of finished worker records waiting to be joined and erased.
   std::atomic<std::uint32_t> finished_workers{0};
-  /// Worker id source (decides the retirable tier).
-  std::atomic<std::uint64_t> next_worker_id{0};
+  /// Worker id source (decides the retirable tier); guarded by workers_mutex.
+  std::uint64_t next_worker_id = 0;
   /// Protects the worker registry.
   std::mutex workers_mutex;
   /// The worker records; a finished record is joined and erased.
@@ -279,7 +281,8 @@ public:
 /// Starts a worker while the registry mutex is held.
 template <typename In, typename Out> void spawn_worker_locked(MultiActorState<In, Out>* state) {
   auto worker = std::make_unique<MultiActorWorker>();
-  worker->id = state->next_worker_id.fetch_add(1, std::memory_order_relaxed);
+  worker->id = state->next_worker_id;
+  state->next_worker_id += 1;
   worker->retirable = worker->id >= state->options.nominal_threads;
   MultiActorWorker* self = worker.get();
   // publish the record before starting the thread: if the thread constructor throws,
@@ -305,11 +308,6 @@ template <typename In, typename Out> void reap_finished(MultiActorState<In, Out>
     auto it = state->workers.begin();
     while (it != state->workers.end()) {
       MultiActorWorker* worker = it->get();
-      if (worker != self && worker->finished.load(std::memory_order_acquire) && !worker->thread.joinable()) {
-        it = state->workers.erase(it);
-        state->finished_workers.fetch_sub(1, std::memory_order_acq_rel);
-        continue;
-      }
       if (worker != self && worker->finished.load(std::memory_order_acquire)) {
         if (worker->thread.joinable()) {
           joined.push_back(std::move(worker->thread));
@@ -327,12 +325,14 @@ template <typename In, typename Out> void reap_finished(MultiActorState<In, Out>
 }
 
 /// Creates one worker when the queued demand exceeds the current team size, between
-/// min_threads and max_threads.
-template <typename In, typename Out> void maybe_grow(MultiActorState<In, Out>* state, MultiActorWorker* self) {
+/// min_threads and max_threads. allow_reap is false when called from the RingEngine
+/// thread so enqueue_with_continuation() never blocks on std::thread::join().
+template <typename In, typename Out>
+void maybe_grow(MultiActorState<In, Out>* state, MultiActorWorker* self, bool allow_reap = true) {
   if (state->stopping.load(std::memory_order_acquire)) {
     return;
   }
-  if (state->finished_workers.load(std::memory_order_acquire) > 0) {
+  if (allow_reap && state->finished_workers.load(std::memory_order_acquire) > 0) {
     reap_finished(state, self);
   }
   const std::uint32_t live = state->live_workers.load(std::memory_order_acquire);
@@ -346,10 +346,10 @@ template <typename In, typename Out> void maybe_grow(MultiActorState<In, Out>* s
   if (state->stopping.load(std::memory_order_acquire)) {
     return;
   }
-  if (state->workers.size() >= state->options.max_threads) {
+  if (state->live_workers.load(std::memory_order_acquire) >= state->options.max_threads) {
     return;
   }
-  if (state->receiver.pending_items() <= state->workers.size()) {
+  if (state->receiver.pending_items() <= state->live_workers.load(std::memory_order_acquire)) {
     return;
   }
   try {
@@ -360,11 +360,13 @@ template <typename In, typename Out> void maybe_grow(MultiActorState<In, Out>* s
   }
 }
 
-/// Marks the worker finished (its last access to self).
+/// Marks the worker finished (its last access to self and state).
 template <typename In, typename Out> void finish_worker(MultiActorState<In, Out>* state, MultiActorWorker* self) {
-  self->finished.store(true, std::memory_order_release);
-  state->finished_workers.fetch_add(1, std::memory_order_acq_rel);
+  // Update the aggregate counters before setting self->finished so any reaper observing
+  // finished == true is guaranteed to see finished_workers >= 1 (no underflow).
   static_cast<void>(state->live_workers.fetch_sub(1, std::memory_order_acq_rel));
+  state->finished_workers.fetch_add(1, std::memory_order_acq_rel);
+  self->finished.store(true, std::memory_order_release);
 }
 
 /// The worker loop: consume input, process it, publish the result, request growth.
@@ -408,33 +410,21 @@ template <typename In, typename Out> void worker_main(MultiActorState<In, Out>* 
 /// stopping was set and the incoming mailbox closed.
 template <typename In, typename Out> void join_workers(MultiActorState<In, Out>* state) {
   for (;;) {
-    std::thread thread;
-    bool have_thread = false;
+    std::vector<std::unique_ptr<MultiActorWorker>> to_join;
     {
       std::lock_guard<std::mutex> lock(state->workers_mutex);
       if (state->workers.empty()) {
         return;
       }
-      auto it = state->workers.begin();
-      while (it != state->workers.end()) {
-        if ((*it)->finished.load(std::memory_order_acquire)) {
-          if ((*it)->thread.joinable()) {
-            thread = std::move((*it)->thread);
-            have_thread = true;
-          }
-          state->workers.erase(it);
-          state->finished_workers.fetch_sub(1, std::memory_order_acq_rel);
-          break;
-        }
-        it += 1;
+      to_join.swap(state->workers);
+    }
+    // Keep each MultiActorWorker record alive until its thread has been joined, since
+    // the worker writes self->finished as its final action.
+    for (std::unique_ptr<MultiActorWorker>& worker : to_join) {
+      if (worker->thread.joinable()) {
+        worker->thread.join();
       }
     }
-    if (have_thread) {
-      thread.join();
-      continue;
-    }
-    // no worker reported itself finished yet: the workers drain the cancelled input
-    std::this_thread::sleep_for(std::chrono::milliseconds{1});
   }
 }
 
@@ -507,7 +497,9 @@ public:
   template <typename ReplySender> [[nodiscard]] tl::expected<void, QueueError> enqueue(In value, ReplySender&& reply) {
     tl::expected<void, QueueError> result =
         input_.enqueue(make_work(std::move(value), std::forward<ReplySender>(reply)));
-    request_growth();
+    if (result.has_value()) {
+      request_growth(true);
+    }
     return result;
   }
 
@@ -523,7 +515,9 @@ public:
   [[nodiscard]] tl::expected<bool, QueueError> try_enqueue(In value, ReplySender&& reply) {
     tl::expected<bool, QueueError> result =
         input_.try_enqueue(make_work(std::move(value), std::forward<ReplySender>(reply)));
-    request_growth();
+    if (result.has_value() && *result) {
+      request_growth(true);
+    }
     return result;
   }
 
@@ -546,7 +540,8 @@ public:
     const OperationId id =
         input_.enqueue_with_continuation(engine, make_work(std::move(value), std::forward<ReplySender>(reply)),
                                          std::forward<Continuation>(continuation));
-    request_growth();
+    // Never join retired worker threads on the RingEngine thread.
+    request_growth(false);
     return id;
   }
 
@@ -630,11 +625,11 @@ private:
   }
 
   /// Starts a worker when the queued demand exceeds the team size.
-  void request_growth() {
+  void request_growth(bool allow_reap) {
     if (!state_) {
       return;
     }
-    detail::maybe_grow(&*state_, nullptr);
+    detail::maybe_grow(&*state_, nullptr, allow_reap);
   }
 
   MultiMailBox<detail::ActorWork<In, Out>> input_;

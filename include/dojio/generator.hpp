@@ -224,6 +224,9 @@ public:
       return *this;
     }
 
+    /// Post-increment satisfying std::input_iterator (single-pass, returns void).
+    void operator++(int) { ++(*this); }
+
     friend bool operator==(const iterator& it, std::default_sentinel_t) noexcept {
       return it.state_ == nullptr || it.state_->status != State::Status::Active || !it.state_->current.has_value();
     }

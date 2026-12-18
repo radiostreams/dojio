@@ -29,11 +29,10 @@
 
 #pragma once
 
-#include <cerrno>
 #include <cstdint>
-#include <cstring>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -71,12 +70,17 @@ using ErrorCode = std::variant<IoError, Cancelled>;
 /// on success, an ErrorCode on failure.
 template <typename T> using Result = tl::expected<T, ErrorCode>;
 
-namespace detail {
-
 /// Human readable description of an ErrorCode ("operation cancelled" for Cancelled).
 /// @param error the error code to describe
 /// @return a human readable description of error
 [[nodiscard]] std::string describe(const ErrorCode& error);
+
+namespace detail {
+
+/// Alias forwarding to dojio::describe() kept for internal callers.
+/// @param error the error code to describe
+/// @return a human readable description of error
+[[nodiscard]] inline std::string describe(const ErrorCode& error) { return dojio::describe(error); }
 
 /// Prints "{message}: {detail}" on stderr, then exits with EXIT_FAILURE.
 /// Implemented in the library, which owns the error formatting.
@@ -102,7 +106,9 @@ template <typename T> T result_or_fail(Result<T> result, std::string_view messag
   if (!result.has_value()) {
     detail::fail(message, detail::describe(result.error()));
   }
-  return std::move(result).value();
+  if constexpr (!std::is_void_v<T>) {
+    return std::move(result).value();
+  }
 }
 
 /// Same as above for the fallible creation functions of the library
@@ -118,7 +124,9 @@ template <typename T> T result_or_fail(tl::expected<T, DojioError> result, std::
   if (!result.has_value()) {
     detail::fail(message, result.error().message);
   }
-  return std::move(result).value();
+  if constexpr (!std::is_void_v<T>) {
+    return std::move(result).value();
+  }
 }
 
 } // namespace dojio

@@ -40,7 +40,6 @@
 #include <cstdio> // for stderr
 #include <cxxopts.hpp>
 #include <fmt/format.h>
-#include <memory_resource>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -69,10 +68,19 @@ struct ServerCounters {
   std::int32_t active = 0;
 };
 
-/// One accepted connection. Its `window` chains watch it, so the `closed` flag makes
-/// sure the connection is ended exactly once (and `active` decremented once).
+/// One accepted connection. Its `window` chains watch it, so `closed` makes sure
+/// `active` is decremented once, and `remaining_chains` closes the socket fd once the
+/// last chain exits.
 struct ConnectionState {
+  dojio::FileDescriptor fd{};
+  std::int32_t remaining_chains = 0;
   bool closed = false;
+
+  ~ConnectionState() {
+    if (fd.value() >= 0) {
+      ::close(fd.value());
+    }
+  }
 };
 
 /// Client-side counters shared by the `window` chains of one connection.
@@ -108,9 +116,15 @@ void server_connection_done(dojio::RingEngine& ring, dojio::SharedValue<ServerCo
   }
 }
 
-/// Ends the connection once, whichever of the `window` chains notices the close first.
+/// Ends the connection once, whichever of the `window` chains notices the close first,
+/// and closes the accepted socket once every chain for that connection has finished.
 void connection_closed(dojio::RingEngine& ring, dojio::SharedValue<ServerCounters> counters,
                        dojio::SharedValue<ConnectionState> state, std::int32_t num_clients) {
+  state->remaining_chains -= 1;
+  if (state->remaining_chains == 0 && state->fd.value() >= 0) {
+    ::close(state->fd.value());
+    state->fd = dojio::FileDescriptor{};
+  }
   if (!state->closed) {
     state->closed = true;
     server_connection_done(ring, std::move(counters), num_clients);
@@ -167,6 +181,8 @@ void accept_next(dojio::RingEngine& ring, dojio::FileDescriptor lfd, std::int32_
     counters->active += 1;
     enable_nodelay(res->fd.value());
     dojio::SharedValue<ConnectionState> state = dojio::SharedValue<ConnectionState>::make();
+    state->fd = res->fd;
+    state->remaining_chains = window;
     // `window` independent chains, each owning one recv buffer and one send buffer
     for (std::int32_t i = 0; i < window; ++i) {
       auto recv_buf = dojio::result_or_fail(pool->borrow(), "server: borrow");
@@ -258,16 +274,20 @@ int main(int argc, char** argv) {
 
   const std::int32_t num_clients = args["clients"].as<std::int32_t>();
   const std::int32_t messages = args["messages"].as<std::int32_t>();
-  const std::uint16_t base_port = static_cast<std::uint16_t>(args["port"].as<std::int32_t>());
+  const std::int32_t raw_port = args["port"].as<std::int32_t>();
   const std::int32_t window = args["window"].as<std::int32_t>();
   const std::int32_t batch = args["batch"].as<std::int32_t>();
   const std::uint32_t entries = args["entries"].as<std::uint32_t>();
   const bool ipv6 = args.count("ipv6") != 0;
   const bool sqpoll = args.count("sqpoll") != 0;
-  if (num_clients <= 0 || messages <= 0 || window <= 0 || batch <= 0) {
-    fmt::print(stderr, "clients, messages, window and batch must be positive\n");
+  if (num_clients <= 0 || messages <= 0 || window <= 0 || batch <= 0 || raw_port < 1 || raw_port > 65535 ||
+      entries == 0 || entries > 32768) {
+    fmt::print(
+        stderr,
+        "clients, messages, window and batch must be positive; port must be in [1, 65535]; entries in [1, 32768]\n");
     return 1;
   }
+  const std::uint16_t base_port = static_cast<std::uint16_t>(raw_port);
   const dojio::AddressFamily family = ipv6 ? dojio::AddressFamily::Inet6 : dojio::AddressFamily::Inet;
   const std::uint64_t batch_bytes = static_cast<std::uint64_t>(batch) * k_message_size;
   const dojio::RingEngineOptions engine_opts{.entries = entries, .sqpoll = sqpoll};
@@ -316,6 +336,8 @@ int main(int argc, char** argv) {
     accept_next(*engine, dojio::FileDescriptor{lfd}, num_clients, counters, pool, window, batch);
     engine->process(dojio::RingEngine::ProcessMode::Forever);
     server_cpu.store(thread_cpu_seconds() - cpu_start);
+    // Destroy engine before pool so any still-pending actions return their RegisteredBuffers first.
+    engine.reset();
     ::close(lfd);
   });
 
@@ -348,7 +370,7 @@ int main(int argc, char** argv) {
       engine->process(dojio::RingEngine::ProcessMode::Batch);
 
       dojio::SharedValue<ClientCounters> counters = dojio::SharedValue<ClientCounters>::make();
-      counters->total_batches = (messages + batch - 1) / batch;
+      counters->total_batches = (messages / batch) + ((messages % batch) != 0 ? 1 : 0);
       const std::int32_t start_chains = std::min(window, counters->total_batches);
 
       const auto start = std::chrono::steady_clock::now();
@@ -367,6 +389,8 @@ int main(int argc, char** argv) {
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
       client_msgs[static_cast<std::size_t>(i)] = counters->count;
       client_seconds[static_cast<std::size_t>(i)] = static_cast<double>(elapsed.count()) / 1e9;
+      // Destroy engine before pool so any still-pending actions return their RegisteredBuffers first.
+      engine.reset();
       ::close(fd);
     });
   }

@@ -87,13 +87,13 @@ bool wait_eventfd_for(std::int32_t fd, std::chrono::milliseconds timeout) {
   descriptor.fd = static_cast<int>(fd);
   descriptor.events = POLLIN;
   // one absolute deadline: an EINTR retry must not restart the full budget
-  const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + timeout;
+  const std::chrono::steady_clock::time_point deadline = saturating_deadline(timeout);
   for (;;) {
     const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
     if (now >= deadline) {
       return false;
     }
-    const std::int64_t remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const std::int64_t remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
     const std::int64_t capped = remaining > static_cast<std::int64_t>(std::numeric_limits<int>::max())
                                     ? static_cast<std::int64_t>(std::numeric_limits<int>::max())
                                     : remaining;

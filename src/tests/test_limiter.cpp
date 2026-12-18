@@ -463,3 +463,27 @@ TEST_CASE("the counter never leaves [min, max] under a mixed workload") {
   CHECK(lowest == 0);
   CHECK(highest <= 3);
 }
+
+TEST_CASE("incrementers and decrementers do not steal each other's wakeups") {
+  auto engine = make_engine(256);
+  auto limiter = dojio::create_limiter(0, 1);
+
+  // Fill to max (1), then park an incrementer
+  limiter.increment_and_do(*engine, [](dojio::RingEngine&) {});
+  REQUIRE(limiter.value() == 1);
+
+  std::int32_t inc_woken = 0;
+  std::int32_t dec_woken = 0;
+  limiter.increment_and_do(*engine, [&inc_woken](dojio::RingEngine&) { inc_woken += 1; });
+  limiter.increment_and_do(*engine, [&inc_woken](dojio::RingEngine&) { inc_woken += 1; });
+
+  // Drop to 0 (wakes one incrementer via increment_event), then park a decrementer (on decrement_event)
+  limiter.decrement_and_do(*engine, [](dojio::RingEngine&) {});
+  REQUIRE(limiter.value() == 0);
+  limiter.decrement_and_do(*engine, [&dec_woken](dojio::RingEngine&) { dec_woken += 1; });
+
+  // The incrementer must wake and run (taking counter back to 1), which wakes the decrementer (taking it to 0),
+  // which wakes the second incrementer (taking it to 1)!
+  CHECK(poll_until(*engine, [&] { return inc_woken == 2 && dec_woken == 1; }, std::chrono::milliseconds{1000}));
+  CHECK(limiter.value() == 1);
+}

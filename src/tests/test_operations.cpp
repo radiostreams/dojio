@@ -1,7 +1,12 @@
 #include <doctest/doctest.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -249,4 +254,45 @@ TEST_CASE("Accept embeds its peer-address buffer transparently") {
     ::close(cfd);
     ::close(lfd);
   }
+}
+
+static_assert(dojio::BufferLike<std::string_view>);
+static_assert(!dojio::MutableBufferLike<std::string_view>);
+static_assert(dojio::MutableBufferLike<std::vector<std::byte>>);
+static_assert(dojio::MutableBufferLike<std::vector<std::uint32_t>>);
+
+TEST_CASE("pread/pwrite reject sentinel offset and resize typed element buffers accurately") {
+  const dojio::FileDescriptor dummy_fd{0};
+  const std::uint64_t sentinel = ~std::uint64_t{0};
+  CHECK_THROWS_AS(static_cast<void>(dojio::pread(dummy_fd, sentinel, std::vector<std::byte>(4))), std::logic_error);
+  CHECK_THROWS_AS(static_cast<void>(dojio::pwrite(dummy_fd, sentinel, std::vector<std::byte>(4))), std::logic_error);
+
+  const std::string path = (std::filesystem::temp_directory_path() / "dojio_typed_pread_test").string();
+  const std::int32_t fd = static_cast<std::int32_t>(::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644));
+  REQUIRE(fd >= 0);
+  const std::array<std::uint32_t, 3> payload{0x11223344U, 0x55667788U, 0x99AABBCCU};
+  REQUIRE(::write(fd, payload.data(), payload.size() * sizeof(std::uint32_t)) ==
+          static_cast<ssize_t>(payload.size() * sizeof(std::uint32_t)));
+
+  auto engine_res = dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 64});
+  REQUIRE(engine_res.has_value());
+  auto engine = std::move(engine_res).value();
+
+  std::vector<std::uint32_t> out;
+  std::uint64_t bytes = 0;
+  engine->submit(dojio::pread(dojio::FileDescriptor{fd}, 0, std::vector<std::uint32_t>(8)),
+                 [&](dojio::RingEngine&, dojio::Result<dojio::PreadResult<std::vector<std::uint32_t>>> r) {
+                   REQUIRE(r.has_value());
+                   bytes = r->size;
+                   out = std::move(r->buffer);
+                 });
+  engine->process(dojio::RingEngine::ProcessMode::Batch);
+  CHECK(bytes == 12U);
+  REQUIRE(out.size() == 3U);
+  CHECK(out[0] == payload[0]);
+  CHECK(out[1] == payload[1]);
+  CHECK(out[2] == payload[2]);
+
+  ::close(fd);
+  ::unlink(path.c_str());
 }

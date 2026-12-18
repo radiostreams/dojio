@@ -414,3 +414,37 @@ TEST_CASE("C library callback performing real fiber I/O suspends and resumes ins
     CHECK(ctx.chunks == std::vector<std::string>({"chunk0", "chunk1", "chunk2", "chunk3"}));
   });
 }
+
+TEST_CASE("effio::create_registered_memory_pool creates a pool bound to the scheduler ring") {
+  // Calling outside effio::run violates the precondition.
+  CHECK_THROWS_AS(static_cast<void>(dojio::effio::create_registered_memory_pool(64U, 2U)), std::logic_error);
+
+  const std::string path = (std::filesystem::temp_directory_path() / "dojio_effio_regpool_test").string();
+  run_fiber([&] {
+    auto pool_res = dojio::effio::create_registered_memory_pool(128U, 4U);
+    REQUIRE(pool_res.has_value());
+    dojio::RegisteredMemoryPool& pool = *pool_res;
+
+    auto opened = dojio::effio::open(path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0644U);
+    REQUIRE(opened.has_value());
+    const dojio::FileDescriptor fd = opened->fd;
+
+    auto wbuf = pool.borrow();
+    REQUIRE(wbuf.has_value());
+    wbuf->append("effio-fixed-buf");
+    auto written = dojio::effio::pwrite(fd, 0U, std::move(*wbuf));
+    REQUIRE(written.has_value());
+    CHECK(written->size == 15U);
+
+    auto rbuf = pool.borrow();
+    REQUIRE(rbuf.has_value());
+    auto read_res = dojio::effio::pread(fd, 0U, std::move(*rbuf));
+    REQUIRE(read_res.has_value());
+    CHECK(read_res->size == 15U);
+    CHECK(std::string_view{reinterpret_cast<const char*>(read_res->buffer.data()),
+                           static_cast<std::size_t>(read_res->size)} == "effio-fixed-buf");
+
+    CHECK(dojio::effio::close(fd).has_value());
+  });
+  ::unlink(path.c_str());
+}

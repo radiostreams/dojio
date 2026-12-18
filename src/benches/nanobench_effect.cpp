@@ -72,8 +72,8 @@ int main() {
   ankerl::nanobench::Bench bench{};
   bench.title("dojio effect runtime").unit("op").warmup(2);
 
-  // benchmark 1: raw context switch ping-pong latency (ns per switch)
-  bench.run("raw dojio_jump_context ping-pong", [&] {
+  // benchmark 1: steady-state raw context switch ping-pong latency (stack setup hoisted)
+  {
     ctx::StackPool pool{};
     ctx::SwitchState main_sw{};
     std::uint64_t counter = 0;
@@ -85,18 +85,36 @@ int main() {
     pong.saved = dojio_make_context(pong.stack.usable_top, pong.stack.usable_size, &pong_entry);
     ctx::Transfer t = ctx::switch_context(main_sw, pong.sw, pong.saved, &pong);
     pong.saved = t.from;
-    for (std::uint64_t i = 0; i < 100000; ++i) {
-      t = ctx::switch_context(main_sw, pong.sw, pong.saved, &pong);
-      pong.saved = t.from;
-    }
+
+    bench.run("raw dojio_jump_context ping-pong (100k switches)", [&] {
+      for (std::uint64_t i = 0; i < 100000; ++i) {
+        t = ctx::switch_context(main_sw, pong.sw, pong.saved, &pong);
+        pong.saved = t.from;
+      }
+      ankerl::nanobench::doNotOptimizeAway(counter);
+    });
+
     pong.stop = true;
     static_cast<void>(ctx::switch_context(main_sw, pong.sw, pong.saved, &pong));
     pool.release(std::move(pong.stack));
-    ankerl::nanobench::doNotOptimizeAway(counter);
+  }
+
+  // benchmark 2: steady-state perform(YieldEffect) + resume() round-trips inside one deep handler
+  bench.run("effio::perform + Continuation::resume steady-state (10k ops)", [&] {
+    std::uint64_t sum = 0;
+    dojio::effio::deep::try_with(
+        [&] {
+          for (std::uint64_t i = 0; i < 10000; ++i) {
+            dojio::effio::perform(YieldEffect{});
+            sum += 1;
+          }
+        },
+        dojio::effio::handlers(dojio::effio::on<YieldEffect>([](YieldEffect, auto& k) { std::move(k).resume(); })));
+    ankerl::nanobench::doNotOptimizeAway(sum);
   });
 
-  // benchmark 2: perform(YieldEffect) + resume() round-trip through a deep handler
-  bench.run("effio::perform + Continuation::resume round-trip", [&] {
+  // benchmark 3: full fiber setup + perform + resume + teardown round-trip
+  bench.run("effio::deep::try_with lifecycle + perform (10k fibers)", [&] {
     std::uint64_t sum = 0;
     for (std::uint64_t i = 0; i < 10000; ++i) {
       dojio::effio::deep::try_with(

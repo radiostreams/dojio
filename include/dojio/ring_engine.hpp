@@ -30,14 +30,12 @@
 #pragma once
 
 #include <chrono>
-#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <memory_resource>
 #include <type_traits>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tl/expected.hpp>
@@ -104,7 +102,7 @@ public:
   /// Selects how process() behaves.
   enum class ProcessMode : std::uint8_t {
     Batch,       ///< process every queued operation (ring and inline) until none is left
-    Forever,     ///< Process forever. Do not return until request_stop() is called
+    Forever,     ///< keep processing while operations remain pending until request_stop() or max_tasks is reached
     NonBlocking, ///< submit queued ops and dispatch only already-ready completions without blocking
     WaitOnce,    ///< submit queued ops, wait for at least one completion if any are pending, dispatch and return
   };
@@ -122,6 +120,8 @@ public:
   /// Returns a DojioError (opcode + message) when the underlying io_uring ring
   /// cannot be created (io_uring_setup(2) or ring mmap failure) instead of
   /// throwing.
+  /// Preconditions: 1 <= options.entries <= 32768; when options.sqpoll is true,
+  /// 0 <= options.sqpoll_poll_time <= UINT32_MAX ms.
   /// @param options ring setup options (entries, SQPOLL, poll time)
   /// @return a heap-allocated engine on success, or a DojioError on failure
   static tl::expected<std::unique_ptr<RingEngine>, DojioError> create(RingEngineOptions options = RingEngineOptions{});
@@ -148,7 +148,7 @@ public:
   template <OperationType Op, typename Callback> OperationId submit(Op op, Callback callback) {
     static_assert(std::is_invocable_v<Callback&, RingEngine&, typename std::remove_cvref_t<Op>::result>,
                   "callback must be invocable as callback(RingEngine&, Op::result)");
-    return do_submit(std::move(op), std::move(callback), false);
+    return do_submit(std::move(op), std::move(callback));
   }
 
   /// Arms a timer: the action completes successfully once the duration has elapsed.
@@ -161,7 +161,7 @@ public:
     static_assert(std::is_invocable_v<Callback&, RingEngine&, TimeoutOp::result>,
                   "callback must be invocable as callback(RingEngine&, Result<TimeoutResult>)");
     enforce_precondition(timer.duration() >= Timer::Duration{0});
-    return do_submit(timeout(timer.duration()), std::move(callback), true);
+    return do_submit(timeout(timer.duration()), std::move(callback));
   }
 
   /// Registers a mailbox on the engine: the mailbox drains its items on this engine
@@ -228,7 +228,7 @@ public:
   /// @return the number of callbacks actually dispatched
   std::uint64_t poll(std::uint64_t max_tasks = std::numeric_limits<std::uint64_t>::max());
 
-  /// Interrupts a process(ProcessMode::Forever) loop; checked between batches.
+  /// Interrupts an in-progress process(ProcessMode::Forever) loop; checked between batches.
   void request_stop() { stop_requested_ = true; }
 
   /// Number of operations in the given state. Cancellation counts as a failure.
@@ -269,43 +269,14 @@ public:
 private:
   explicit RingEngine(std::unique_ptr<detail::IoUring> ring, std::uint32_t entries);
 
-  /// Shared submit path: reserves the OperationId, allocates the Action in the action
-  /// pool, registers it in pending_ (before touching the ring, so an SQPOLL kernel
-  /// thread always sees a live action) and enqueues it. Releases the slot if the
-  /// allocation / construction throws.
+  /// Shared submit path: delegates to emplace_action<Action<Op, Callback>>.
   /// @tparam Op the OperationType being submitted
   /// @tparam Callback the completion callback type
   /// @param op the operation to submit
   /// @param callback the completion handler
-  /// @param timer true when the action is a timer (its ETIME completion is success)
   /// @return the OperationId of the submitted operation
-  template <OperationType Op, typename Callback> OperationId do_submit(Op op, Callback callback, bool timer) {
-    using ActionType = Action<Op, Callback>;
-    static_assert(sizeof(ActionType) <= max_size_action,
-                  "Action exceeds max_size_action: shrink the callback / buffer or raise max_size_action");
-    if constexpr (std::is_same_v<std::remove_cvref_t<Op>, PipeOp>) {
-      // the kernel writes the two descriptors into op.fds: it must be large and
-      // aligned enough to hold them
-      enforce_precondition(op.fds.size() * sizeof(FileDescriptor) >= k_pipe_fd_count * sizeof(std::int32_t));
-      enforce_precondition((detail::uring_cast<std::uintptr_t>(op.fds.data()) % alignof(std::int32_t)) == 0);
-    }
-    // reserve the id first so the Action can be constructed with it; release the
-    // slot if the allocation / construction throws
-    const OperationId id = pending_.reserve_id();
-    try {
-      std::pmr::polymorphic_allocator<ActionType> allocator{&action_pool_};
-      auto action = BoxPtr<ActionType>::make_with_allocator(allocator, id, std::move(op), std::move(callback), timer,
-                                                            capabilities_);
-      ActionBase& action_ref = *action;
-      // insert into pending_ before writing to the ring so an SQPOLL kernel thread
-      // observing the SQE immediately always sees a live, stable Action
-      pending_.assign(id, std::move(action));
-      enqueue_action(id, action_ref);
-    } catch (...) {
-      pending_.erase(id);
-      throw;
-    }
-    return id;
+  template <OperationType Op, typename Callback> OperationId do_submit(Op op, Callback callback) {
+    return emplace_action<Action<Op, Callback>>(std::move(op), std::move(callback), capabilities_);
   }
 
   /// Registers a newly submitted action straight onto the kernel SQ ring when
@@ -414,34 +385,40 @@ template <typename Callback>
 OperationId RegisteredMemoryPool::submit_borrow_waiter(RingEngine& engine, std::int32_t event_fd, WaiterGuard guard,
                                                        Callback callback) {
   constexpr std::uint64_t k_eventfd_read_size = 8U;
-  return engine.submit(
-      read(FileDescriptor{event_fd}, StaticBuffer<k_eventfd_read_size>{}),
-      [guard = std::move(guard), callback = std::move(callback)](RingEngine& ring, auto read_result) mutable {
-        if (!read_result.has_value()) {
-          guard.abandon();
-          callback(ring, Result<RegisteredBuffer>{tl::unexpected(read_result.error())});
-          return;
-        }
-        Impl* pool_impl = guard.impl();
-        RegisteredBuffer buffer;
-        if (try_borrow_impl(*pool_impl, buffer)) {
-          guard.finish();
-          callback(ring, Result<RegisteredBuffer>{std::move(buffer)});
-          return;
-        }
-        const ParkResult park = register_waiter_or_borrow(*pool_impl, true, buffer);
-        if (park.status == ParkStatus::Acquired) {
-          guard.disarm();
-          callback(ring, Result<RegisteredBuffer>{std::move(buffer)});
-          return;
-        }
-        if (park.status == ParkStatus::Error) {
-          guard.disarm();
-          callback(ring, Result<RegisteredBuffer>{tl::unexpected(ErrorCode{IoError{-park.error_errno}})});
-          return;
-        }
-        static_cast<void>(submit_borrow_waiter(ring, park.event_fd, std::move(guard), std::move(callback)));
-      });
+  try {
+    return engine.submit(
+        read(FileDescriptor{event_fd}, StaticBuffer<k_eventfd_read_size>{}),
+        [guard = std::move(guard), callback = std::move(callback)](RingEngine& ring, auto read_result) mutable {
+          if (!read_result.has_value()) {
+            guard.abandon();
+            callback(ring, Result<RegisteredBuffer>{tl::unexpected(read_result.error())});
+            return;
+          }
+          Impl* pool_impl = guard.impl();
+          RegisteredBuffer buffer;
+          if (try_borrow_impl(*pool_impl, buffer)) {
+            guard.finish();
+            callback(ring, Result<RegisteredBuffer>{std::move(buffer)});
+            return;
+          }
+          const ParkResult park = register_waiter_or_borrow(*pool_impl, true, buffer);
+          if (park.status == ParkStatus::Acquired) {
+            guard.disarm();
+            callback(ring, Result<RegisteredBuffer>{std::move(buffer)});
+            return;
+          }
+          if (park.status == ParkStatus::Error) {
+            guard.disarm();
+            callback(ring, Result<RegisteredBuffer>{tl::unexpected(ErrorCode{IoError{-park.error_errno}})});
+            return;
+          }
+          static_cast<void>(submit_borrow_waiter(ring, park.event_fd, std::move(guard), std::move(callback)));
+        });
+  } catch (...) {
+    guard.abandon();
+    callback(engine, Result<RegisteredBuffer>{tl::unexpected(ErrorCode{IoError{-ENOMEM}})});
+    return k_invalid_operation_id;
+  }
 }
 
 /// @tparam Callback invocable as callback(RingEngine&, Result<RegisteredBuffer>)

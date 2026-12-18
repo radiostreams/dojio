@@ -29,10 +29,9 @@
 //
 // usage: demo_effio_tcp_hello [options]  (see --help; positional clients/messages/port are accepted)
 
-#include <netinet/in.h>
-#include <netinet/tcp.h>
+#include "demo_common.hpp"
+
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -71,19 +70,6 @@ struct ClientCounters {
   std::int32_t total_batches = 0;
 };
 
-/// CPU time of the calling thread, in seconds.
-double thread_cpu_seconds() {
-  struct timespec ts {};
-  ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
-  return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
-}
-
-/// Disables Nagle: the demo exchanges small messages and wants every send on the wire.
-void enable_nodelay(std::int32_t fd) {
-  const std::int32_t one = 1;
-  ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-}
-
 /// Borrows a pool buffer and pre-fills it with `batch` copies of `message`.
 [[nodiscard]] dojio::RegisteredBuffer make_batch_buffer(dojio::RegisteredMemoryPool& pool, std::int32_t batch,
                                                         std::string_view message, std::string_view context) {
@@ -117,20 +103,13 @@ int main(int argc, char** argv) {
   options.show_positional_help();
 
   cxxopts::ParseResult args;
-  try {
-    args = options.parse(argc, argv);
-  } catch (const cxxopts::exceptions::exception& error) {
-    fmt::print(stderr, "{}: {}\n\n{}", options.program(), error.what(), options.help());
-    return 1;
-  }
-  if (args.count("help") != 0) {
-    fmt::print("{}", options.help());
-    return 0;
+  if (const auto exit_code = dojio::demo::parse_cli_options(options, argc, argv, args); exit_code.has_value()) {
+    return *exit_code;
   }
 
   const std::int32_t num_clients = args["clients"].as<std::int32_t>();
   const std::int32_t messages = args["messages"].as<std::int32_t>();
-  const std::uint16_t base_port = static_cast<std::uint16_t>(args["port"].as<std::int32_t>());
+  const std::int32_t raw_port = args["port"].as<std::int32_t>();
   const std::int32_t window = args["window"].as<std::int32_t>();
   const std::int32_t batch = args["batch"].as<std::int32_t>();
   const std::uint32_t entries = args["entries"].as<std::uint32_t>();
@@ -140,9 +119,17 @@ int main(int argc, char** argv) {
     fmt::print(stderr, "clients, messages, window and batch must be positive\n");
     return 1;
   }
+  if (raw_port <= 0 || raw_port > 65535) {
+    fmt::print(stderr, "port must be in [1, 65535]\n");
+    return 1;
+  }
+  if (entries == 0U || entries > 32768U) {
+    fmt::print(stderr, "entries must be in [1, 32768]\n");
+    return 1;
+  }
+  const std::uint16_t base_port = static_cast<std::uint16_t>(raw_port);
   const dojio::AddressFamily family = ipv6 ? dojio::AddressFamily::Inet6 : dojio::AddressFamily::Inet;
   const std::uint64_t batch_bytes = static_cast<std::uint64_t>(batch) * k_message_size;
-  const dojio::RingEngineOptions engine_opts{.entries = entries, .sqpoll = sqpoll};
   const dojio::effio::SchedulerOptions sched_opts{.ring = {.entries = entries, .sqpoll = sqpoll}};
   const auto bind_ep = [&](dojio::FileDescriptor fd) {
     return ipv6 ? dojio::effio::bind(fd, dojio::Ipv6Endpoint::loopback(base_port))
@@ -159,131 +146,129 @@ int main(int argc, char** argv) {
   std::vector<std::int64_t> client_msgs(static_cast<std::size_t>(num_clients), 0);
   std::vector<double> client_seconds(static_cast<std::size_t>(num_clients), 0.0);
 
-  // single server thread: one RingEngine + one listening socket, accepts all N clients
-  // and echoes batches from `window` worker fibers per connection
+  // single server thread: one effio::run scheduler + one listening socket, accepts all N
+  // clients and echoes batches from `window` worker fibers per connection
   std::thread server([&] {
-    auto engine = dojio::result_or_fail(dojio::RingEngine::create(engine_opts), "server: ring engine");
-    // one pool for the whole server: `window` workers per connection, each owning one
-    // recv buffer and one send buffer of one batch
-    dojio::RegisteredMemoryPool pool = dojio::result_or_fail(
-        dojio::RegisteredMemoryPool::create(engine->ring(), batch_bytes,
-                                            static_cast<std::uint64_t>(2) * static_cast<std::uint64_t>(window) *
-                                                static_cast<std::uint64_t>(num_clients)),
-        "server: memory pool");
-    const std::int32_t lfd =
+    const dojio::demo::OwnedFd lfd{
         dojio::result_or_fail(dojio::create_socket(family, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
                                                    dojio::SocketFlag::CloExec),
                               "server: socket")
-            .value();
+            .value()};
     const std::int32_t one = 1;
-    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    ::setsockopt(lfd.value(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
-    dojio::effio::run(
-        *engine,
-        [&] {
-          dojio::result_or_fail(bind_ep(dojio::FileDescriptor{lfd}), "server: bind");
-          dojio::result_or_fail(dojio::effio::listen(dojio::FileDescriptor{lfd}, 128), "server: listen");
-          ready.fetch_add(1);
+    dojio::result_or_fail(
+        dojio::effio::run(sched_opts,
+                          [&] {
+                            // Pool created inside effio::run: destroyed automatically before the scheduler's
+                            // RingEngine.
+                            dojio::RegisteredMemoryPool pool = dojio::result_or_fail(
+                                dojio::effio::create_registered_memory_pool(
+                                    batch_bytes, static_cast<std::uint64_t>(2) * static_cast<std::uint64_t>(window) *
+                                                     static_cast<std::uint64_t>(num_clients)),
+                                "server: memory pool");
+                            dojio::result_or_fail(bind_ep(dojio::FileDescriptor{lfd.value()}), "server: bind");
+                            dojio::result_or_fail(dojio::effio::listen(dojio::FileDescriptor{lfd.value()}, 128),
+                                                  "server: listen");
+                            ready.fetch_add(1);
 
-          const double cpu_start = thread_cpu_seconds();
-          dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
-            std::int32_t accepted = 0;
-            while (accepted < num_clients) {
-              auto acc = dojio::effio::accept(dojio::FileDescriptor{lfd});
-              if (!acc.has_value()) {
-                continue; // keep waiting for clients
-              }
-              accepted += 1;
-              enable_nodelay(acc->fd.value());
-              // `window` independent worker fibers, each owning one recv buffer and one
-              // pre-filled send buffer
-              for (std::int32_t w = 0; w < window; ++w) {
-                auto recv_buf = dojio::result_or_fail(pool.borrow(), "server: borrow");
-                auto send_buf = make_batch_buffer(pool, batch, k_reply, "server: borrow");
-                sw.fork(
-                    [&, conn_fd = acc->fd, recv_buf = std::move(recv_buf), send_buf = std::move(send_buf)]() mutable {
-                      while (true) {
-                        auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
-                        if (!recvd.has_value() || recvd->size == 0) {
-                          return; // client went away
-                        }
-                        recv_buf = std::move(recvd->buffer);
-                        auto sent = dojio::effio::send(conn_fd, std::move(send_buf));
-                        if (!sent.has_value() || sent->size == 0) {
-                          return;
-                        }
-                        send_buf = std::move(sent->buffer);
-                      }
-                    });
-              }
-            }
-          });
-          server_cpu.store(thread_cpu_seconds() - cpu_start);
-        },
-        sched_opts);
-    ::close(lfd);
+                            const double cpu_start = dojio::demo::thread_cpu_seconds();
+                            dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+                              std::int32_t accepted = 0;
+                              while (accepted < num_clients) {
+                                auto acc = dojio::effio::accept(dojio::FileDescriptor{lfd.value()});
+                                if (!acc.has_value()) {
+                                  continue; // keep waiting for clients
+                                }
+                                accepted += 1;
+                                dojio::demo::enable_tcp_nodelay(acc->fd.value());
+                                auto conn_owner = dojio::SharedValue<dojio::demo::OwnedFd>::make(acc->fd.value());
+                                // `window` independent worker fibers, each owning one recv buffer and one
+                                // pre-filled send buffer
+                                for (std::int32_t w = 0; w < window; ++w) {
+                                  auto recv_buf = dojio::result_or_fail(pool.borrow(), "server: borrow");
+                                  auto send_buf = make_batch_buffer(pool, batch, k_reply, "server: borrow");
+                                  sw.fork([&, conn_owner, conn_fd = acc->fd, recv_buf = std::move(recv_buf),
+                                           send_buf = std::move(send_buf)]() mutable {
+                                    static_cast<void>(conn_owner);
+                                    while (true) {
+                                      auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
+                                      if (!recvd.has_value() || recvd->size == 0) {
+                                        return; // client went away
+                                      }
+                                      recv_buf = std::move(recvd->buffer);
+                                      auto sent = dojio::effio::send(conn_fd, std::move(send_buf));
+                                      if (!sent.has_value() || sent->size == 0) {
+                                        return;
+                                      }
+                                      send_buf = std::move(sent->buffer);
+                                    }
+                                  });
+                                }
+                              }
+                            });
+                            server_cpu.store(dojio::demo::thread_cpu_seconds() - cpu_start);
+                          }),
+        "server: effio run");
   });
 
-  // N client threads: one RingEngine + one connection each, all to the same server port
+  // N client threads: one effio::run scheduler + one connection each, all to the same server port
   for (std::int32_t i = 0; i < num_clients; ++i) {
     clients.emplace_back([&, i] {
       while (ready.load() < 1) {
         std::this_thread::yield();
       }
-      auto engine =
-          dojio::result_or_fail(dojio::RingEngine::create(engine_opts), fmt::format("client {}: ring engine", i));
-      // `window` workers, each owning one send buffer and one recv buffer
-      dojio::RegisteredMemoryPool pool = dojio::result_or_fail(
-          dojio::RegisteredMemoryPool::create(engine->ring(), batch_bytes,
-                                              static_cast<std::uint64_t>(2) * static_cast<std::uint64_t>(window)),
-          fmt::format("client {}", i));
-      const std::int32_t fd =
-          dojio::result_or_fail(dojio::create_socket(family, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp),
+      const dojio::demo::OwnedFd fd{
+          dojio::result_or_fail(dojio::create_socket(family, dojio::SocketType::Stream, dojio::SocketProtocol::Tcp,
+                                                     dojio::SocketFlag::CloExec),
                                 fmt::format("client {}: socket", i))
-              .value();
-      enable_nodelay(fd);
+              .value()};
+      dojio::demo::enable_tcp_nodelay(fd.value());
 
       ClientCounters counters;
-      counters.total_batches = (messages + batch - 1) / batch;
+      counters.total_batches = 1 + (messages - 1) / batch;
 
       const auto start = std::chrono::steady_clock::now();
-      dojio::effio::run(
-          *engine,
-          [&] {
-            dojio::result_or_fail(connect_ep(dojio::FileDescriptor{fd}), "client: connect");
-            dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
-              const std::int32_t start_chains = std::min(window, counters.total_batches);
-              for (std::int32_t c = 0; c < start_chains; ++c) {
-                const std::string borrow_context = fmt::format("client {}: borrow", i);
-                auto send_buf = make_batch_buffer(pool, batch, k_request, borrow_context);
-                auto recv_buf = dojio::result_or_fail(pool.borrow(), borrow_context);
-                sw.fork([&, conn_fd = dojio::FileDescriptor{fd}, send_buf = std::move(send_buf),
-                         recv_buf = std::move(recv_buf)]() mutable {
-                  while (counters.sent < counters.total_batches && counters.count < messages) {
-                    counters.sent += 1;
-                    auto sent = dojio::effio::send(conn_fd, std::move(send_buf));
-                    if (!sent.has_value() || sent->size == 0) {
-                      return;
-                    }
-                    send_buf = std::move(sent->buffer);
-                    auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
-                    if (!recvd.has_value() || recvd->size == 0) {
-                      return;
-                    }
-                    recv_buf = std::move(recvd->buffer);
-                    // the last batch may be partial: never count more than `messages`
-                    counters.count += std::min(batch, messages - counters.count);
-                  }
-                });
-              }
-            });
-          },
-          sched_opts);
+      dojio::result_or_fail(
+          dojio::effio::run(sched_opts,
+                            [&] {
+                              dojio::RegisteredMemoryPool pool = dojio::result_or_fail(
+                                  dojio::effio::create_registered_memory_pool(
+                                      batch_bytes, static_cast<std::uint64_t>(2) * static_cast<std::uint64_t>(window)),
+                                  fmt::format("client {}", i));
+                              dojio::result_or_fail(connect_ep(dojio::FileDescriptor{fd.value()}), "client: connect");
+                              dojio::effio::Switch::run([&](dojio::effio::Switch& sw) {
+                                const std::int32_t start_chains = std::min(window, counters.total_batches);
+                                for (std::int32_t c = 0; c < start_chains; ++c) {
+                                  const std::string borrow_context = fmt::format("client {}: borrow", i);
+                                  auto send_buf = make_batch_buffer(pool, batch, k_request, borrow_context);
+                                  auto recv_buf = dojio::result_or_fail(pool.borrow(), borrow_context);
+                                  sw.fork([&, conn_fd = dojio::FileDescriptor{fd.value()},
+                                           send_buf = std::move(send_buf), recv_buf = std::move(recv_buf)]() mutable {
+                                    while (counters.sent < counters.total_batches && counters.count < messages) {
+                                      counters.sent += 1;
+                                      auto sent = dojio::effio::send(conn_fd, std::move(send_buf));
+                                      if (!sent.has_value() || sent->size == 0) {
+                                        return;
+                                      }
+                                      send_buf = std::move(sent->buffer);
+                                      auto recvd = dojio::effio::recv(conn_fd, std::move(recv_buf), MSG_WAITALL);
+                                      if (!recvd.has_value() || recvd->size == 0) {
+                                        return;
+                                      }
+                                      recv_buf = std::move(recvd->buffer);
+                                      // the last batch may be partial: never count more than `messages`
+                                      counters.count += std::min(batch, messages - counters.count);
+                                    }
+                                  });
+                                }
+                              });
+                            }),
+          fmt::format("client {}: effio run", i));
       const auto elapsed =
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
       client_msgs[static_cast<std::size_t>(i)] = counters.count;
       client_seconds[static_cast<std::size_t>(i)] = static_cast<double>(elapsed.count()) / 1e9;
-      ::close(fd);
     });
   }
 
@@ -301,11 +286,12 @@ int main(int argc, char** argv) {
   const double cpu = server_cpu.load();
   const double rt_per_s = wall > 0.0 ? static_cast<double>(total_msgs) / wall : 0.0;
   const double bytes_per_rt = static_cast<double>(k_request.size() + k_reply.size());
+  const double avg_rtt_us = total_msgs > 0 ? wall * 1e6 / static_cast<double>(total_msgs) : 0.0;
   fmt::print("dojio effio TCP hello-world: 1 server thread + {} client threads x {} messages, sqpoll {} entries {} "
              "window {} batch {} ({} B buffers)\n",
              num_clients, messages, sqpoll ? "on" : "off", entries, window, batch, batch_bytes);
   fmt::print("  {} round trips in {:.3f} s | {:.0f} round trips/s ({:.2f} MiB/s) | avg rtt {:.2f} us\n", total_msgs,
-             wall, rt_per_s, rt_per_s * bytes_per_rt / (1024.0 * 1024.0), wall * 1e6 / static_cast<double>(total_msgs));
+             wall, rt_per_s, rt_per_s * bytes_per_rt / (1024.0 * 1024.0), avg_rtt_us);
   fmt::print("  server CPU {:.3f} s ({:.2f} core) | {:.0f} round trips/s per server-CPU second\n", cpu,
              wall > 0.0 ? cpu / wall : 0.0, cpu > 0.0 ? static_cast<double>(total_msgs) / cpu : 0.0);
   return 0;

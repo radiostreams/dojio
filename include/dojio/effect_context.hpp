@@ -38,7 +38,6 @@
 // runtime (namespace dojio::detail::context); it is exposed so it can be unit
 // tested, not for direct use in application code.
 
-#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include <vector>
@@ -89,7 +88,6 @@ struct PooledStack {
   void* usable_top = nullptr;           ///< highest address (usable_bottom + usable_size)
   std::uint64_t usable_size = 0;        ///< usable byte size (usable_top - usable_bottom)
   std::uint64_t total_mapping_size = 0; ///< whole mmap'ed range, guard page included
-  std::uint32_t valgrind_id = 0;        ///< Valgrind stack id (0 when not registered)
 };
 
 } // namespace dojio::detail::context

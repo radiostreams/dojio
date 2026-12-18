@@ -41,6 +41,7 @@
 #include <utility>
 #include <vector>
 
+#include <dojio/fiber.hpp>
 #include <dojio/mailbox.hpp>
 #include <dojio/multi_actor.hpp>
 #include <dojio/multi_mailbox.hpp>

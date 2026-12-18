@@ -30,7 +30,6 @@
 #pragma once
 
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <memory_resource>
@@ -63,12 +62,16 @@ namespace dojio {
 ///
 /// Like std::shared_ptr, a const handle still gives mutable access to the shared value.
 ///
+/// Precondition on custom memory resources: the resource must outlive the last handle
+/// and its allocate()/deallocate() must be thread-safe when handles cross threads.
+///
 /// Example:
-///   std::pmr::monotonic_buffer_resource resource;
+///   std::pmr::synchronized_pool_resource resource;
 ///   auto value = AtomicSharedValue<Widget>::make_with_allocator(&resource, 42);
 ///   value->run();
 template <typename T> class AtomicSharedValue {
   static_assert(!std::is_void_v<T>, "AtomicSharedValue requires a complete object type");
+  static_assert(!std::is_reference_v<T>, "AtomicSharedValue does not support reference types");
   static_assert(!std::is_array_v<T>, "AtomicSharedValue does not support array types");
   static_assert(!std::is_const_v<T> && !std::is_volatile_v<T>,
                 "AtomicSharedValue requires a non cv-qualified object type");
@@ -85,8 +88,10 @@ public:
 
   /// Copy assignment shares the value of other, dropping the current reference.
   AtomicSharedValue& operator=(const AtomicSharedValue& other) noexcept {
-    if (this != &other) {
-      release();
+    if (control_ != other.control_) {
+      // keep the previous control block alive until other has been retained,
+      // so self-referential assignments like node = node->next stay valid
+      AtomicSharedValue old = std::move(*this);
       control_ = other.control_;
       retain();
     }
@@ -99,7 +104,7 @@ public:
   /// Move assignment drops the current reference, then takes the reference of other.
   AtomicSharedValue& operator=(AtomicSharedValue&& other) noexcept {
     if (this != &other) {
-      release();
+      AtomicSharedValue old = std::move(*this);
       control_ = std::exchange(other.control_, nullptr);
     }
     return *this;
@@ -230,9 +235,9 @@ private:
 
   /// Drops the reference held by this handle.
   void release() noexcept {
-    if (control_ != nullptr) {
-      release_control(control_);
-      control_ = nullptr;
+    Control* control = std::exchange(control_, nullptr);
+    if (control != nullptr) {
+      release_control(control);
     }
   }
 

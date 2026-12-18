@@ -151,13 +151,19 @@ TEST_CASE("Connect operation connects to a listening localhost server") {
 
     // the server side accepts the connection
     dojio::FileDescriptor accepted{-1};
+    std::optional<dojio::IpEndpoint> accepted_peer;
     engine->submit(dojio::accept(dojio::FileDescriptor{lfd}),
                    [&](dojio::RingEngine&, dojio::Result<dojio::AcceptResult> r) {
                      REQUIRE(r.has_value());
                      accepted = r->fd;
+                     accepted_peer = r->peer;
                    });
     engine->process(Mode::Batch);
     REQUIRE(accepted.value() >= 0);
+    REQUIRE(accepted_peer.has_value());
+    REQUIRE(std::holds_alternative<dojio::Ipv4Endpoint>(*accepted_peer));
+    CHECK(std::get<dojio::Ipv4Endpoint>(*accepted_peer).address == dojio::Ipv4Endpoint::loopback(0).address);
+    CHECK(std::get<dojio::Ipv4Endpoint>(*accepted_peer).port != 0);
 
     // data flows over the ring-connected socket
     std::string received;
@@ -239,13 +245,19 @@ TEST_CASE("Connect operation connects to a listening IPv6 server") {
 
     // the server side accepts the connection
     dojio::FileDescriptor accepted{-1};
+    std::optional<dojio::IpEndpoint> accepted_peer;
     engine->submit(dojio::accept(dojio::FileDescriptor{lfd}),
                    [&](dojio::RingEngine&, dojio::Result<dojio::AcceptResult> r) {
                      REQUIRE(r.has_value());
                      accepted = r->fd;
+                     accepted_peer = r->peer;
                    });
     engine->process(Mode::Batch);
     REQUIRE(accepted.value() >= 0);
+    REQUIRE(accepted_peer.has_value());
+    REQUIRE(std::holds_alternative<dojio::Ipv6Endpoint>(*accepted_peer));
+    CHECK(std::get<dojio::Ipv6Endpoint>(*accepted_peer).address == dojio::Ipv6Endpoint::loopback(0).address);
+    CHECK(std::get<dojio::Ipv6Endpoint>(*accepted_peer).port != 0);
 
     // data flows over the ring-connected IPv6 socket
     std::string received;
@@ -506,4 +518,30 @@ TEST_CASE("Bind and Listen operations work over IPv6") {
     engine->process(Mode::Batch);
     ::close(cfd);
   }
+}
+
+TEST_CASE("Endpoint parse rejects embedded NUL and overlong inputs") {
+  using namespace std::string_view_literals;
+  CHECK_FALSE(dojio::Ipv4Endpoint::parse("127.0.0.1\0junk"sv, 80).has_value());
+  CHECK_FALSE(dojio::Ipv6Endpoint::parse("::1\0junk"sv, 80).has_value());
+
+  const std::string huge_v4(1024, '1');
+  CHECK_FALSE(dojio::Ipv4Endpoint::parse(huge_v4, 80).has_value());
+  const std::string huge_v6(1024, ':');
+  CHECK_FALSE(dojio::Ipv6Endpoint::parse(huge_v6, 80).has_value());
+
+  const auto valid_v4 = dojio::Ipv4Endpoint::parse("127.0.0.1", 8080);
+  REQUIRE(valid_v4.has_value());
+  CHECK(valid_v4->port == 8080);
+
+  const auto valid_v6 = dojio::Ipv6Endpoint::parse("::1", 8080);
+  REQUIRE(valid_v6.has_value());
+  CHECK(valid_v6->port == 8080);
+}
+
+TEST_CASE("create_socket rejects unknown SocketFlag bits") {
+  const auto bogus_flag = static_cast<dojio::SocketFlag>(0x80U);
+  CHECK_THROWS_AS(static_cast<void>(dojio::create_socket(dojio::AddressFamily::Inet, dojio::SocketType::Stream,
+                                                         dojio::SocketProtocol::Tcp, bogus_flag)),
+                  std::logic_error);
 }

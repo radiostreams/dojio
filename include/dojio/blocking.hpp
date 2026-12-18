@@ -29,7 +29,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -40,6 +42,7 @@
 
 #include <dojio/blocking_detail.hpp>
 #include <dojio/buffer.hpp>
+#include <dojio/contracts.hpp>
 #include <dojio/memory_pool.hpp>
 #include <dojio/operations.hpp>
 #include <dojio/result.hpp>
@@ -52,7 +55,10 @@ namespace dojio::detail {
 /// @param buffer the buffer to measure
 /// @return buffer.size() * sizeof(Buffer::value_type), in bytes
 template <typename Buffer> [[nodiscard]] std::uint64_t send_buffer_bytes(const Buffer& buffer) {
-  return static_cast<std::uint64_t>(buffer.size()) * static_cast<std::uint64_t>(sizeof(typename Buffer::value_type));
+  constexpr std::uint64_t elem_size = static_cast<std::uint64_t>(sizeof(typename Buffer::value_type));
+  const std::uint64_t count = static_cast<std::uint64_t>(buffer.size());
+  enforce_precondition(count <= std::numeric_limits<std::uint64_t>::max() / elem_size);
+  return count * elem_size;
 }
 
 /// Number of bytes a read-like operation may have the kernel write into the buffer:
@@ -72,10 +78,10 @@ template <typename Buffer> [[nodiscard]] std::uint64_t receive_buffer_bytes(cons
 }
 
 /// Type-erases a buffer the kernel writes into (read / recv / recv_from).
-/// @tparam Buffer a BufferLike container
+/// @tparam Buffer a MutableBufferLike container
 /// @param buffer the buffer to erase
 /// @return a MutableBufferView over the buffer's writable capacity
-template <BufferLike Buffer> [[nodiscard]] MutableBufferView erase_receive_buffer(Buffer& buffer) noexcept {
+template <MutableBufferLike Buffer> [[nodiscard]] MutableBufferView erase_receive_buffer(Buffer& buffer) {
   return MutableBufferView{buffer.data(), receive_buffer_bytes(buffer)};
 }
 
@@ -83,20 +89,25 @@ template <BufferLike Buffer> [[nodiscard]] MutableBufferView erase_receive_buffe
 /// @tparam Buffer a BufferLike container
 /// @param buffer the buffer to erase
 /// @return a ConstBufferView over the buffer's contents
-template <BufferLike Buffer> [[nodiscard]] ConstBufferView erase_send_buffer(const Buffer& buffer) noexcept {
+template <BufferLike Buffer> [[nodiscard]] ConstBufferView erase_send_buffer(const Buffer& buffer) {
   return ConstBufferView{buffer.data(), send_buffer_bytes(buffer)};
 }
 
 /// Records the number of bytes received into a read-like buffer, when the buffer type
 /// supports resizing (std::vector, RegisteredBuffer); a std::array keeps its size and
-/// only reports the byte count in the result. The std::size_t overload covers
-/// RegisteredBuffer too (its resize(std::uint64_t) accepts a std::size_t argument).
+/// only reports the byte count in the result. For non-byte element types, rounds up
+/// to preserve any partial trailing element without expanding beyond the original size.
 /// @tparam Buffer a BufferLike container
 /// @param buffer the buffer that received data, resized down to size when supported
 /// @param size the number of bytes the kernel wrote into the buffer
 template <typename Buffer> void resize_received(Buffer& buffer, std::uint64_t size) {
   if constexpr (requires { buffer.resize(std::size_t{}); }) {
-    buffer.resize(static_cast<std::size_t>(size));
+    constexpr std::uint64_t elem_size = static_cast<std::uint64_t>(sizeof(typename Buffer::value_type));
+    if constexpr (elem_size == 1U) {
+      buffer.resize(static_cast<std::size_t>(size));
+    } else {
+      buffer.resize(static_cast<std::size_t>((size + elem_size - 1U) / elem_size));
+    }
   }
 }
 
@@ -217,7 +228,8 @@ namespace dojio::blocking {
 /// @param fd file descriptor to read from
 /// @param buffer destination buffer, resized down to the bytes read when supported
 /// @return ReadResult<Buffer> holding the buffer and the byte count, or an ErrorCode
-template <BufferLike Buffer> [[nodiscard]] typename ReadOp<Buffer>::result read(FileDescriptor fd, Buffer buffer) {
+template <MutableBufferLike Buffer>
+[[nodiscard]] typename ReadOp<Buffer>::result read(FileDescriptor fd, Buffer buffer) {
   const Result<std::uint64_t> result = dojio::detail::read_internal(fd, dojio::detail::erase_receive_buffer(buffer));
   if (!result.has_value()) {
     return tl::unexpected(result.error());
@@ -233,7 +245,7 @@ template <BufferLike Buffer> [[nodiscard]] typename ReadOp<Buffer>::result read(
 /// @param offset absolute file offset to read from
 /// @param buffer destination buffer, resized down to the bytes read when supported
 /// @return PreadResult<Buffer> holding the buffer, byte count and offset, or an ErrorCode
-template <BufferLike Buffer>
+template <MutableBufferLike Buffer>
 [[nodiscard]] typename PreadOp<Buffer>::result pread(FileDescriptor fd, std::uint64_t offset, Buffer buffer) {
   const Result<std::uint64_t> result =
       dojio::detail::pread_internal(fd, dojio::detail::erase_receive_buffer(buffer), offset);
@@ -332,7 +344,7 @@ template <BufferLike Buffer>
 /// @param buffer destination buffer, resized down to the bytes received when supported
 /// @param flags recv(2) flags
 /// @return RecvResult<Buffer> holding the buffer and the byte count, or an ErrorCode
-template <BufferLike Buffer>
+template <MutableBufferLike Buffer>
 [[nodiscard]] typename RecvOp<Buffer>::result recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   const Result<std::uint64_t> result =
       dojio::detail::recv_internal(fd, dojio::detail::erase_receive_buffer(buffer), flags);
@@ -370,7 +382,7 @@ template <BufferLike Buffer>
 /// @param buffer destination buffer, resized down to the bytes received when supported
 /// @param flags recvfrom(2) flags
 /// @return RecvFromResult<Buffer> holding the buffer, byte count and peer endpoint, or an ErrorCode
-template <BufferLike Buffer>
+template <MutableBufferLike Buffer>
 [[nodiscard]] typename RecvFromOp<Buffer>::result recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
   const Result<dojio::detail::RecvFromInternalResult> result =
       dojio::detail::recv_from_internal(fd, dojio::detail::erase_receive_buffer(buffer), flags);
@@ -409,7 +421,7 @@ template <BufferLike Buffer>
 /// by moving the handle out, unlike the asynchronous callback).
 /// @param handle handle returned by opendir()
 /// @param options which entry fields to fill
-/// @param resource memory resource used to allocate the returned entry name
+/// @param resource memory resource used to allocate the internal getdents64 scratch buffer
 /// @return the next ReaddirEntry (item == std::nullopt at end of directory), or an ErrorCode
 [[nodiscard]] Result<ReaddirEntry> readdir(DirHandle& handle, ReaddirOptions options = {},
                                            std::pmr::memory_resource* resource = std::pmr::new_delete_resource());

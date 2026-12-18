@@ -473,3 +473,64 @@ TEST_CASE("readdir_recursive resumes on the interrupted entry") {
   CHECK(after.front() == before.back());
   CHECK(after.size() > 1);
 }
+
+TEST_CASE("readdir_recursive with include_dot_entries does not recurse into dot or dot-dot") {
+  TempDir dir("dot_entries_safe");
+  dir.file("sub/file.txt");
+  auto resource = std::pmr::new_delete_resource();
+  auto engine = make_engine();
+
+  dojio::ReaddirRecursiveOptions options;
+  options.readdir.include_dot_entries = true;
+
+  Listing listing;
+  run_list(*engine, dir.path().string(), options, resource, listing);
+  engine->process(Mode::Batch);
+
+  CHECK(listing.saw_done);
+  CHECK(listing.errors.empty());
+  CHECK(std::find(listing.paths.begin(), listing.paths.end(), "sub/file.txt") != listing.paths.end());
+  // Sanity bound: must not loop infinitely or escape into parent directory
+  CHECK(listing.paths.size() < 20U);
+}
+
+TEST_CASE("readdir_recursive rejects an invalid RecursiveDirHandle") {
+  auto resource = std::pmr::new_delete_resource();
+  auto engine = make_engine();
+  CHECK_THROWS_AS(dojio::readdir_recursive(*engine, dojio::RecursiveDirHandle{}, dojio::ReaddirRecursiveOptions{},
+                                           resource,
+                                           [](dojio::RingEngine&, dojio::Result<dojio::DirRecursiveEntryOpt>,
+                                              dojio::RecursiveDirHandle&) { return Action::Stop; }),
+                  std::logic_error);
+}
+
+TEST_CASE("readdir_recursive with follow_symlinks breaks symlink cycles and allows diamond links") {
+  TempDir dir("symlink_cycle");
+  dir.file("shared/leaf.txt");
+  dir.directory("a/b");
+  // Self-loop and ancestor-loop inside a/b
+  std::filesystem::create_directory_symlink(dir.path(), dir.path() / "a" / "b" / "to_root");
+  std::filesystem::create_directory_symlink(dir.path() / "a", dir.path() / "a" / "b" / "to_a");
+  // Non-cyclic diamond link to shared/
+  std::filesystem::create_directory_symlink(dir.path() / "shared", dir.path() / "a" / "diamond");
+
+  auto resource = std::pmr::new_delete_resource();
+  auto engine = make_engine();
+  dojio::ReaddirRecursiveOptions options;
+  options.follow_symlinks = true;
+
+  Listing listing;
+  run_list(*engine, dir.path().string(), options, resource, listing);
+  engine->process(Mode::Batch);
+
+  CHECK(listing.saw_done);
+  CHECK(listing.errors.empty());
+  // Both shared/leaf.txt and a/diamond/leaf.txt are visited, while cycles terminate cleanly
+  CHECK(std::find(listing.paths.begin(), listing.paths.end(), "shared/leaf.txt") != listing.paths.end());
+  CHECK(std::find(listing.paths.begin(), listing.paths.end(), "a/diamond/leaf.txt") != listing.paths.end());
+  CHECK(std::find(listing.paths.begin(), listing.paths.end(), "a/b/to_root") != listing.paths.end());
+  CHECK(std::find(listing.paths.begin(), listing.paths.end(), "a/b/to_a") != listing.paths.end());
+  // Must not have descended into the cycles
+  CHECK(std::find(listing.paths.begin(), listing.paths.end(), "a/b/to_root/shared") == listing.paths.end());
+  CHECK(std::find(listing.paths.begin(), listing.paths.end(), "a/b/to_a/b") == listing.paths.end());
+}

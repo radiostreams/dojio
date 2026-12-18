@@ -34,9 +34,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #if defined(__SANITIZE_ADDRESS__)
 #define DOJIO_HAS_ASAN 1
@@ -131,6 +133,7 @@ StackPool::StackPool(std::uint64_t stack_size, std::uint32_t max_cached) : max_c
   const long ps = ::sysconf(_SC_PAGESIZE);
   page_size_ = ps > 0 ? static_cast<std::uint64_t>(ps) : 4096ULL;
   stack_size_ = normalize_size(std::max(stack_size, k_min_stack_size));
+  free_list_.reserve(static_cast<std::size_t>(max_cached_));
 }
 
 StackPool::~StackPool() { clear(); }
@@ -154,7 +157,12 @@ void StackPool::set_max_cached(std::uint32_t max_cached) noexcept {
 
 std::uint64_t StackPool::normalize_size(std::uint64_t requested) const noexcept {
   const std::uint64_t base = (requested == 0) ? stack_size_ : std::max(requested, k_min_stack_size);
-  // round up to a multiple of the OS page size
+  const std::uint64_t max_usable =
+      ((std::numeric_limits<std::uint64_t>::max() - (2U * page_size_)) / page_size_) * page_size_;
+  if (base >= max_usable) {
+    return max_usable;
+  }
+  // round up to a multiple of the OS page size without overflow
   return ((base + page_size_ - 1U) / page_size_) * page_size_;
 }
 
@@ -165,6 +173,7 @@ std::uint64_t StackPool::normalize_size(std::uint64_t requested) const noexcept 
 /// SIGSEGV at the bottom of the stack instead of silently corrupting the adjacent
 /// mapping, so a runaway fiber is caught deterministically.
 PooledStack StackPool::allocate_guarded_stack(std::uint64_t usable_size) const {
+  enforce_precondition(usable_size <= std::numeric_limits<std::uint64_t>::max() - page_size_);
   const std::uint64_t total = page_size_ + usable_size;
   // mmap takes a size_t length (C API boundary)
   void* ptr =
@@ -172,7 +181,10 @@ PooledStack StackPool::allocate_guarded_stack(std::uint64_t usable_size) const {
   enforce_precondition(ptr != MAP_FAILED);
   // protect the bottom page as a guard page: stack overflows trap immediately
   const std::int32_t mprotect_rc = ::mprotect(ptr, static_cast<std::size_t>(page_size_), PROT_NONE);
-  enforce_precondition(mprotect_rc == 0);
+  if (mprotect_rc != 0) {
+    static_cast<void>(::munmap(ptr, static_cast<std::size_t>(total)));
+    enforce_precondition(false);
+  }
   auto* base = static_cast<std::byte*>(ptr);
   std::byte* usable_bottom = base + page_size_;
   PooledStack stack{};
@@ -181,7 +193,6 @@ PooledStack StackPool::allocate_guarded_stack(std::uint64_t usable_size) const {
   stack.usable_top = usable_bottom + usable_size;
   stack.usable_size = usable_size;
   stack.total_mapping_size = total;
-  stack.valgrind_id = 0;
   return stack;
 }
 
@@ -196,9 +207,16 @@ PooledStack StackPool::acquire(std::uint64_t requested_size) {
 }
 
 void StackPool::release(PooledStack stack) noexcept {
-  if (stack.usable_size == stack_size_ && free_list_.size() < static_cast<std::size_t>(max_cached_)) {
-    free_list_.push_back(stack);
+  if (stack.mapping_base == nullptr || stack.total_mapping_size == 0U) {
     return;
+  }
+  if (stack.usable_size == stack_size_ && free_list_.size() < static_cast<std::size_t>(max_cached_)) {
+    try {
+      free_list_.push_back(stack);
+      return;
+    } catch (...) {
+      // Fall through to munmap on allocation failure instead of calling std::terminate().
+    }
   }
   // custom-sized or overflow stacks are unmapped back to the OS immediately
   static_cast<void>(::munmap(stack.mapping_base, static_cast<std::size_t>(stack.total_mapping_size)));

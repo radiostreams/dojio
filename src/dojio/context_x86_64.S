@@ -99,17 +99,17 @@ dojio_jump_context:
     movq    0x28(%rsp), %rbx
     movq    0x30(%rsp), %rbp
 
-    /* Load target %rip into %r8, pop the 64-byte frame, and transfer control. */
-    movq    0x38(%rsp), %r8
-    addq    $0x40, %rsp
-    jmpq    *%r8
+    /* Pop saved registers (0x38 bytes) and return via `ret` (CET-IBT and RSB safe):
+     * pops the 8-byte return address (or trampoline address), restoring %rsp % 16 == 0. */
+    addq    $0x38, %rsp
+    ret
     .cfi_endproc
 .size dojio_jump_context, .-dojio_jump_context
 
 /* ---------------------------------------------------------------------------
  * Local entry trampoline for a brand-new context.
  *
- * Reached via `jmpq *%r8` from dojio_jump_context with:
+ * Reached via `ret` from dojio_jump_context with:
  *   %rsp % 16 == 0, %rbp == 0, %r12 == EntryFn, %rax == from.sp, %rdx == data
  * --------------------------------------------------------------------------- */
 .type .Ldojio_context_trampoline_x86_64, @function
@@ -138,6 +138,14 @@ dojio_jump_context:
 dojio_make_context:
     .cfi_startproc
     DOJIO_ENDBR
+    /* Validate stack_top != nullptr, entry != nullptr, and stack_size >= 64 + 15. */
+    testq   %rdi, %rdi
+    jz      .Ldojio_make_context_fail
+    testq   %rdx, %rdx
+    jz      .Ldojio_make_context_fail
+    cmpq    $0x4f, %rsi
+    jb      .Ldojio_make_context_fail
+
     /* Align stack_top down to 16 bytes and reserve the 64-byte initial frame. */
     andq    $-16, %rdi
     subq    $0x40, %rdi
@@ -161,9 +169,25 @@ dojio_make_context:
 
     movq    %rdi, %rax
     ret
+
+.Ldojio_make_context_fail:
+    xorl    %eax, %eax
+    ret
     .cfi_endproc
 .size dojio_make_context, .-dojio_make_context
 
 #if defined(__linux__) && defined(__ELF__)
 .section .note.GNU-stack,"",%progbits
+#if defined(__CET__) && (__CET__ & 1)
+.section .note.gnu.property,"a"
+.p2align 3
+.long 4                 /* namesz: "GNU\0" */
+.long 16                /* descsz */
+.long 5                 /* NT_GNU_PROPERTY_TYPE_0 */
+.asciz "GNU"
+.long 0xc0000002        /* GNU_PROPERTY_X86_FEATURE_1_AND */
+.long 4                 /* pr_datasz */
+.long 1                 /* GNU_PROPERTY_X86_FEATURE_1_IBT */
+.long 0                 /* padding to 8-byte alignment */
+#endif
 #endif

@@ -35,11 +35,9 @@
 
 #include <array>
 #include <atomic>
-#include <cstddef>
 #include <cstdint>
 #include <linux/io_uring.h>
 #include <memory>
-#include <utility>
 
 #include <tl/expected.hpp>
 

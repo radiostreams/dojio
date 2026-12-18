@@ -156,7 +156,7 @@ dojio_add_test(dojio_unit_tests
             "tests/test_mkdir_recursive.cpp" "tests/test_udp_sendto_recvfrom.cpp" "tests/test_blocking.cpp"
             # effect/fiber runtime: C ABI helper (compiled as C) + context switch + effects
             "tests/c_compat_helper.c" "tests/test_context.cpp" "tests/test_effect.cpp"
-            "tests/test_generator.cpp" ${DOJIO_DIR_TEST_SOURCES}
+            "tests/test_generator.cpp" "tests/test_sha256.cpp" ${DOJIO_DIR_TEST_SOURCES}
     LIBS dojio fmt::fmt
 )
 

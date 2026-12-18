@@ -106,7 +106,11 @@ dojio_jump_context:
     ldp     x27, x28, [sp, #0x80]
     ldp     x29, x30, [sp, #0x90]
     ldp     x9,  x10, [sp, #0xa0]
+    mrs     x11, fpcr
+    cmp     x9,  x11
+    b.eq    1f
     msr     fpcr, x9
+1:
     msr     fpsr, x10
 
     add     sp, sp, #0xb0
@@ -143,6 +147,12 @@ dojio_jump_context:
 dojio_make_context:
     .cfi_startproc
     DOJIO_BTI_C
+    /* Validate stack_top != nullptr, entry != nullptr, and stack_size >= 176 + 15. */
+    cbz     x0, .Ldojio_make_context_fail
+    cbz     x2, .Ldojio_make_context_fail
+    cmp     x1, #0xbf
+    b.lo    .Ldojio_make_context_fail
+
     /* Align stack_top down to 16 bytes and reserve the 176-byte initial frame. */
     and     x0, x0, #-16
     sub     x0, x0, #0xb0
@@ -170,9 +180,25 @@ dojio_make_context:
     stp     x9,  x10, [x0, #0xa0]
 
     ret
+
+.Ldojio_make_context_fail:
+    mov     x0, xzr
+    ret
     .cfi_endproc
 .size dojio_make_context, .-dojio_make_context
 
 #if defined(__linux__) && defined(__ELF__)
 .section .note.GNU-stack,"",%progbits
+#if defined(__ARM_FEATURE_BTI_DEFAULT) && (__ARM_FEATURE_BTI_DEFAULT != 0)
+.section .note.gnu.property,"a"
+.p2align 3
+.long 4                 /* namesz: "GNU\0" */
+.long 16                /* descsz */
+.long 5                 /* NT_GNU_PROPERTY_TYPE_0 */
+.asciz "GNU"
+.long 0xc0000000        /* GNU_PROPERTY_AARCH64_FEATURE_1_AND */
+.long 4                 /* pr_datasz */
+.long 1                 /* GNU_PROPERTY_AARCH64_FEATURE_1_BTI */
+.long 0                 /* padding to 8-byte alignment */
+#endif
 #endif

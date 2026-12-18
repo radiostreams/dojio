@@ -29,12 +29,15 @@
 
 #include <dojio/action.hpp>
 
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
+#include <limits>
 
 #if defined(__linux__)
 #include <linux/stat.h>
@@ -45,6 +48,16 @@
 // headers. This translation unit is where the POSIX / Linux types live.
 
 namespace dojio::detail {
+
+std::int32_t mkdir_recursive_dir_check_flags() noexcept {
+#if defined(O_PATH)
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(O_PATH) | static_cast<std::uint32_t>(O_DIRECTORY) |
+                                   static_cast<std::uint32_t>(O_CLOEXEC));
+#else
+  return static_cast<std::int32_t>(static_cast<std::uint32_t>(O_RDONLY) | static_cast<std::uint32_t>(O_DIRECTORY) |
+                                   static_cast<std::uint32_t>(O_CLOEXEC));
+#endif
+}
 
 std::int32_t listen_fd(FileDescriptor fd, std::int32_t backlog) {
   if (::listen(fd.value(), backlog) != 0) {
@@ -62,6 +75,9 @@ std::int32_t bind_fd(FileDescriptor fd, const void* addr, std::uint32_t addr_len
 }
 
 std::int32_t ftruncate_fd(FileDescriptor fd, std::uint64_t length) {
+  if (length > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())) {
+    return -EINVAL;
+  }
   // ftruncate(2) uses off_t (C ABI boundary)
   if (::ftruncate(fd.value(), static_cast<off_t>(length)) != 0) {
     return -errno;
@@ -87,6 +103,9 @@ std::int32_t unlinkat_fd(FileDescriptor dirfd, const char* path, std::uint32_t f
 
 std::int32_t sendmsg_fd(FileDescriptor fd, MsgScratch& scratch, const void* buf, std::uint64_t len,
                         std::uint32_t flags) {
+  if (len > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+    return -EINVAL;
+  }
   // the inline path never went through Action::fill_sqe, so the msghdr is rebuilt here
   // from the scratch; the C msghdr / iovec types only appear at this syscall boundary
   msghdr msg{};
@@ -102,11 +121,15 @@ std::int32_t sendmsg_fd(FileDescriptor fd, MsgScratch& scratch, const void* buf,
   if (n < 0) {
     return -errno;
   }
+  enforce_invariant(n <= static_cast<::ssize_t>(std::numeric_limits<std::int32_t>::max()));
   return static_cast<std::int32_t>(n);
 }
 
 std::int32_t recvmsg_fd(FileDescriptor fd, MsgScratch& scratch, void* buf, std::uint64_t capacity,
                         std::uint32_t flags) {
+  if (capacity > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+    return -EINVAL;
+  }
   msghdr msg{};
   msg.msg_name = scratch.addr.data();
   msg.msg_namelen = static_cast<socklen_t>(k_sockaddr_storage_size);
@@ -119,6 +142,7 @@ std::int32_t recvmsg_fd(FileDescriptor fd, MsgScratch& scratch, void* buf, std::
   if (n < 0) {
     return -errno;
   }
+  enforce_invariant(n <= static_cast<::ssize_t>(std::numeric_limits<std::int32_t>::max()));
   // report the peer address length back through the scratch so the completion can
   // decode the endpoint from scratch.addr
   scratch.msg.msg_namelen = static_cast<std::uint32_t>(msg.msg_namelen);
@@ -126,16 +150,20 @@ std::int32_t recvmsg_fd(FileDescriptor fd, MsgScratch& scratch, void* buf, std::
 }
 
 std::int32_t pipe_fd(std::int32_t* fds, [[maybe_unused]] std::int32_t flags) {
+  enforce_precondition(fds != nullptr);
+  int raw_fds[2] = {-1, -1};
 #if defined(__linux__)
-  if (::pipe2(fds, flags) != 0) {
+  if (::pipe2(raw_fds, static_cast<int>(flags)) != 0) {
     return -errno;
   }
 #else
   // pipe2(2) is Linux-specific: fall back to pipe(2) and ignore the flags
-  if (::pipe(fds) != 0) {
+  if (::pipe(raw_fds) != 0) {
     return -errno;
   }
 #endif
+  fds[0] = static_cast<std::int32_t>(raw_fds[0]);
+  fds[1] = static_cast<std::int32_t>(raw_fds[1]);
   return 0;
 }
 

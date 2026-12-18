@@ -4,12 +4,15 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fmt/format.h>
 #include <fstream>
+#include <limits>
 #include <memory_resource>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -696,4 +699,21 @@ TEST_CASE("readdir can be paused and resumed repeatedly") {
   std::sort(all.begin(), all.end());
   all.erase(std::unique(all.begin(), all.end()), all.end());
   CHECK(all.size() == static_cast<std::size_t>(count));
+}
+
+TEST_CASE("DirHandle negative descriptor is invalid and parse_dir_entry rejects malformed records") {
+  const dojio::DirHandle bad{dojio::FileDescriptor{-1}};
+  CHECK_FALSE(bad.valid());
+
+  dojio::DirEntry out{};
+  // Construct a synthetic buffer with d_reclen = 4 (< header size 19)
+  std::array<std::byte, 32> buf{};
+  buf[16] = std::byte{4};
+  buf[17] = std::byte{0};
+  std::uint64_t cursor = 0;
+  CHECK_FALSE(dojio::detail::parse_dir_entry(std::span<const std::byte>{buf}, cursor, out));
+
+  // Huge cursor near uint64_t::max must not wrap around
+  cursor = std::numeric_limits<std::uint64_t>::max() - 2U;
+  CHECK_FALSE(dojio::detail::parse_dir_entry(std::span<const std::byte>{buf}, cursor, out));
 }

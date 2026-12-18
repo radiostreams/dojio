@@ -189,4 +189,30 @@ TEST_CASE("SlotTable supports custom generational id types and for_each") {
   CHECK(table.contains(c));
 }
 
+TEST_CASE("SlotTable rejects crafted ids matching a free slot's next generation") {
+  SlotTable<std::int32_t> table{4};
+  const OperationId first = table.insert(42);
+  REQUIRE(table.take(first) == std::optional<std::int32_t>{42});
+  CHECK(table.size() == 0);
+
+  // After release_slot(), the free slot's generation was bumped by 1. Construct the id
+  // that matches the free slot's stored (index, generation) before it is re-allocated.
+  const std::uint64_t next_gen = (first.value >> 32U) + 1U;
+  const std::uint64_t slot_idx = first.value & 0xFFFFFFFFULL;
+  const OperationId crafted{(next_gen << 32U) | slot_idx};
+
+  CHECK_FALSE(table.contains(crafted));
+  CHECK_FALSE(table.take(crafted).has_value());
+  table.erase(crafted);
+  CHECK(table.size() == 0);
+
+  // Subsequent inserts must still work cleanly with no free-list corruption
+  const OperationId a = table.insert(1);
+  const OperationId b = table.insert(2);
+  CHECK(table.size() == 2);
+  CHECK(table.take(a) == std::optional<std::int32_t>{1});
+  CHECK(table.take(b) == std::optional<std::int32_t>{2});
+  CHECK(table.size() == 0);
+}
+
 } // namespace

@@ -37,15 +37,21 @@
 
 namespace dojio {
 
-/// Concept for the buffers accepted by the operations: std::vector, std::array,
-/// StaticBuffer or RegisteredBuffer (any container of a trivially copyable value type
-/// with data()/size()).
+/// Concept for the buffers accepted by read-only (write/send) operations: std::vector,
+/// std::array, std::string_view, std::span, StaticBuffer or RegisteredBuffer (any
+/// contiguous container of a trivially copyable value type with pointer data() and size()).
 template <typename T>
 concept BufferLike = requires(T& t) {
   typename T::value_type;
   { t.data() };
   { t.size() };
-} && std::is_trivially_copyable_v<typename T::value_type>;
+} && std::is_pointer_v<decltype(std::declval<T&>().data())> && std::is_trivially_copyable_v<typename T::value_type>;
+
+/// Concept for writable buffers accepted by kernel-write operations (read/pread/recv/recv_from):
+/// a BufferLike whose data() returns a pointer to non-const elements.
+template <typename T>
+concept MutableBufferLike =
+    BufferLike<T> && !std::is_const_v<std::remove_pointer_t<decltype(std::declval<T&>().data())>>;
 
 /// Size of a sockaddr_storage on Linux, used for the peer address of Accept.
 inline constexpr std::uint64_t k_sockaddr_storage_size = 128;

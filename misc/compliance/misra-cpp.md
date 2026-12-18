@@ -10,7 +10,7 @@
 > **Status of this document:** index / compliance checklist (headlines only). It is **not** a
 > reproduction of the standard and it does not replace it: the rationale, amplification,
 > exceptions and examples of each guideline are only in the official, licensed document.
-> **Last verified:** 2026-11-20
+> **Last verified:** 2026-12-17
 
 ## 1. Which standard is this?
 
@@ -65,7 +65,7 @@ clarifies wording/examples. Headlines that TC1 explicitly rewrote are flagged `�
 
 | ID | Guideline | Category | Decidability | Status / Evidence | Deviation |
 | --- | --- | --- | --- | --- | --- |
-| Rule 0.0.1 | A function shall not contain unreachable statements | Required | Decidable |  |  |
+| Rule 0.0.1 | A function shall not contain unreachable statements | Required | Decidable | Deviation — see `misra-deviations.md` | DEV-006 |
 | Rule 0.0.2 | Controlling expressions should not be invariant | Advisory | Undecidable |  |  |
 | Rule 0.1.1 | A write to a local object should be necessary † | Advisory | Undecidable |  |  |
 | Rule 0.1.2 | The value returned by a function shall be used | Required | Decidable |  |  |
@@ -80,7 +80,7 @@ clarifies wording/examples. Headlines that TC1 explicitly rewrote are flagged `�
 
 | ID | Guideline | Category | Decidability | Status / Evidence | Deviation |
 | --- | --- | --- | --- | --- | --- |
-| Rule 4.1.1 | A program shall conform to ISO/IEC 14882:2017 (C++17) | Required | Undecidable |  |  |
+| Rule 4.1.1 | A program shall conform to ISO/IEC 14882:2017 (C++17) | Required | Undecidable | Deviation — C++20 target | DEV-011 |
 | Rule 4.1.2 | Deprecated features should not be used | Advisory | Decidable |  |  |
 | Rule 4.1.3 | There shall be no occurrence of undefined or critical unspecified behaviour | Required | Undecidable |  |  |
 | Rule 4.6.1 | Operations on a memory location shall be sequenced appropriately | Required | Undecidable |  |  |
@@ -119,7 +119,7 @@ clarifies wording/examples. Headlines that TC1 explicitly rewrote are flagged `�
 | Rule 6.4.3 | A name that is present in a dependent base shall not be resolved by unqualified lookup | Required | Decidable |  |  |
 | Rule 6.5.1 | A function or object with external linkage should be introduced in a header file | Advisory | Decidable |  |  |
 | Rule 6.5.2 | Internal linkage should be specified appropriately | Advisory | Decidable |  |  |
-| Rule 6.7.1 | Local variables shall not have static or thread storage duration † | Required | Decidable |  |  |
+| Rule 6.7.1 | Local variables shall not have static or thread storage duration † | Required | Decidable | Deviation — see `misra-deviations.md` | DEV-009 |
 | Rule 6.7.2 | Global variables shall not be used | Required | Decidable |  |  |
 | Rule 6.8.1 | An object shall not be accessed outside of its lifetime | Required | Undecidable |  |  |
 | Rule 6.8.2 | A function must not return a reference or a pointer to a local variable with automatic storage duration | Mandatory | Decidable |  |  |
@@ -198,7 +198,7 @@ clarifies wording/examples. Headlines that TC1 explicitly rewrote are flagged `�
 | Rule 10.2.2 | Unscoped enumerations should not be declared | Advisory | Decidable |  |  |
 | Rule 10.2.3 | The numeric value of an unscoped enumeration with no fixed underlying type shall not be used | Required | Decidable |  |  |
 | Rule 10.3.1 | There should be no unnamed namespaces in header files | Advisory | Decidable |  |  |
-| Rule 10.4.1 | The asm declaration shall not be used | Required | Decidable |  |  |
+| Rule 10.4.1 | The asm declaration shall not be used | Required | Decidable | Deviation — see `misra-deviations.md` | DEV-010 |
 
 ### §11 — Declarators (5)
 
@@ -255,7 +255,7 @@ clarifies wording/examples. Headlines that TC1 explicitly rewrote are flagged `�
 | --- | --- | --- | --- | --- | --- |
 | Rule 16.5.1 | The logical AND and logical OR operators shall not be overloaded | Required | Decidable |  |  |
 | Rule 16.5.2 | The address-of operator shall not be overloaded | Required | Decidable |  |  |
-| Rule 16.6.1 | Symmetrical operators should only be implemented as non-member functions | Advisory | Decidable |  |  |
+| Rule 16.6.1 | Symmetrical operators should only be implemented as non-member functions | Advisory | Decidable | Deviation — see `misra-deviations.md` | DEV-001 |
 
 ### §17 — Templates (1)
 
@@ -295,19 +295,19 @@ clarifies wording/examples. Headlines that TC1 explicitly rewrote are flagged `�
 | Rule 19.3.3 | The argument to a mixed-use macro parameter shall not be subject to further expansion | Required | Decidable |  |  |
 | Rule 19.3.4 | Parentheses shall be used to ensure macro arguments are expanded appropriately | Required | Decidable |  |  |
 | Rule 19.3.5 | Tokens that look like a preprocessing directive shall not occur within a macro argument | Required | Decidable |  |  |
-| Rule 19.6.1 | The #pragma directive and the _Pragma operator should not be used | Advisory | Decidable |  |  |
+| Rule 19.6.1 | The #pragma directive and the _Pragma operator should not be used | Advisory | Decidable | Deviation — see `misra-deviations.md` | DEV-002 |
 
 ### §21 — Language support library (12)
 
 | ID | Guideline | Category | Decidability | Status / Evidence | Deviation |
 | --- | --- | --- | --- | --- | --- |
 | Rule 21.2.1 | The library functions `atof`, `atoi`, `atol` and `atoll` from `<cstdlib>` shall not be used | Required | Decidable |  |  |
-| Rule 21.2.2 | The string handling functions from `<cstring>`, `<cstdlib>`, `<cwchar>` and `<cinttypes>` shall not be used | Required | Decidable |  |  |
+| Rule 21.2.2 | The string handling functions from `<cstring>`, `<cstdlib>`, `<cwchar>` and `<cinttypes>` shall not be used | Required | Decidable | Deviation — see `misra-deviations.md` | DEV-005 |
 | Rule 21.2.3 | The library function `system` from `<cstdlib>` shall not be used | Required | Decidable |  |  |
 | Rule 21.2.4 | The macro offsetof shall not be used | Required | Decidable |  |  |
-| Rule 21.6.1 | Dynamic memory should not be used | Advisory | Undecidable |  |  |
+| Rule 21.6.1 | Dynamic memory should not be used | Advisory | Undecidable | Deviation — see `misra-deviations.md` | DEV-007 |
 | Rule 21.6.2 | Dynamic memory shall be managed automatically | Required | Decidable |  |  |
-| Rule 21.6.3 | Advanced memory management shall not be used | Required | Decidable |  |  |
+| Rule 21.6.3 | Advanced memory management shall not be used | Required | Decidable | Deviation — see `misra-deviations.md` | DEV-003 |
 | Rule 21.6.4 | If a project defines an unsized version of a global `operator delete`, the corresponding sized `operator delete` shall be defined in the same file, and vice versa † | Required | Decidable |  |  |
 | Rule 21.6.5 | A pointer to an incomplete class type shall not be deleted | Required | Decidable |  |  |
 | Rule 21.10.1 | The features of `<cstdarg>` shall not be used | Required | Decidable |  |  |
@@ -332,7 +332,7 @@ clarifies wording/examples. Headlines that TC1 explicitly rewrote are flagged `�
 | ID | Guideline | Category | Decidability | Status / Evidence | Deviation |
 | --- | --- | --- | --- | --- | --- |
 | Rule 24.5.1 | The character handling functions from `<cctype>` and `<cwctype>` shall not be used | Required | Decidable |  |  |
-| Rule 24.5.2 | The C++ Standard Library functions `memcpy`, `memmove`, `memcmp` and `memchr` from `<cstring>` shall not be used † | Required | Decidable |  |  |
+| Rule 24.5.2 | The C++ Standard Library functions `memcpy`, `memmove`, `memcmp` and `memchr` from `<cstring>` shall not be used † | Required | Decidable | Deviation — see `misra-deviations.md` | DEV-004 |
 
 ### §25 — Localization library (3)
 

@@ -37,6 +37,8 @@
 #include <type_traits>
 #include <utility>
 
+#include <dojio/contracts.hpp>
+
 namespace dojio {
 
 namespace detail {
@@ -87,6 +89,7 @@ template <typename To, typename From> [[nodiscard]] constexpr To uring_cast(From
 ///   box->run();
 template <typename T> class BoxPtr {
   static_assert(!std::is_void_v<T>, "BoxPtr requires a complete object type");
+  static_assert(!std::is_reference_v<T>, "BoxPtr does not support reference types");
   static_assert(!std::is_array_v<T>, "BoxPtr does not support array types");
   static_assert(!std::is_const_v<T> && !std::is_volatile_v<T>, "BoxPtr requires a non cv-qualified object type");
 
@@ -116,7 +119,9 @@ public:
   /// currently stored allocator, then the allocator and pointer of other are taken.
   BoxPtr& operator=(BoxPtr&& other) noexcept {
     if (this != &other) {
-      reset();
+      // keep the previous object alive until other's state has been stolen,
+      // so self-referential assignments like node = std::move(node->next) stay valid
+      BoxPtr old = std::move(*this);
       // std::pmr::polymorphic_allocator is not assignable: rebuild it in place
       // from the allocator of other (which is a cheap memory_resource* handle).
       std::destroy_at(&allocator_);
@@ -130,7 +135,7 @@ public:
   template <typename U>
     requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T> && std::has_virtual_destructor_v<T>)
   BoxPtr& operator=(BoxPtr<U>&& other) noexcept {
-    reset();
+    BoxPtr old = std::move(*this);
     std::destroy_at(&allocator_);
     std::construct_at(&allocator_, other.allocator_.resource());
     take(other);
@@ -189,14 +194,16 @@ public:
   /// Destroys and deallocates the boxed object; the box becomes empty.
   void reset() noexcept {
     if (ptr_ != nullptr) {
-      std::destroy_at(ptr_);
+      T* ptr = std::exchange(ptr_, nullptr);
+      void* raw = std::exchange(raw_ptr_, nullptr);
+      const std::size_t size = std::exchange(size_, 0);
+      const std::size_t alignment = std::exchange(alignment_, 0);
+      std::destroy_at(ptr);
       // deallocate the ORIGINAL allocation address with the size / alignment
       // recorded by make(): after a derived-to-base conversion (e.g. multiple
-      // inheritance, where the base subobject is not at offset 0) ptr_ is adjusted
+      // inheritance, where the base subobject is not at offset 0) ptr is adjusted
       // and must not be passed to deallocate
-      allocator_.resource()->deallocate(raw_ptr_, size_, alignment_);
-      ptr_ = nullptr;
-      raw_ptr_ = nullptr;
+      allocator_.resource()->deallocate(raw, size, alignment);
     }
   }
 
@@ -248,7 +255,7 @@ template <typename T> [[nodiscard]] constexpr std::size_t shared_object_offset()
 
 } // namespace detail
 
-/// A move-only reference-counted owning pointer, the shared counterpart of BoxPtr.
+/// A copyable, reference-counted owning pointer, the shared counterpart of BoxPtr.
 ///
 /// SharedValue uses the same allocation model as BoxPtr (created with the static
 /// factory make_with_allocator(), whose first argument is the std::pmr memory resource
@@ -282,6 +289,7 @@ template <typename T> [[nodiscard]] constexpr std::size_t shared_object_offset()
 ///   box = SharedValue<Widget>{};
 template <typename T> class SharedValue {
   static_assert(!std::is_void_v<T>, "SharedValue requires a complete object type");
+  static_assert(!std::is_reference_v<T>, "SharedValue does not support reference types");
   static_assert(!std::is_array_v<T>, "SharedValue does not support array types");
   static_assert(!std::is_const_v<T> && !std::is_volatile_v<T>, "SharedValue requires a non cv-qualified object type");
 
@@ -297,7 +305,7 @@ public:
   /// Converting move construction (e.g. SharedValue<Derived> to SharedValue<Base>):
   /// the reference passes to the base box without touching the reference count.
   template <typename U>
-    requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T>)
+    requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T> && std::has_virtual_destructor_v<T>)
   SharedValue(SharedValue<U>&& other) noexcept
       : control_(std::exchange(other.control_, nullptr)), ptr_(std::exchange(other.ptr_, nullptr)) {}
 
@@ -305,7 +313,7 @@ public:
   /// taken.
   SharedValue& operator=(SharedValue&& other) noexcept {
     if (this != &other) {
-      release();
+      SharedValue old = std::move(*this);
       control_ = std::exchange(other.control_, nullptr);
       ptr_ = std::exchange(other.ptr_, nullptr);
     }
@@ -314,9 +322,9 @@ public:
 
   /// Converting move assignment (e.g. SharedValue<Derived> to SharedValue<Base>).
   template <typename U>
-    requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T>)
+    requires(std::is_convertible_v<U*, T*> && !std::is_same_v<U, T> && std::has_virtual_destructor_v<T>)
   SharedValue& operator=(SharedValue<U>&& other) noexcept {
-    release();
+    SharedValue old = std::move(*this);
     control_ = std::exchange(other.control_, nullptr);
     ptr_ = std::exchange(other.ptr_, nullptr);
     return *this;
@@ -332,8 +340,8 @@ public:
 
   /// Copy assignment shares the object of other, dropping the current reference.
   SharedValue& operator=(const SharedValue& other) noexcept {
-    if (this != &other) {
-      release();
+    if (control_ != other.control_ || ptr_ != other.ptr_) {
+      SharedValue old = std::move(*this);
       control_ = other.control_;
       ptr_ = other.ptr_;
       if (control_ != nullptr) {
@@ -412,25 +420,31 @@ public:
     return control_ != nullptr ? control_->resource : nullptr;
   }
 
-  /// The allocator of the memory resource the object was allocated from.
-  /// @return a polymorphic_allocator bound to the recorded memory resource
+  /// The allocator of the memory resource the object was allocated from, or the default
+  /// polymorphic allocator when empty.
+  /// @return a polymorphic_allocator bound to the recorded memory resource (or default when empty)
   [[nodiscard]] std::pmr::polymorphic_allocator<T> get_allocator() const noexcept {
-    return std::pmr::polymorphic_allocator<T>{resource()};
+    return control_ != nullptr ? std::pmr::polymorphic_allocator<T>{control_->resource}
+                               : std::pmr::polymorphic_allocator<T>{};
   }
 
 private:
   /// Drops a reference, destroying and deallocating the object with the last one.
   void release() noexcept {
-    if (control_ == nullptr) {
+    detail::SharedControl* control = std::exchange(control_, nullptr);
+    T* ptr = std::exchange(ptr_, nullptr);
+    if (control == nullptr) {
       return;
     }
-    control_->count -= 1;
-    if (control_->count == 0) {
-      std::destroy_at(ptr_);
-      control_->resource->deallocate(control_, control_->size, control_->alignment);
+    control->count -= 1;
+    if (control->count == 0) {
+      std::pmr::memory_resource* resource = control->resource;
+      const std::size_t size = control->size;
+      const std::size_t alignment = control->alignment;
+      std::destroy_at(ptr);
+      std::destroy_at(control);
+      resource->deallocate(control, size, alignment);
     }
-    control_ = nullptr;
-    ptr_ = nullptr;
   }
 
   /// Allocates the single region holding the reference count, the memory resource and
@@ -441,6 +455,7 @@ private:
   /// @return a SharedValue owning the new allocation
   template <typename... Args>
   [[nodiscard]] static SharedValue build(std::pmr::memory_resource* resource, Args&&... args) {
+    enforce_precondition(resource != nullptr);
     constexpr std::size_t offset = detail::shared_object_offset<T>();
     constexpr std::size_t total = offset + sizeof(T);
     constexpr std::size_t alignment =

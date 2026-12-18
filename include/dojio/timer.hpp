@@ -49,7 +49,8 @@ public:
   /// @tparam Rep numeric representation of the duration
   /// @tparam Period period (ratio) of the duration
   /// @param duration the timeout to arm, truncated to nanosecond resolution
-  /// Precondition: the duration is not negative (enforced at submit time).
+  /// Precondition: duration is non-negative (enforced at submit time) and fits in
+  /// std::chrono::nanoseconds (<= ~292 years).
   template <typename Rep, typename Period>
   constexpr explicit Timer(std::chrono::duration<Rep, Period> duration)
       : duration_(std::chrono::duration_cast<Duration>(duration)) {}

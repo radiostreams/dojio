@@ -191,3 +191,20 @@ TEST_CASE("Generator: moving the generator before begin keeps the action usable"
   }
   CHECK(got == std::vector<std::int32_t>({7}));
 }
+
+static_assert(std::input_iterator<dojio::effio::Generator<Emit>::iterator>);
+
+TEST_CASE("Generator iterator post-increment advances properly") {
+  auto gen = dojio::effio::Generator<Emit>([] {
+    dojio::effio::perform(Emit{10});
+    dojio::effio::perform(Emit{20});
+  });
+  auto it = gen.begin();
+  REQUIRE(it != gen.end());
+  CHECK(it->value == 10);
+  it++;
+  REQUIRE(it != gen.end());
+  CHECK(it->value == 20);
+  it++;
+  CHECK(it == gen.end());
+}

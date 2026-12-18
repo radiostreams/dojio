@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fmt/format.h>
+#include <limits>
 #include <memory_resource>
 #include <string>
 #include <string_view>
@@ -266,6 +267,10 @@ TEST_CASE("blocking bind/listen/accept/connect over loopback TCP") {
   REQUIRE(accepted.has_value());
   const dojio::FileDescriptor connection = accepted->fd;
   REQUIRE(connection.value() >= 0);
+  REQUIRE(accepted->peer.has_value());
+  REQUIRE(std::holds_alternative<dojio::Ipv4Endpoint>(*accepted->peer));
+  CHECK(std::get<dojio::Ipv4Endpoint>(*accepted->peer).address == dojio::Ipv4Endpoint::loopback(0).address);
+  CHECK(std::get<dojio::Ipv4Endpoint>(*accepted->peer).port != 0);
 
   auto sent = dojio::blocking::send(client.value(), to_bytes("hello"));
   REQUIRE(sent.has_value());
@@ -472,3 +477,38 @@ TEST_CASE("blocking dirfd overloads operate relative to a directory descriptor")
 }
 
 #endif // defined(__linux__)
+
+TEST_CASE("blocking read/write accept char buffers and reject overflowing offsets and embedded NUL") {
+  const std::string path = make_tmp_path("char_buf");
+  auto opened = dojio::blocking::open_at(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+  REQUIRE(opened.has_value());
+  const dojio::FileDescriptor fd = opened->fd;
+
+  std::string payload = "hello-char";
+  auto written = dojio::blocking::pwrite(fd, 0, payload);
+  REQUIRE(written.has_value());
+  CHECK(written->size == payload.size());
+
+  auto read_res = dojio::blocking::pread(fd, 0, std::vector<char>(32));
+  REQUIRE(read_res.has_value());
+  CHECK(read_res->size == payload.size());
+  CHECK(std::string(read_res->buffer.begin(), read_res->buffer.end()) == payload);
+
+  // Offset exceeding off_t::max() returns -EINVAL
+  const std::uint64_t huge_offset = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max()) + 1ULL;
+  auto bad_pread = dojio::blocking::pread(fd, huge_offset, std::vector<char>(8));
+  REQUIRE_FALSE(bad_pread.has_value());
+  CHECK(std::get<dojio::IoError>(bad_pread.error()).value == -EINVAL);
+
+  // Embedded NUL in path returns -EINVAL
+  std::string nul_path = path;
+  nul_path.push_back('\0');
+  nul_path += "extra";
+  auto bad_open = dojio::blocking::open_at(nul_path, O_RDONLY, 0);
+  REQUIRE_FALSE(bad_open.has_value());
+  CHECK(std::get<dojio::IoError>(bad_open.error()).value == -EINVAL);
+
+  CHECK(dojio::blocking::close(fd).has_value());
+  std::error_code error;
+  std::filesystem::remove(path, error);
+}

@@ -133,18 +133,21 @@ void notify_wake_eventfd(std::int32_t fd, std::uint64_t count) noexcept {
 // Packed lock-free free-stack head layout (64 bits):
 //   bits [0..15]  : head_index (0..count-1, or k_empty_index when empty)
 //   bits [16..31] : available  (0..count; count <= 65535)
-//   bits [32..63] : ABA tag    (incremented on every successful acquire)
+//   bit  [32]     : waiters_armed (sticky 1 once borrow_with_continuation() ever parks)
+//   bits [33..63] : ABA tag    (31-bit counter incremented on every successful acquire)
 // Because create() enforces count <= UINT16_MAX (65535), valid chunk indices lie in
 // [0, 65534], so 65535 (0xFFFF) is never a valid chunk index.
 constexpr std::uint16_t k_empty_index = std::numeric_limits<std::uint16_t>::max();
 constexpr std::uint64_t k_index_mask = 0xFFFFULL;
 constexpr std::uint32_t k_available_shift = 16U;
 constexpr std::uint64_t k_available_mask = 0xFFFFULL;
-constexpr std::uint32_t k_tag_shift = 32U;
+constexpr std::uint64_t k_waiters_armed_bit = 1ULL << 32U;
+constexpr std::uint32_t k_tag_shift = 33U;
+constexpr std::uint32_t k_tag_mask = 0x7FFFFFFFU;
 
-[[nodiscard]] constexpr std::uint64_t pack_head(std::uint32_t tag, std::uint16_t available,
+[[nodiscard]] constexpr std::uint64_t pack_head(std::uint32_t tag, bool waiters_armed, std::uint16_t available,
                                                 std::uint16_t head_index) noexcept {
-  return (static_cast<std::uint64_t>(tag) << k_tag_shift) |
+  return (static_cast<std::uint64_t>(tag & k_tag_mask) << k_tag_shift) | (waiters_armed ? k_waiters_armed_bit : 0ULL) |
          (static_cast<std::uint64_t>(available) << k_available_shift) | static_cast<std::uint64_t>(head_index);
 }
 
@@ -210,13 +213,13 @@ public:
   /// Registers a waiter (lazily creating wake_event_) and re-checks acquire() under
   /// seq_cst ordering so no concurrent release() can be missed.
   [[nodiscard]] ParkResult register_waiter_or_acquire(bool already_active, std::uint64_t& out_index) noexcept;
-  void increment_active_waiters() noexcept;
   void decrement_active_waiters() noexcept;
   void abandon_waiter() noexcept;
 #endif
 
 private:
 #if defined(__linux__)
+  void increment_active_waiters() noexcept;
   [[nodiscard]] std::int32_t ensure_wake_event(std::int32_t& out_errno) noexcept;
   void unclaim_unnotified_waiter() noexcept;
   void notify_one_waiter() noexcept;
@@ -244,6 +247,10 @@ private:
   std::atomic<std::uint64_t> unnotified_waiters_{0};
   // Total live parked waiter continuations holding a pointer to this Impl.
   std::atomic<std::uint64_t> active_waiters_{0};
+  // Number of threads currently inside release() (between pushing onto head_ and
+  // completing notify_one_waiter()). ~Impl() waits for this to reach 0 so a worker
+  // finishing notify_one_waiter() never touches a destroyed Impl or closed wake_event_.
+  std::atomic<std::uint64_t> in_flight_releases_{0};
   // Lazily created EFD_SEMAPHORE eventfd woken by release() when unnotified_waiters_ > 0.
   std::atomic<std::int32_t> wake_event_{-1};
 #endif
@@ -258,7 +265,7 @@ RegisteredMemoryPool::Impl::Impl(std::int32_t ring_fd, std::uint64_t buffer_size
     const std::uint16_t next_idx = (i + 1U < count_) ? static_cast<std::uint16_t>(i + 1U) : k_empty_index;
     next_[static_cast<std::size_t>(i)].store(next_idx, std::memory_order_relaxed);
   }
-  head_.store(pack_head(0U, static_cast<std::uint16_t>(count_), 0U), std::memory_order_release);
+  head_.store(pack_head(0U, false, static_cast<std::uint16_t>(count_), 0U), std::memory_order_release);
 }
 
 /// Destroys the pool implementation. Invariant: every chunk was returned and no
@@ -272,6 +279,11 @@ RegisteredMemoryPool::Impl::~Impl() {
   // the std::logic_error raised on violation turns into std::terminate.)
   enforce_invariant(available() == count_);
 #if defined(__linux__)
+  // Wait for any thread that already pushed its chunk back to head_ to finish its
+  // trailing notify_one_waiter() before closing wake_event_ and destroying Impl.
+  while (in_flight_releases_.load(std::memory_order_acquire) != 0U) {
+    std::this_thread::yield();
+  }
   enforce_invariant(active_waiters_.load(std::memory_order_acquire) == 0U);
   const std::int32_t event_fd = wake_event_.load(std::memory_order_acquire);
   if (event_fd >= 0) {
@@ -311,8 +323,10 @@ template <std::memory_order InitialLoadOrder> bool RegisteredMemoryPool::Impl::a
     }
     const std::uint16_t next_index = next_[static_cast<std::size_t>(head_index)].load(std::memory_order_relaxed);
     const std::uint16_t avail = unpack_available(old_head);
-    const std::uint32_t next_tag = unpack_tag(old_head) + 1U;
-    const std::uint64_t new_head = pack_head(next_tag, static_cast<std::uint16_t>(avail - 1U), next_index);
+    const std::uint32_t next_tag = (unpack_tag(old_head) + 1U) & k_tag_mask;
+    const bool waiters_armed = (old_head & k_waiters_armed_bit) != 0ULL;
+    const std::uint64_t new_head =
+        pack_head(next_tag, waiters_armed, static_cast<std::uint16_t>(avail - 1U), next_index);
     if (head_.compare_exchange_weak(old_head, new_head, std::memory_order_acquire, std::memory_order_acquire)) {
       index = static_cast<std::uint64_t>(head_index);
       return true;
@@ -332,21 +346,46 @@ void RegisteredMemoryPool::Impl::release(std::uint64_t index) noexcept {
   // pool has chunks)
   enforce_invariant(index < count_);
   std::uint64_t old_head = head_.load(std::memory_order_relaxed);
+#if defined(__linux__)
+  bool tracked = false;
+#endif
   while (true) {
     const std::uint16_t avail = unpack_available(old_head);
     enforce_invariant(static_cast<std::uint64_t>(avail) < count_);
     const std::uint16_t old_index = unpack_index(old_head);
     next_[static_cast<std::size_t>(index)].store(old_index, std::memory_order_relaxed);
-    const std::uint64_t new_head =
-        pack_head(unpack_tag(old_head), static_cast<std::uint16_t>(avail + 1U), static_cast<std::uint16_t>(index));
 #if defined(__linux__)
-    // seq_cst orders our head_ update before notify_one_waiter()'s seq_cst load of
-    // unnotified_waiters_, pairing with register_waiter_or_acquire() to prevent lost wakeups.
-    if (head_.compare_exchange_weak(old_head, new_head, std::memory_order_seq_cst, std::memory_order_relaxed)) {
-      notify_one_waiter();
-      return;
+    const bool waiters_armed = (old_head & k_waiters_armed_bit) != 0ULL;
+    if (waiters_armed && !tracked) {
+      // Increment before publishing the chunk to head_ so ~Impl() (which observes
+      // available() == count_ with acquire semantics) always sees this release in flight
+      // until notify_one_waiter() finishes.
+      in_flight_releases_.fetch_add(1U, std::memory_order_relaxed);
+      tracked = true;
+    }
+    const std::uint64_t new_head = pack_head(unpack_tag(old_head), waiters_armed,
+                                             static_cast<std::uint16_t>(avail + 1U), static_cast<std::uint16_t>(index));
+    if (!waiters_armed) {
+      // Fast path: no borrow_with_continuation() waiter has ever parked on this pool.
+      // Atomically verifying k_waiters_armed_bit == 0 guarantees we either happen strictly
+      // before register_waiter_or_acquire()'s seq_cst fetch_or + retry acquire, or fail
+      // our CAS and switch to the tracked path. Touching zero Impl fields after CAS makes
+      // concurrent ~Impl() completely safe without extra atomic RMWs.
+      if (head_.compare_exchange_weak(old_head, new_head, std::memory_order_release, std::memory_order_relaxed)) {
+        return;
+      }
+    } else {
+      // seq_cst orders our head_ update before notify_one_waiter()'s seq_cst load of
+      // unnotified_waiters_, pairing with register_waiter_or_acquire() to prevent lost wakeups.
+      if (head_.compare_exchange_weak(old_head, new_head, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+        notify_one_waiter();
+        in_flight_releases_.fetch_sub(1U, std::memory_order_release);
+        return;
+      }
     }
 #else
+    const std::uint64_t new_head = pack_head(unpack_tag(old_head), false, static_cast<std::uint16_t>(avail + 1U),
+                                             static_cast<std::uint16_t>(index));
     if (head_.compare_exchange_weak(old_head, new_head, std::memory_order_release, std::memory_order_relaxed)) {
       return;
     }
@@ -415,9 +454,11 @@ RegisteredMemoryPool::Impl::register_waiter_or_acquire(bool already_active, std:
     }
     return ParkResult{ParkStatus::Error, -1, err};
   }
-  // Publish our waiter registration before retrying acquire() with a seq_cst load of
-  // head_. This pairs directly with release()'s seq_cst CAS on head_ and seq_cst load
-  // of unnotified_waiters_, guaranteeing at least one side sees the other.
+  // Arm the sticky waiter bit in head_ and publish our waiter registration before
+  // retrying acquire() with a seq_cst load of head_. This pairs directly with release()'s
+  // seq_cst CAS on head_ and seq_cst load of unnotified_waiters_, guaranteeing at least
+  // one side sees the other.
+  head_.fetch_or(k_waiters_armed_bit, std::memory_order_seq_cst);
   unnotified_waiters_.fetch_add(1U, std::memory_order_seq_cst);
   if (acquire<std::memory_order_seq_cst>(out_index)) {
     unclaim_unnotified_waiter();
@@ -533,17 +574,43 @@ RegisteredMemoryPool::create(detail::IoUring& ring, std::uint64_t buffer_size, s
   enforce_precondition(total <= std::numeric_limits<std::uint64_t>::max() - (page - 1));
   const std::uint64_t mapped_size = (total + page - 1) / page * page;
 
-  // ring_fd stays -1 when the chunks are not registered: the pool then only owns the
-  // mmap'ed memory and never touches the ring
-  std::int32_t ring_fd = -1;
+  // RAII cleanup guard so any allocation exception (iovecs or Impl) releases the
+  // mmap'ed region, fixed-buffer registration and duplicated ring fd cleanly.
+  struct CreateGuard {
+    std::int32_t ring_fd = -1;
+    std::byte* memory = nullptr;
+    std::uint64_t mapped_size = 0;
+    bool registered = false;
+    ~CreateGuard() {
+#if DOJIO_MEMORY_POOL_REGISTERS_BUFFERS
+      if (registered && ring_fd >= 0) {
+        static_cast<void>(unregister_buffers(ring_fd));
+      }
+#endif
+      if (memory != nullptr) {
+        static_cast<void>(::munmap(memory, static_cast<std::size_t>(mapped_size)));
+      }
+      if (ring_fd >= 0) {
+        static_cast<void>(::close(ring_fd));
+      }
+    }
+    void dismiss() noexcept {
+      ring_fd = -1;
+      memory = nullptr;
+      registered = false;
+    }
+  };
+  CreateGuard cleanup{};
+  cleanup.mapped_size = mapped_size;
+
 #if DOJIO_MEMORY_POOL_REGISTERS_BUFFERS
   // the ring exists (io_uring is available by construction), so the fixed-buffer
   // table is there: register the chunks. The pool owns its own close-on-exec
   // reference on the io_uring instance, so the fixed buffers stay registered even
   // if the ring object is destroyed first, and closing the duplicate in the
   // destructor drops that reference.
-  ring_fd = static_cast<std::int32_t>(::fcntl(ring.fd(), F_DUPFD_CLOEXEC, 0));
-  if (ring_fd < 0) {
+  cleanup.ring_fd = static_cast<std::int32_t>(::fcntl(ring.fd(), F_DUPFD_CLOEXEC, 0));
+  if (cleanup.ring_fd < 0) {
     // errno is only valid right after the failing call: capture it before formatting
     const std::int32_t err = static_cast<std::int32_t>(errno);
     return tl::unexpected(
@@ -562,24 +629,21 @@ RegisteredMemoryPool::create(detail::IoUring& ring, std::uint64_t buffer_size, s
   if (p == MAP_FAILED) {
     // errno is only valid right after the failing syscall: capture it before formatting
     const std::int32_t err = static_cast<std::int32_t>(errno);
-    if (ring_fd >= 0) {
-      static_cast<void>(::close(ring_fd));
-    }
     return tl::unexpected(DojioError{ErrorOpcode::MemoryPoolMmap,
                                      fmt::format("dojio: RegisteredMemoryPool mmap(size={}) failed: {}", mapped_size,
                                                  std::error_code(err, std::generic_category()).message())});
   }
-  std::byte* memory = static_cast<std::byte*>(p);
+  cleanup.memory = static_cast<std::byte*>(p);
 
 #if DOJIO_MEMORY_POOL_REGISTERS_BUFFERS
-  if (ring_fd >= 0) {
+  if (cleanup.ring_fd >= 0) {
     // register every chunk with the ring as a fixed buffer
     std::vector<iovec> iovecs(static_cast<std::size_t>(count));
     for (std::uint64_t i = 0; i < count; ++i) {
-      iovecs[static_cast<std::size_t>(i)].iov_base = memory + static_cast<std::size_t>(i * chunk_size);
+      iovecs[static_cast<std::size_t>(i)].iov_base = cleanup.memory + static_cast<std::size_t>(i * chunk_size);
       iovecs[static_cast<std::size_t>(i)].iov_len = static_cast<std::size_t>(chunk_size);
     }
-    const std::int32_t ret = register_buffers(ring_fd, iovecs.data(), static_cast<std::uint32_t>(count));
+    const std::int32_t ret = register_buffers(cleanup.ring_fd, iovecs.data(), static_cast<std::uint32_t>(count));
     if (ret != 0) {
       // the libc syscall() wrapper leaves the real error code in errno: capture it
       // before the cleanup calls below overwrite it
@@ -593,23 +657,24 @@ RegisteredMemoryPool::create(detail::IoUring& ring, std::uint64_t buffer_size, s
         detail::dojio_debug("dojio: io_uring_register(IORING_REGISTER_BUFFERS, nr={}) not permitted; continuing "
                             "without registered buffers\n",
                             count);
-        static_cast<void>(::close(ring_fd));
-        ring_fd = -1;
+        static_cast<void>(::close(cleanup.ring_fd));
+        cleanup.ring_fd = -1;
       } else {
-        // the registration failed: undo the mapping and drop the duplicated fd
-        static_cast<void>(::munmap(memory, static_cast<std::size_t>(mapped_size)));
-        static_cast<void>(::close(ring_fd));
         return tl::unexpected(
             DojioError{ErrorOpcode::MemoryPoolRegisterBuffers,
                        fmt::format("dojio: io_uring_register(IORING_REGISTER_BUFFERS, nr={}) failed: {}", count,
                                    std::error_code(err, std::generic_category()).message())});
       }
+    } else {
+      cleanup.registered = true;
     }
   }
 #endif
 
   // the implementation owns the mapping (and the duplicated ring fd when registered)
-  return RegisteredMemoryPool(std::make_unique<Impl>(ring_fd, buffer_size, chunk_size, count, mapped_size, memory));
+  auto impl = std::make_unique<Impl>(cleanup.ring_fd, buffer_size, chunk_size, count, mapped_size, cleanup.memory);
+  cleanup.dismiss();
+  return RegisteredMemoryPool(std::move(impl));
 }
 
 tl::expected<RegisteredBuffer, DojioError> RegisteredMemoryPool::borrow() {
@@ -636,19 +701,15 @@ RegisteredBuffer::RegisteredBuffer(RegisteredMemoryPool::Impl& impl, std::uint64
     : impl_(&impl), index_(index) {}
 
 RegisteredBuffer::RegisteredBuffer(RegisteredBuffer&& other) noexcept
-    : impl_(other.impl_), index_(other.index_), length_(other.length_) {
-  other.impl_ = nullptr;
-  other.length_ = 0;
-}
+    : impl_(std::exchange(other.impl_, nullptr)), index_(std::exchange(other.index_, 0U)),
+      length_(std::exchange(other.length_, 0U)) {}
 
 RegisteredBuffer& RegisteredBuffer::operator=(RegisteredBuffer&& other) noexcept {
   if (this != &other) {
     release();
-    impl_ = other.impl_;
-    index_ = other.index_;
-    length_ = other.length_;
-    other.impl_ = nullptr;
-    other.length_ = 0;
+    impl_ = std::exchange(other.impl_, nullptr);
+    index_ = std::exchange(other.index_, 0U);
+    length_ = std::exchange(other.length_, 0U);
   }
   return *this;
 }
@@ -659,6 +720,8 @@ void RegisteredBuffer::release() noexcept {
   if (impl_ != nullptr) {
     impl_->release(index_);
     impl_ = nullptr;
+    index_ = 0U;
+    length_ = 0U;
   }
 }
 
@@ -707,6 +770,8 @@ inline constexpr std::uint32_t k_pool_max_size_classes = 32;
 struct PoolFreeBlock {
   PoolFreeBlock* next = nullptr;
 };
+static_assert(sizeof(PoolFreeBlock) <= k_pool_alignment && alignof(PoolFreeBlock) <= k_pool_alignment,
+              "PoolFreeBlock must fit inside the smallest aligned pool block");
 
 /// Number of k_pool_alignment units a request needs (at least one).
 [[nodiscard]] std::uint64_t align_units(std::uint64_t bytes) noexcept {
@@ -741,6 +806,7 @@ struct PoolChunk {
   /// Size of the upstream allocation, as handed to upstream->deallocate().
   std::uint64_t allocation_size = 0;
 };
+static_assert(alignof(PoolChunk) <= k_pool_alignment, "PoolChunk alignment must not exceed k_pool_alignment");
 
 /// One size class: its chunk list, its recycled blocks and its growth counter.
 struct PoolSizeClass {
@@ -826,10 +892,11 @@ private:
   std::uint64_t max_blocks_per_chunk_ = 0;
   std::uint64_t largest_pooled_ = 0;
   PoolThreadAffinity affinity_ = PoolThreadAffinity::Unrestricted;
-  /// Thread of the first pool operation (SingleThread affinity): set once, read by every
-  /// later call. std::thread::id values may be recycled by the implementation, which only
-  /// makes the check more permissive, never unsafe.
-  std::optional<std::thread::id> owner_thread_{};
+  /// Thread of the first pool operation (SingleThread affinity): published once with
+  /// acquire/release synchronization so accidental cross-thread calls fail cleanly via
+  /// enforce_precondition instead of introducing a data race.
+  std::atomic<std::uint8_t> owner_state_{0U};
+  std::thread::id owner_thread_{};
 };
 
 PoolArena::PoolArena(PoolOptions options, std::pmr::memory_resource* upstream, PoolThreadAffinity affinity)
@@ -874,12 +941,20 @@ void PoolArena::enforce_owner_thread() {
     return;
   }
   const std::thread::id current = std::this_thread::get_id();
-  if (!owner_thread_.has_value()) {
-    // first pool operation: this thread owns the arena from now on
-    owner_thread_ = current;
-    return;
+  // Fast path: once initialized (state == 2), one acquire load establishes happens-before
+  // with the store of owner_thread_ and avoids any data race on accidental cross-thread calls.
+  if (owner_state_.load(std::memory_order_acquire) != 2U) {
+    std::uint8_t expected = 0U;
+    if (owner_state_.compare_exchange_strong(expected, 1U, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      owner_thread_ = current;
+      owner_state_.store(2U, std::memory_order_release);
+      return;
+    }
+    while (owner_state_.load(std::memory_order_acquire) != 2U) {
+      std::this_thread::yield();
+    }
   }
-  enforce_precondition(*owner_thread_ == current);
+  enforce_precondition(owner_thread_ == current);
 }
 
 void* PoolArena::allocate(std::size_t bytes, std::size_t alignment) {
@@ -905,7 +980,7 @@ void PoolArena::deallocate(void* pointer, std::size_t bytes, std::size_t alignme
     return;
   }
   const std::uint32_t klass = class_index(bytes);
-  auto* block = static_cast<PoolFreeBlock*>(pointer);
+  auto* block = std::construct_at(static_cast<PoolFreeBlock*>(pointer));
   block->next = classes_[klass].free_blocks;
   classes_[klass].free_blocks = block;
 }

@@ -14,6 +14,8 @@
 //
 // usage: demo_async_file_rw [options]  (see --help; positional base_directory is accepted)
 
+#include "demo_common.hpp"
+
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -23,11 +25,9 @@
 #include <cstdint>
 #include <cstdio> // for stderr
 #include <cstdlib>
-#include <cstring>
 #include <cxxopts.hpp>
 #include <filesystem>
 #include <fmt/format.h>
-#include <memory_resource>
 #include <random>
 #include <string>
 #include <system_error>
@@ -39,41 +39,10 @@ namespace {
 
 /// Number of files written in each directory.
 inline constexpr std::int32_t k_file_count = 40;
-/// Size of one file (and of its payload buffer): 4 MiB.
+/// Size of one file (and of its payload buffer): 16 MiB.
 inline constexpr std::uint64_t k_file_size = 16ULL * 1024ULL * 1024ULL;
 /// Fixed seed so that the payload of every run is reproducible.
 inline constexpr std::uint32_t k_random_seed = 0x5eed1234U;
-
-/// Fills a buffer with bytes drawn from a Mersenne twister, four bytes at a time.
-void fill_random(std::vector<std::byte>& buffer, std::mt19937& rng) {
-  const std::uint64_t size = static_cast<std::uint64_t>(buffer.size());
-  for (std::uint64_t offset = 0; offset + sizeof(std::uint32_t) <= size; offset += sizeof(std::uint32_t)) {
-    const std::uint32_t word = static_cast<std::uint32_t>(rng());
-    std::memcpy(buffer.data() + static_cast<std::size_t>(offset), &word, sizeof(word));
-  }
-}
-
-/// Writes the whole buffer with blocking write(2) calls, looping on short writes.
-bool write_all(std::int32_t fd, const std::vector<std::byte>& buffer) {
-  const std::uint64_t size = static_cast<std::uint64_t>(buffer.size());
-  std::uint64_t written = 0;
-  while (written < size) {
-    const std::int64_t n = static_cast<std::int64_t>(
-        ::write(fd, buffer.data() + static_cast<std::size_t>(written), static_cast<std::size_t>(size - written)));
-    if (n <= 0) {
-      return false;
-    }
-    written += static_cast<std::uint64_t>(n);
-  }
-  return true;
-}
-
-/// Removes path if it exists, then recreates it as an empty directory.
-bool reset_directory(const std::filesystem::path& path) {
-  std::error_code error;
-  std::filesystem::remove_all(path, error);
-  return std::filesystem::create_directories(path, error);
-}
 
 /// Name of the index-th file of a run.
 std::string file_name(std::int32_t index) { return fmt::format("file_{:04d}.bin", index); }
@@ -85,13 +54,13 @@ std::chrono::nanoseconds run_serial(const std::filesystem::path& directory,
   const auto start = std::chrono::steady_clock::now();
   for (std::int32_t i = 0; i < k_file_count; ++i) {
     const std::string path = (directory / file_name(i)).string();
-    const std::int32_t fd =
-        static_cast<std::int32_t>(::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, static_cast<mode_t>(0644)));
+    const std::int32_t fd = static_cast<std::int32_t>(
+        ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, static_cast<mode_t>(0644)));
     if (fd < 0) {
       fmt::print(stderr, "serial: open {}: {}\n", path, std::error_code(errno, std::system_category()).message());
       std::exit(1);
     }
-    if (!write_all(fd, buffers[static_cast<std::size_t>(i)])) {
+    if (!dojio::demo::write_all_blocking(fd, buffers[static_cast<std::size_t>(i)])) {
       fmt::print(stderr, "serial: write {}: {}\n", path, std::error_code(errno, std::system_category()).message());
       ::close(fd);
       std::exit(1);
@@ -125,7 +94,7 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
       dojio::result_or_fail(dojio::RingEngine::create(dojio::RingEngineOptions{.entries = 256}), "async: ring engine");
 
   dojio::SharedValue<Counters> counters = dojio::SharedValue<Counters>::make();
-  const auto flags = static_cast<std::int32_t>(O_WRONLY | O_CREAT | O_TRUNC);
+  const auto flags = static_cast<std::int32_t>(O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
   const auto mode = static_cast<std::uint32_t>(0644);
 
   const auto start = std::chrono::steady_clock::now();
@@ -137,7 +106,7 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
                                                        dojio::Result<dojio::OpenAtResult> opened) mutable {
       if (!opened.has_value()) {
         counters->failed += 1;
-        fmt::print(stderr, "async: open file {}: {}\n", i, std::get<dojio::IoError>(opened.error()).message());
+        fmt::print(stderr, "async: open file {}: {}\n", i, dojio::describe(opened.error()));
         return;
       }
       const std::int32_t fd = opened->fd.value();
@@ -147,6 +116,8 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
                     if (!written.has_value() || written->size != k_file_size) {
                       counters->failed += 1;
                       fmt::print(stderr, "async: write file {}\n", i);
+                      ring2.submit(dojio::close(dojio::FileDescriptor{fd}),
+                                   [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
                       return;
                     }
                     ring2.submit(dojio::fsync(dojio::FileDescriptor{fd}),
@@ -154,6 +125,8 @@ std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
                                    if (!synced.has_value()) {
                                      counters->failed += 1;
                                      fmt::print(stderr, "async: fsync file\n");
+                                     ring3.submit(dojio::close(dojio::FileDescriptor{fd}),
+                                                  [](dojio::RingEngine&, dojio::Result<dojio::CloseResult>) {});
                                      return;
                                    }
                                    ring3.submit(
@@ -195,15 +168,8 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   options.show_positional_help();
 
   cxxopts::ParseResult args;
-  try {
-    args = options.parse(argc, argv);
-  } catch (const cxxopts::exceptions::exception& error) {
-    fmt::print(stderr, "{}: {}\n\n{}", options.program(), error.what(), options.help());
-    return 1;
-  }
-  if (args.count("help") != 0) {
-    fmt::print("{}", options.help());
-    return 0;
+  if (const auto exit_code = dojio::demo::parse_cli_options(options, argc, argv, args); exit_code.has_value()) {
+    return *exit_code;
   }
 
   const std::filesystem::path base = args["base"].as<std::string>();
@@ -211,7 +177,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const std::filesystem::path serial_dir = root / "serial";
   const std::filesystem::path async_dir = root / "async";
 
-  if (!reset_directory(serial_dir) || !reset_directory(async_dir)) {
+  if (!dojio::demo::reset_directory(serial_dir) || !dojio::demo::reset_directory(async_dir)) {
     fmt::print(stderr, "cannot create test directories under {}\n", root.string());
     return 1;
   }
@@ -220,7 +186,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
                                               std::vector<std::byte>(static_cast<std::size_t>(k_file_size)));
   std::mt19937 rng{k_random_seed};
   for (auto& buffer : buffers) {
-    fill_random(buffer, rng);
+    dojio::demo::fill_random(buffer, rng);
   }
 
   fmt::print("dojio file write demo\n");
@@ -234,9 +200,12 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   const double mib = static_cast<double>(k_file_count) * static_cast<double>(k_file_size) / (1024.0 * 1024.0);
   const double serial_s = static_cast<double>(serial_time.count()) / 1e9;
   const double async_s = static_cast<double>(async_time.count()) / 1e9;
-  fmt::print("  serial (blocking open/write/fsync/close):   {:8.3f} s  ({:8.1f} MiB/s)\n", serial_s, mib / serial_s);
-  fmt::print("  async  (RingEngine, all files concurrent):  {:8.3f} s  ({:8.1f} MiB/s)\n", async_s, mib / async_s);
-  fmt::print("  speedup: {:.2f}x\n", serial_s / async_s);
+  const double serial_mib_s = serial_s > 0.0 ? mib / serial_s : 0.0;
+  const double async_mib_s = async_s > 0.0 ? mib / async_s : 0.0;
+  const double speedup = async_s > 0.0 ? serial_s / async_s : 0.0;
+  fmt::print("  serial (blocking open/write/fsync/close):   {:8.3f} s  ({:8.1f} MiB/s)\n", serial_s, serial_mib_s);
+  fmt::print("  async  (RingEngine, all files concurrent):  {:8.3f} s  ({:8.1f} MiB/s)\n", async_s, async_mib_s);
+  fmt::print("  speedup: {:.2f}x\n", speedup);
 
   std::error_code error;
   std::filesystem::remove_all(root, error);

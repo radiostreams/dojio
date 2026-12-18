@@ -32,7 +32,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <memory_resource>
 #include <span>
 #include <string_view>
 
@@ -40,17 +39,13 @@
 
 #include <dojio/error.hpp>
 #include <dojio/operation_id.hpp>
-#include <dojio/result.hpp>
+#include <dojio/pool_resource.hpp>
 
 namespace dojio::detail {
 
 // The io_uring ring wrapper. Defined in the library (src/dojio/ring.hpp), so no
 // io_uring / Linux internal type appears in this public header.
 class IoUring;
-
-// Size-class pool implementation, defined in the library (src/dojio/memory_pool.cpp).
-class PoolArena;
-class LockedPoolArena;
 
 } // namespace dojio::detail
 
@@ -242,7 +237,7 @@ private:
   /// @return true when a chunk was claimed into out, false when the pool is exhausted
   [[nodiscard]] static bool try_borrow_impl(Impl& pool, RegisteredBuffer& out) noexcept;
   /// @param pool the pool implementation to register the waiter on / borrow from
-  /// @param already_active true when the caller already holds the pool lock context
+  /// @param already_active true when the caller already holds an active_waiters_ slot
   /// @param out the buffer to fill when a chunk is available immediately
   /// @return the ParkResult describing whether a chunk was claimed or a waiter registered
   [[nodiscard]] static ParkResult register_waiter_or_borrow(Impl& pool, bool already_active,
@@ -340,194 +335,6 @@ private:
   RegisteredMemoryPool::Impl* impl_ = nullptr;
   std::uint64_t index_ = 0;
   std::uint64_t length_ = 0;
-};
-
-// ---------------------------------------------------------------------------------
-// Size-class pool memory resources
-// ---------------------------------------------------------------------------------
-
-/// Tuning of UnsynchronizedPoolResource and SynchronizedPoolResource.
-///
-/// Both resources round every pooled request up to a size class: the classes are
-/// k_pool_alignment, 2 * k_pool_alignment, 4 * k_pool_alignment, ... up to
-/// largest_required_pool_block. A class is served from chunks obtained one at a time
-/// from the upstream resource, and the blocks of an exhausted chunk are recycled through
-/// a per-class free list, so the steady state performs no upstream allocation.
-///
-/// Requests that are larger than largest_required_pool_block, or that need an alignment
-/// stricter than k_pool_alignment, are not pooled: they are served directly by the
-/// upstream resource and given back to it by deallocate(), which makes them usable for
-/// any size and alignment (typically large buffers) at the price of one upstream
-/// round-trip per allocation.
-struct PoolOptions {
-  /// Maximum number of blocks carved into a single chunk (0 selects
-  /// k_default_max_blocks_per_chunk). A chunk grows geometrically, one, two, four, ...
-  /// blocks, until it reaches this cap.
-  std::uint32_t max_blocks_per_chunk = 0;
-  /// Largest request in bytes served from the pool (0 selects
-  /// k_default_largest_required_pool_block). Larger requests bypass the pool and are
-  /// allocated from the upstream resource. The ceiling is rounded up to the next size
-  /// class, so a request slightly above it may still be pooled (with a power of two
-  /// ceiling, i.e. the default, the rounding is exact). Values above the last size class
-  /// (32 GiB on the supported targets) are clamped to it.
-  std::uint64_t largest_required_pool_block = 0;
-};
-
-/// Alignment of the blocks: the platform default new alignment (16 bytes on the
-/// supported 64-bit targets). A request that needs a stricter alignment bypasses the
-/// pool.
-inline constexpr std::uint64_t k_pool_alignment = __STDCPP_DEFAULT_NEW_ALIGNMENT__;
-
-/// Implementation default of PoolOptions::max_blocks_per_chunk (64 blocks).
-inline constexpr std::uint32_t k_default_max_blocks_per_chunk = 64;
-
-/// Implementation default of PoolOptions::largest_required_pool_block (64 KiB).
-inline constexpr std::uint64_t k_default_largest_required_pool_block = 64ULL * 1024ULL;
-
-/// Size-class memory pool for a single thread: std::pmr::memory_resource flavour of a
-/// pool that recycles equal-sized blocks instead of returning them to the upstream
-/// resource.
-///
-/// The upstream resource is held by pointer and must outlive the pool. Like the standard
-/// pool resources, the pool is created with std::pmr::new_delete_resource() unless an
-/// upstream resource is given: it does not follow a resource installed later with
-/// std::pmr::set_default_resource(). The pool keeps its size-class tables in a small
-/// implementation object allocated with the global operator new (one allocation per
-/// resource, never from the upstream resource nor from the caller's memory resource).
-///
-/// The semantics follow std::pmr::unsynchronized_pool_resource: deallocate() never
-/// returns memory to the upstream resource, the blocks are kept for a later allocation of
-/// the same size class, and release() (or the destructor) returns every chunk to the
-/// upstream resource. Requests above largest_required_pool_block, and requests that need
-/// an alignment above k_pool_alignment, bypass the pool and are handed to the upstream
-/// resource directly, see PoolOptions.
-///
-/// Thread safety: the pool is not synchronized, and it is stricter than
-/// std::pmr::unsynchronized_pool_resource about it: the thread that performs the first
-/// pool operation (in practice the first allocation) is registered as the owner of the
-/// resource, and every later allocation, deallocation and release() must come from that
-/// same thread. A call from another thread fails the precondition (std::logic_error)
-/// instead of silently corrupting the free lists. Unlike the standard type, a pool
-/// therefore cannot be handed over from one thread to another, even with external
-/// synchronization: use SynchronizedPoolResource to share a pool between threads.
-///
-/// Unlike std::pmr::unsynchronized_pool_resource, no implementation state whatever is
-/// kept in a thread-local variable or a thread-specific data key, so a resource can be
-/// destroyed while threads that once used it are still running.
-class UnsynchronizedPoolResource : public std::pmr::memory_resource {
-public:
-  /// Creates a pool with the default options, upstreamed to std::pmr::new_delete_resource().
-  UnsynchronizedPoolResource();
-  /// Creates a pool with the given options, upstreamed to upstream.
-  /// @param options the pool tuning (see PoolOptions)
-  /// @param upstream the resource the chunks are obtained from; nullptr selects
-  /// std::pmr::new_delete_resource(). It must outlive the pool.
-  explicit UnsynchronizedPoolResource(PoolOptions options,
-                                      std::pmr::memory_resource* upstream = std::pmr::new_delete_resource());
-  /// Creates a pool with the default options, upstreamed to upstream.
-  /// @param upstream the resource the chunks are obtained from; nullptr selects
-  /// std::pmr::new_delete_resource(). It must outlive the pool.
-  explicit UnsynchronizedPoolResource(std::pmr::memory_resource* upstream);
-
-  UnsynchronizedPoolResource(const UnsynchronizedPoolResource&) = delete;
-  UnsynchronizedPoolResource& operator=(const UnsynchronizedPoolResource&) = delete;
-  UnsynchronizedPoolResource(UnsynchronizedPoolResource&&) = delete;
-  UnsynchronizedPoolResource& operator=(UnsynchronizedPoolResource&&) = delete;
-
-  /// Returns every chunk to the upstream resource. The resource stays usable and
-  /// re-acquires chunks on the next allocation.
-  /// Precondition: called from the owner thread (the thread of the first pool operation),
-  /// no thread is calling allocate() / deallocate() concurrently, and no block obtained
-  /// from this resource is still in use.
-  /// @note The upstream resource must not throw from deallocate(): release() and the
-  /// destructor cannot report the failure.
-  void release();
-
-  /// The pool tuning this resource was created with (0 entries resolved to the
-  /// implementation defaults).
-  /// @return the resolved options
-  [[nodiscard]] PoolOptions options() const noexcept;
-
-  /// The resource the chunks are obtained from.
-  /// @return the upstream memory resource
-  [[nodiscard]] std::pmr::memory_resource* upstream_resource() const noexcept;
-
-  /// Destroys the pool: every chunk is returned to the upstream resource.
-  /// Precondition: no block obtained from this resource is still in use. The destructor
-  /// may run on a thread other than the owner thread (it cannot report a violation).
-  ~UnsynchronizedPoolResource() override;
-
-private:
-  void* do_allocate(std::size_t bytes, std::size_t alignment) override;
-  void do_deallocate(void* pointer, std::size_t bytes, std::size_t alignment) override;
-  [[nodiscard]] bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
-
-  std::unique_ptr<detail::PoolArena> arena_;
-};
-
-/// Size-class memory pool shareable between threads: the SynchronizedPoolResource
-/// counterpart of UnsynchronizedPoolResource.
-///
-/// The pooling behaviour, the PoolOptions tuning, the oversized / over-aligned bypass and
-/// the release() semantics are the ones documented on UnsynchronizedPoolResource. Every
-/// allocate() and deallocate() call takes an internal mutex, so the resource may be used
-/// from any number of threads at the same time.
-///
-/// The implementation keeps one shared pool per size class and no per-thread state: it
-/// does not create a thread-local variable nor a thread-specific data key, so a resource
-/// can be destroyed while the threads that once allocated from it are still alive. As for
-/// any std::pmr::memory_resource, the destruction itself must not run concurrently with
-/// allocate() / deallocate(), and no block handed out may still be in use: only the
-/// lifetime of the *threads* is decoupled from the lifetime of the resource, not that of
-/// its outstanding calls and blocks.
-class SynchronizedPoolResource : public std::pmr::memory_resource {
-public:
-  /// Creates a pool with the default options, upstreamed to std::pmr::new_delete_resource().
-  SynchronizedPoolResource();
-  /// Creates a pool with the given options, upstreamed to upstream.
-  /// @param options the pool tuning (see PoolOptions)
-  /// @param upstream the resource the chunks are obtained from; nullptr selects
-  /// std::pmr::new_delete_resource(). It must outlive the pool.
-  explicit SynchronizedPoolResource(PoolOptions options,
-                                    std::pmr::memory_resource* upstream = std::pmr::new_delete_resource());
-  /// Creates a pool with the default options, upstreamed to upstream.
-  /// @param upstream the resource the chunks are obtained from; nullptr selects
-  /// std::pmr::new_delete_resource(). It must outlive the pool.
-  explicit SynchronizedPoolResource(std::pmr::memory_resource* upstream);
-
-  SynchronizedPoolResource(const SynchronizedPoolResource&) = delete;
-  SynchronizedPoolResource& operator=(const SynchronizedPoolResource&) = delete;
-  SynchronizedPoolResource(SynchronizedPoolResource&&) = delete;
-  SynchronizedPoolResource& operator=(SynchronizedPoolResource&&) = delete;
-
-  /// Returns every chunk to the upstream resource. The resource stays usable and
-  /// re-acquires chunks on the next allocation.
-  /// Precondition: this is the only call running on the resource, no thread is inside
-  /// allocate() / deallocate(), and no block obtained from this resource is still in use.
-  /// @note The upstream resource must not throw from deallocate(): release() and the
-  /// destructor cannot report the failure.
-  void release();
-
-  /// The pool tuning this resource was created with (0 entries resolved to the
-  /// implementation defaults).
-  /// @return the resolved options
-  [[nodiscard]] PoolOptions options() const noexcept;
-
-  /// The resource the chunks are obtained from.
-  /// @return the upstream memory resource
-  [[nodiscard]] std::pmr::memory_resource* upstream_resource() const noexcept;
-
-  /// Destroys the pool: every chunk is returned to the upstream resource.
-  /// Precondition: no other thread is using the resource and no block obtained from it is
-  /// still in use.
-  ~SynchronizedPoolResource() override;
-
-private:
-  void* do_allocate(std::size_t bytes, std::size_t alignment) override;
-  void do_deallocate(void* pointer, std::size_t bytes, std::size_t alignment) override;
-  [[nodiscard]] bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
-
-  std::unique_ptr<detail::LockedPoolArena> arena_;
 };
 
 } // namespace dojio
