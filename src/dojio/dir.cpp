@@ -342,7 +342,7 @@ bool record_dir_identity(RecursiveDirState::Frame& frame) noexcept {
   if (!frame.dir.valid()) {
     return false;
   }
-  struct stat st{};
+  struct stat st {};
   if (::fstat(static_cast<int>(frame.dir.fd().value()), &st) != 0) {
     return false;
   }

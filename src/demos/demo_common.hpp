@@ -133,7 +133,7 @@ private:
 
 /// CPU time consumed by the calling thread, in seconds.
 [[nodiscard]] inline double thread_cpu_seconds() noexcept {
-  struct timespec ts{};
+  struct timespec ts {};
   ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
   return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }

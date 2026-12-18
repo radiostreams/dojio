@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: cachix/install-nix-action@v31
       - name: Check formatting and fail if anything is reformatted
-        run: nix develop --command task check-format > /dev/null
+        run: nix develop --command task nix-check-format > /dev/null
 
   # (2) + (3) build with gcc and with clang, then run the tests (check phase of
   # the package) and the benchmarks (check phase of the *-bench package)

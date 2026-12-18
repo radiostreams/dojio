@@ -618,7 +618,7 @@ template <typename T, typename Continuation> struct ReceiverContinuation {
 /// @param context the continuation context to roll back
 /// @param waiting_field the waiter counter member of MultiMailBoxState to decrement
 template <typename Context, typename T>
-void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::* waiting_field) {
+void rollback_waiter(SharedValue<Context> context, std::uint64_t MultiMailBoxState<T>::*waiting_field) {
   MultiMailBoxState<T>& state = *context->queue_;
   std::lock_guard<std::mutex> lock{state.mutex};
   if (state.*waiting_field > 0) {

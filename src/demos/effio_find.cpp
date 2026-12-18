@@ -71,7 +71,7 @@ struct Options {
 
 /// Type of a path on disk (Unknown when stat/lstat fails).
 dojio::DirEntryType type_of_path(const std::string& path, bool follow) {
-  struct stat st{};
+  struct stat st {};
   const std::int32_t rc = follow ? ::stat(path.c_str(), &st) : ::lstat(path.c_str(), &st);
   if (rc != 0) {
     return dojio::DirEntryType::Unknown;
