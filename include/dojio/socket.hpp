@@ -36,6 +36,7 @@
 #include <variant>
 
 #include <dojio/fd.hpp>
+#include <dojio/io_flags.hpp>
 #include <dojio/result.hpp>
 
 namespace dojio {
@@ -63,32 +64,18 @@ enum class SocketProtocol : std::int32_t {
   Udp = 2,     ///< IPPROTO_UDP
 };
 
-/// Extra flags for create_socket (mapped to SOCK_NONBLOCK / SOCK_CLOEXEC in the library).
-enum class SocketFlag : std::uint32_t {
-  None = 0,     ///< no extra flag
-  NonBlock = 1, ///< SOCK_NONBLOCK: the socket never blocks the caller
-  CloExec = 2,  ///< SOCK_CLOEXEC: the descriptor is closed on exec
-};
-
-/// Bitwise OR of two socket flags, combinable as SocketFlag::NonBlock | SocketFlag::CloExec.
-/// @param a first flag
-/// @param b second flag
-/// @return the union of both flag bits
-constexpr SocketFlag operator|(SocketFlag a, SocketFlag b) {
-  return static_cast<SocketFlag>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
-}
-
-/// Creates a socket. Implemented in the library, where the dojio enums are mapped
-/// onto the C API constants and socket(2) is called.
+/// Creates a socket. `flags` is the portable dojio::SocketFlag set (SocketFlag::non_block /
+/// SocketFlag::cloexec); the default is a blocking, close-on-exec free descriptor, like
+/// socket(2). Implemented in the library, where the dojio enums are mapped onto the C API
+/// constants and socket(2) is called.
 ///
 /// @param family address family (Unix / Inet / Inet6)
 /// @param type socket type (Stream / Dgram / ...)
 /// @param protocol protocol, or Default to let the type choose
-/// @param flags extra flags, combinable with operator|
+/// @param flags portable extra socket flags, combinable with operator|
 /// @return the new descriptor, or the negated errno (IoError) on failure
 Result<FileDescriptor> create_socket(AddressFamily family, SocketType type,
-                                     SocketProtocol protocol = SocketProtocol::Default,
-                                     SocketFlag flags = SocketFlag::None);
+                                     SocketProtocol protocol = SocketProtocol::Default, SocketFlag flags = {});
 
 /// An IPv4 endpoint: address and port in host byte order.
 struct Ipv4Endpoint {

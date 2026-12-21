@@ -111,21 +111,6 @@ std::int32_t map_protocol(SocketProtocol protocol) {
   }
 }
 
-std::uint32_t map_flags(SocketFlag flags) {
-  constexpr std::uint32_t k_valid_flags =
-      static_cast<std::uint32_t>(SocketFlag::NonBlock) | static_cast<std::uint32_t>(SocketFlag::CloExec);
-  const std::uint32_t f = static_cast<std::uint32_t>(flags);
-  enforce_precondition((f & ~k_valid_flags) == 0U);
-  std::uint32_t out = 0;
-  if ((f & static_cast<std::uint32_t>(SocketFlag::NonBlock)) != 0) {
-    out |= static_cast<std::uint32_t>(SOCK_NONBLOCK);
-  }
-  if ((f & static_cast<std::uint32_t>(SocketFlag::CloExec)) != 0) {
-    out |= static_cast<std::uint32_t>(SOCK_CLOEXEC);
-  }
-  return out;
-}
-
 /// Encodes an IPv4 endpoint into a StaticBuffer<k_sockaddr_storage_size> in network byte order.
 std::uint32_t encode_sockaddr(StaticBuffer<k_sockaddr_storage_size>& dst, const Ipv4Endpoint& endpoint) {
   sockaddr_in sa{};
@@ -155,7 +140,7 @@ std::uint32_t encode_sockaddr(StaticBuffer<k_sockaddr_storage_size>& dst, const 
 } // namespace
 
 Result<FileDescriptor> create_socket(AddressFamily family, SocketType type, SocketProtocol protocol, SocketFlag flags) {
-  const std::int32_t type_and_flags = static_cast<std::int32_t>(map_type(type) | map_flags(flags));
+  const std::int32_t type_and_flags = static_cast<std::int32_t>(map_type(type) | detail::map_socket_flag(flags));
   const std::int32_t fd =
       static_cast<std::int32_t>(::socket(map_family(family), type_and_flags, map_protocol(protocol)));
   if (fd < 0) {

@@ -35,15 +35,15 @@
 namespace {
 
 /// Optional --type filter mirroring find(1)'s -type.
-std::optional<dojio::DirEntryType> parse_type(std::string_view text) {
+std::optional<dojio::FileType> parse_type(std::string_view text) {
   if (text == "f") {
-    return dojio::DirEntryType::Regular;
+    return dojio::FileType::Regular;
   }
   if (text == "d") {
-    return dojio::DirEntryType::Directory;
+    return dojio::FileType::Directory;
   }
   if (text == "l") {
-    return dojio::DirEntryType::Symlink;
+    return dojio::FileType::Symlink;
   }
   return std::nullopt;
 }
@@ -55,10 +55,10 @@ std::string basename_of(std::string_view path) { return std::filesystem::path(pa
 struct Options {
   bool follow = false;
   std::uint64_t max_depth = std::numeric_limits<std::uint64_t>::max();
-  std::optional<dojio::DirEntryType> type_filter;
+  std::optional<dojio::FileType> type_filter;
   std::optional<std::string> name_pattern;
 
-  void print(const std::string& path, dojio::DirEntryType entry_type) const {
+  void print(const std::string& path, dojio::FileType entry_type) const {
     if (type_filter.has_value() && entry_type != *type_filter) {
       return;
     }
@@ -70,22 +70,22 @@ struct Options {
 };
 
 /// Type of a path on disk (Unknown when stat/lstat fails).
-dojio::DirEntryType type_of_path(const std::string& path, bool follow) {
+dojio::FileType type_of_path(const std::string& path, bool follow) {
   struct stat st {};
   const std::int32_t rc = follow ? ::stat(path.c_str(), &st) : ::lstat(path.c_str(), &st);
   if (rc != 0) {
-    return dojio::DirEntryType::Unknown;
+    return dojio::FileType::Unknown;
   }
   if (S_ISDIR(st.st_mode)) {
-    return dojio::DirEntryType::Directory;
+    return dojio::FileType::Directory;
   }
   if (S_ISREG(st.st_mode)) {
-    return dojio::DirEntryType::Regular;
+    return dojio::FileType::Regular;
   }
   if (S_ISLNK(st.st_mode)) {
-    return dojio::DirEntryType::Symlink;
+    return dojio::FileType::Symlink;
   }
-  return dojio::DirEntryType::Unknown;
+  return dojio::FileType::Unknown;
 }
 
 /// Direct-style recursive traversal of the directory at `dir_path` (which sits at
@@ -106,9 +106,9 @@ bool traverse_dir(const std::string& dir_path, std::uint64_t depth, const Option
     const dojio::DirEntry& e = item.entry.value();
     const std::string full_path = dojio::demo::join_path(dir_path, std::string_view{e.name.data(), e.name.size()});
     opts.print(full_path, e.type);
-    bool descend = (e.type == dojio::DirEntryType::Directory);
-    if (!descend && opts.follow && e.type == dojio::DirEntryType::Symlink &&
-        type_of_path(full_path, true) == dojio::DirEntryType::Directory) {
+    bool descend = (e.type == dojio::FileType::Directory);
+    if (!descend && opts.follow && e.type == dojio::FileType::Symlink &&
+        type_of_path(full_path, true) == dojio::FileType::Directory) {
       descend = true;
     }
     if (descend && depth + 1 < opts.max_depth && !traverse_dir(full_path, depth + 1, opts)) {
@@ -147,7 +147,7 @@ int main(int argc, char** argv) { // main() signature is the C runtime ABI
   }
   if (args.count("type") != 0) {
     const std::string type = args["type"].as<std::string>();
-    const std::optional<dojio::DirEntryType> parsed = parse_type(type);
+    const std::optional<dojio::FileType> parsed = parse_type(type);
     if (!parsed.has_value()) {
       fmt::print(stderr, "demo_effio_find: invalid --type '{}' (expected f, d or l)\n", type);
       return 1;

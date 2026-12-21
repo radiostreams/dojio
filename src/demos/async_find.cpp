@@ -36,17 +36,17 @@ namespace {
 /// Optional filter mirroring find(1)'s -type.
 struct TypeFilter {
   bool set = false;
-  dojio::DirEntryType type = dojio::DirEntryType::Unknown;
+  dojio::FileType type = dojio::FileType::Unknown;
 };
 
 /// Parses a find(1)-style -type letter (f, d, l). Returns false on an unknown letter.
 bool parse_type(std::string_view text, TypeFilter& filter) {
   if (text == "f") {
-    filter = TypeFilter{true, dojio::DirEntryType::Regular};
+    filter = TypeFilter{true, dojio::FileType::Regular};
   } else if (text == "d") {
-    filter = TypeFilter{true, dojio::DirEntryType::Directory};
+    filter = TypeFilter{true, dojio::FileType::Directory};
   } else if (text == "l") {
-    filter = TypeFilter{true, dojio::DirEntryType::Symlink};
+    filter = TypeFilter{true, dojio::FileType::Symlink};
   } else {
     return false;
   }

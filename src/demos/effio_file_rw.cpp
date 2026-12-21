@@ -94,8 +94,9 @@ struct Counters {
 std::chrono::nanoseconds run_async(const std::filesystem::path& directory,
                                    std::vector<std::vector<std::byte>> buffers) {
   Counters counters;
-  const auto flags = static_cast<std::int32_t>(O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC);
-  const auto mode = static_cast<std::uint32_t>(0644);
+  const auto flags =
+      dojio::OpenFlag::write | dojio::OpenFlag::create | dojio::OpenFlag::truncate | dojio::OpenFlag::no_follow;
+  const auto mode = dojio::k_default_file_mode;
 
   const auto start = std::chrono::steady_clock::now();
   auto run_res = dojio::effio::run(dojio::effio::SchedulerOptions{.ring = {.entries = 256}}, [&] {

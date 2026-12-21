@@ -34,8 +34,6 @@
 // effio::pread / effio::recv / effio::sleep ... suspend the fiber transparently
 // onto the RingEngine and resume it when the CQE arrives — no callback nesting.
 
-#include <sys/stat.h> // struct stat, used by effio::fstat() below
-
 #include <cerrno> // ECANCELED: a cancelled op reports Cancelled, not IoError
 
 #include <bitset>
@@ -464,21 +462,31 @@ void yield();
 
 // --- Direct-style wrappers for all Dojio operations ---
 
+/// openat(2) relative to the current working directory; suspends the fiber until the
+/// open completes.
+/// @param path path of the file to open
+/// @param flags portable open flags
+/// @param mode portable permission bits used when OpenFlag::create is set
+/// @return OpenAtOp::result (the new fd, or an ErrorCode)
+inline auto open_at(std::string_view path, OpenFlag flags = OpenFlag::read, FileMode mode = k_default_file_mode) {
+  return submit(dojio::open(path, flags, mode));
+}
 /// openat(2) relative to dirfd; suspends the fiber until the open completes.
 /// @param dirfd directory fd the path is relative to (AT_FDCWD for the cwd)
 /// @param path path of the file to open
-/// @param flags open(2) flags
-/// @param mode permission bits used when O_CREAT is set
+/// @param flags portable open flags
+/// @param mode portable permission bits used when OpenFlag::create is set
 /// @return OpenAtOp::result (the new fd, or an ErrorCode)
-inline auto open_at(FileDescriptor dirfd, std::string_view path, std::int32_t flags, std::uint32_t mode = 0644U) {
+inline auto open_at(FileDescriptor dirfd, std::string_view path, OpenFlag flags = OpenFlag::read,
+                    FileMode mode = k_default_file_mode) {
   return submit(dojio::open_at(dirfd, path, flags, mode));
 }
 /// open(2) relative to the current working directory; delegates to effio::open_at.
 /// @param path path of the file to open
-/// @param flags open(2) flags
-/// @param mode permission bits used when O_CREAT is set
+/// @param flags portable open flags
+/// @param mode portable permission bits used when OpenFlag::create is set
 /// @return OpenAtOp::result
-inline auto open(std::string_view path, std::int32_t flags, std::uint32_t mode = 0644U) {
+inline auto open(std::string_view path, OpenFlag flags = OpenFlag::read, FileMode mode = k_default_file_mode) {
   return dojio::effio::open_at(FileDescriptor{k_at_fdcwd}, path, flags, mode);
 }
 /// read(2) at the current file position; suspends the fiber until the read completes.
@@ -533,37 +541,51 @@ inline auto fstat(FileDescriptor fd) { return submit(dojio::fstat(fd)); }
 /// @param fd file descriptor to close
 /// @return CloseOp::result
 inline auto close(FileDescriptor fd) { return submit(dojio::close(fd)); }
+/// mkdir(2) relative to the current working directory; suspends the fiber until the
+/// mkdir completes.
+/// @param path path of the directory to create
+/// @param mode portable permission bits
+/// @return MkdirAtOp::result
+inline auto mkdir_at(std::string_view path, FileMode mode = k_default_directory_mode) {
+  return submit(dojio::mkdir(path, mode));
+}
 /// mkdirat(2) relative to dirfd; suspends the fiber until the mkdir completes.
 /// @param dirfd directory fd the path is relative to
 /// @param path path of the directory to create
-/// @param mode permission bits
+/// @param mode portable permission bits
 /// @return MkdirAtOp::result
-inline auto mkdir_at(FileDescriptor dirfd, std::string_view path, std::uint32_t mode = 0755U) {
+inline auto mkdir_at(FileDescriptor dirfd, std::string_view path, FileMode mode = k_default_directory_mode) {
   return submit(dojio::mkdir_at(dirfd, path, mode));
 }
 /// mkdir(2) relative to the current working directory; delegates to effio::mkdir_at.
 /// @param path path of the directory to create
-/// @param mode permission bits
+/// @param mode portable permission bits
 /// @return MkdirAtOp::result
-inline auto mkdir(std::string_view path, std::uint32_t mode = 0755U) {
+inline auto mkdir(std::string_view path, FileMode mode = k_default_directory_mode) {
   return dojio::effio::mkdir_at(FileDescriptor{k_at_fdcwd}, path, mode);
 }
+/// unlink(2) relative to the current working directory; suspends the fiber until the
+/// unlink completes.
+/// @param path path of the entry to remove
+/// @param flags portable unlink flags
+/// @return UnlinkAtOp::result
+inline auto unlink_at(std::string path, UnlinkFlag flags = {}) { return submit(dojio::unlink(std::move(path), flags)); }
 /// unlinkat(2) relative to dirfd; suspends the fiber until the unlink completes.
 /// @param dirfd directory fd the path is relative to
 /// @param path path of the entry to remove
-/// @param flags unlinkat(2) flags
+/// @param flags portable unlink flags
 /// @return UnlinkAtOp::result
-inline auto unlink_at(FileDescriptor dirfd, std::string path, std::uint32_t flags = 0) {
+inline auto unlink_at(FileDescriptor dirfd, std::string path, UnlinkFlag flags = {}) {
   return submit(dojio::unlink_at(dirfd, std::move(path), flags));
 }
 /// unlink(2) relative to the current working directory; delegates to effio::unlink_at.
 /// @param path path of the entry to remove
-/// @param flags unlinkat(2) flags
+/// @param flags portable unlink flags
 /// @return UnlinkAtOp::result
-inline auto unlink(std::string path, std::uint32_t flags = 0) {
+inline auto unlink(std::string path, UnlinkFlag flags = {}) {
   return dojio::effio::unlink_at(FileDescriptor{k_at_fdcwd}, std::move(path), flags);
 }
-/// unlinkat(2) with AT_REMOVEDIR relative to dirfd; suspends the fiber until the rmdir completes.
+/// unlinkat(2) with UnlinkFlag::remove_dir relative to dirfd; suspends the fiber until the rmdir completes.
 /// @param dirfd directory fd the path is relative to
 /// @param path path of the directory to remove
 /// @return UnlinkAtOp::result
@@ -573,9 +595,9 @@ inline auto rmdir_at(FileDescriptor dirfd, std::string path) { return submit(doj
 /// @return UnlinkAtOp::result
 inline auto rmdir(std::string path) { return dojio::effio::rmdir_at(FileDescriptor{k_at_fdcwd}, std::move(path)); }
 /// pipe2(2); suspends the fiber until the pipe is created.
-/// @param flags pipe2(2) flags
+/// @param flags portable pipe creation flags
 /// @return PipeOp::result
-inline auto pipe(std::int32_t flags = 0) { return submit(dojio::pipe(flags)); }
+inline auto pipe(PipeFlag flags = {}) { return submit(dojio::pipe(flags)); }
 /// bind(2) to an IPv4 endpoint; suspends the fiber until the bind completes.
 /// @param fd socket to bind
 /// @param endpoint IPv4 address and port
@@ -593,9 +615,9 @@ inline auto bind(FileDescriptor fd, Ipv6Endpoint endpoint) { return submit(dojio
 inline auto listen(FileDescriptor fd, std::int32_t backlog) { return submit(dojio::listen(fd, backlog)); }
 /// accept(2); suspends the fiber until a connection is accepted.
 /// @param fd listening socket
-/// @param flags accept4(2) flags
+/// @param flags portable socket flags
 /// @return AcceptOp::result
-inline auto accept(FileDescriptor fd, std::int32_t flags = 0) { return submit(dojio::accept(fd, flags)); }
+inline auto accept(FileDescriptor fd, SocketFlag flags = {}) { return submit(dojio::accept(fd, flags)); }
 /// connect(2) to an IPv4 endpoint; suspends the fiber until the connect completes.
 /// @param fd socket to connect
 /// @param endpoint IPv4 address and port of the peer
@@ -610,18 +632,18 @@ inline auto connect(FileDescriptor fd, Ipv6Endpoint endpoint) { return submit(do
 /// @tparam Buffer a BufferLike container
 /// @param fd connected socket
 /// @param buffer bytes to send
-/// @param flags send(2) flags
+/// @param flags portable message flags
 /// @return SendOp<Buffer>::result
-template <BufferLike Buffer> auto send(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <BufferLike Buffer> auto send(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   return submit(dojio::send(fd, std::move(buffer), flags));
 }
 /// recv(2) on a connected socket; suspends the fiber until the receive completes.
 /// @tparam Buffer a MutableBufferLike container
 /// @param fd connected socket
 /// @param buffer destination buffer
-/// @param flags recv(2) flags
+/// @param flags portable message flags
 /// @return RecvOp<Buffer>::result
-template <MutableBufferLike Buffer> auto recv(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <MutableBufferLike Buffer> auto recv(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   return submit(dojio::recv(fd, std::move(buffer), flags));
 }
 /// sendmsg(2) to a peer endpoint on an unconnected socket; suspends the fiber until done.
@@ -629,18 +651,18 @@ template <MutableBufferLike Buffer> auto recv(FileDescriptor fd, Buffer buffer, 
 /// @param fd datagram socket
 /// @param buffer bytes to send
 /// @param peer destination endpoint
-/// @param flags sendmsg(2) flags
+/// @param flags portable message flags
 /// @return SendToOp<Buffer>::result
-template <BufferLike Buffer> auto send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, std::int32_t flags = 0) {
+template <BufferLike Buffer> auto send_to(FileDescriptor fd, Buffer buffer, IpEndpoint peer, MessageFlag flags = {}) {
   return submit(dojio::send_to(fd, std::move(buffer), peer, flags));
 }
 /// recvmsg(2) on an unconnected socket; suspends the fiber until a datagram arrives.
 /// @tparam Buffer a MutableBufferLike container
 /// @param fd datagram socket
 /// @param buffer destination buffer
-/// @param flags recvmsg(2) flags
+/// @param flags portable message flags
 /// @return RecvFromOp<Buffer>::result
-template <MutableBufferLike Buffer> auto recv_from(FileDescriptor fd, Buffer buffer, std::int32_t flags = 0) {
+template <MutableBufferLike Buffer> auto recv_from(FileDescriptor fd, Buffer buffer, MessageFlag flags = {}) {
   return submit(dojio::recv_from(fd, std::move(buffer), flags));
 }
 
@@ -655,7 +677,7 @@ template <MutableBufferLike Buffer> auto recv_from(FileDescriptor fd, Buffer buf
                                                                                            std::uint64_t count);
 
 #if defined(__linux__)
-/// Opens a directory for streaming with DirStream (openat(2) with O_DIRECTORY).
+/// Opens a directory for streaming with DirStream (openat(2) with OpenFlag::directory).
 /// @param path path of the directory to open, relative to the cwd
 /// @return a DirHandle, or an ErrorCode
 inline Result<DirHandle> open_dir(std::string_view path) { return submit(dojio::opendir(std::pmr::string{path})); }

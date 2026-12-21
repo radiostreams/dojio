@@ -31,7 +31,7 @@ TEST_CASE("pipe through the RingEngine hands out two working descriptors") {
     // the operation writes the read end at index 0 and the write end at index 1
     dojio::PipeBuffer pipe_fds{};
     bool piped = false;
-    engine->submit(dojio::pipe(0), [&](dojio::RingEngine&, dojio::Result<dojio::PipeResult> r) {
+    engine->submit(dojio::pipe(), [&](dojio::RingEngine&, dojio::Result<dojio::PipeResult> r) {
       REQUIRE(r.has_value());
       pipe_fds = r->fds;
       piped = true;
@@ -80,7 +80,7 @@ TEST_CASE("pipe honors the pipe2 flags") {
     using Mode = dojio::RingEngine::ProcessMode;
 
     dojio::PipeBuffer pipe_fds{};
-    engine->submit(dojio::pipe(O_CLOEXEC), [&](dojio::RingEngine&, dojio::Result<dojio::PipeResult> r) {
+    engine->submit(dojio::pipe(dojio::PipeFlag::cloexec), [&](dojio::RingEngine&, dojio::Result<dojio::PipeResult> r) {
       REQUIRE(r.has_value());
       pipe_fds = r->fds;
     });

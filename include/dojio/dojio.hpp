@@ -33,6 +33,7 @@
 
 #include <dojio/action.hpp>
 #include <dojio/atomic_shared_value.hpp>
+#include <dojio/bitset.hpp>
 #include <dojio/blocking.hpp>
 #include <dojio/buffer.hpp>
 #include <dojio/composite_operations.hpp>
@@ -44,7 +45,9 @@
 #include <dojio/error.hpp>
 #include <dojio/fd.hpp>
 #include <dojio/fiber.hpp>
+#include <dojio/flag.hpp>
 #include <dojio/generator.hpp>
+#include <dojio/io_flags.hpp>
 #include <dojio/limiter.hpp>
 #include <dojio/mailbox.hpp>
 #include <dojio/memory_pool.hpp>
@@ -57,5 +60,6 @@
 #include <dojio/ring_engine.hpp>
 #include <dojio/socket.hpp>
 #include <dojio/sqe.hpp>
+#include <dojio/stat.hpp>
 #include <dojio/timer.hpp>
 #include <dojio/version.hpp>
